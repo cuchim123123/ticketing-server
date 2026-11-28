@@ -1,0 +1,112 @@
+package ticketing.inventoryreservation.architecture;
+
+import com.tngtech.archunit.core.domain.JavaClass;
+import com.tngtech.archunit.core.domain.JavaModifier;
+import java.util.Collection;
+import java.util.Set;
+import java.util.TreeSet;
+
+final class ArchitectureChecks {
+  private static final Set<String> AMBIENT_METHODS =
+      Set.of(
+          "java.util.UUID.randomUUID",
+          "java.lang.Math.random",
+          "java.lang.StrictMath.random",
+          "java.lang.Class.forName",
+          "java.lang.Class.getClassLoader",
+          "java.lang.Throwable.printStackTrace");
+  private static final Set<String> CLOCK_TYPES =
+      Set.of("java.time.Clock", "java.time.InstantSource");
+  private final String base;
+  private final LayerRules layers;
+
+  ArchitectureChecks(String base) {
+    this.base = base;
+    layers = new LayerRules(base);
+  }
+
+  Set<String> inspect(Collection<JavaClass> classes) {
+    Set<String> violations = new TreeSet<>();
+    for (var type : classes) {
+      var role = PackageRole.parse(base, type.getPackageName());
+      var naming = NamingRules.invalid(role, topLevelName(type));
+      if (!naming.isEmpty()) {
+        violations.add(naming + ": " + type.getName());
+      }
+      inspectEdges(type, violations);
+      if (role.isCore()) {
+        inspectAmbientCalls(type, violations);
+      }
+      if (role.layer() == PackageRole.Layer.DOMAIN
+          && Set.of("aggregates", "entities", "valueobjects").contains(role.section())) {
+        inspectDomainModel(type, role.section().equals("valueobjects"), violations);
+      }
+      TransportRules.examine(type, role, violations);
+      var persistenceModel =
+          type.getAnnotations().stream()
+              .anyMatch(
+                  annotation ->
+                      Set.of("jakarta.persistence.Entity", "javax.persistence.Entity")
+                          .contains(annotation.getRawType().getName()));
+      if (persistenceModel
+          && (role.layer() != PackageRole.Layer.INFRASTRUCTURE
+              || !role.section().equals("persistence")
+              || !type.getSimpleName().endsWith("Entity"))) {
+        violations.add("A5 mapped entity placement or suffix: " + type.getName());
+      }
+    }
+    DependencyCycles.examine(classes, violations);
+    return violations;
+  }
+
+  private void inspectEdges(JavaClass type, Set<String> violations) {
+    for (var edge : type.getDirectDependenciesFromSelf()) {
+      var target = edge.getTargetClass();
+      var rule = layers.reject(type.getPackageName(), target.getPackageName(), target.getName());
+      if (!rule.isEmpty()) {
+        violations.add(rule + " " + edge.getDescription());
+      }
+    }
+  }
+
+  private static void inspectAmbientCalls(JavaClass type, Set<String> violations) {
+    for (var call : type.getMethodCallsFromSelf()) {
+      var owner = call.getTargetOwner().getName();
+      var name = call.getName();
+      if (AMBIENT_METHODS.contains(owner + "." + name)
+          || (owner.startsWith("java.time.")
+              && name.equals("now")
+              && call.getTarget().getRawParameterTypes().stream()
+                  .noneMatch(parameter -> parameter.getName().equals("java.time.Clock")))
+          || (CLOCK_TYPES.contains(owner) && name.startsWith("system"))) {
+        violations.add("A6 ambient call: " + call.getDescription());
+      }
+    }
+  }
+
+  private static void inspectDomainModel(
+      JavaClass type, boolean valueObject, Set<String> violations) {
+    if (valueObject) {
+      type.getFields().stream()
+          .filter(field -> !field.getModifiers().contains(JavaModifier.FINAL))
+          .forEach(
+              field -> violations.add("A5 mutable value object field: " + field.getFullName()));
+    }
+    type.getMethods().stream()
+        .filter(
+            method ->
+                method.getName().length() > 3
+                    && method.getName().startsWith("set")
+                    && Character.isUpperCase(method.getName().charAt(3))
+                    && method.getModifiers().contains(JavaModifier.PUBLIC)
+                    && method.getRawReturnType().getName().equals("void"))
+        .forEach(method -> violations.add("A5 public domain setter: " + method.getFullName()));
+  }
+
+  private static String topLevelName(JavaClass type) {
+    var name =
+        type.getName()
+            .substring(type.getPackageName().isEmpty() ? 0 : type.getPackageName().length() + 1);
+    return name.split("\\$", 2)[0];
+  }
+}

@@ -1,0 +1,42 @@
+name: Foundation
+
+on: [pull_request, push]
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: matrix
+        shell: pwsh
+        run: |
+          $services = @(./scripts/discover-services.ps1)
+          "services=$(ConvertTo-Json -InputObject $services -Compress)" >> $env:GITHUB_OUTPUT
+
+  service:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.discover.outputs.services) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@f2beeb24e141e01a676f977032f5a29d81c9e27e # v5.1.0
+        with:
+          distribution: temurin
+          java-version-file: ${{ matrix.service }}/.java-version
+      - shell: pwsh
+        env:
+          TICKETING_CI_SERVICE: ${{ matrix.service }}
+        run: ./scripts/verify.ps1 -Service $env:TICKETING_CI_SERVICE
