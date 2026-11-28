@@ -50,3 +50,26 @@ Each OS produced identical JARs for its two isolated builds. Windows SHA-256 was
 F04 owns the first Spring Boot process, production-class static analysis and live transport behavior. Future approved transports need fixtures for their actual framework annotations and dispatch bindings. Business terminology, immutability of object graphs, a controller's business intent and semantic infra leakage also require file review. The automated checks exercise package and type boundaries, structural conventions and known disallowed dependencies.
 
 Detailed design blockers remain in the deferral register, including reservation acceptance and recoverability with producer fencing, physical schemas, provider finality, and API/event contracts. The selected Redis Lua authority, SQS FIFO handoff before successful `HELD`, and asynchronous DynamoDB persistence remain design constraints. [Foundation Implementation Plan](foundation-implementation-plan.md)
+
+## Audit remediation
+
+The follow-up closes the ten findings from the original Steps 1–2 audit. The pilot owns its private Java namespace. Dependency artifacts may not define classes in that namespace, including pure classes. A future published shared contract needs its own approved namespace and boundary rules. The Maven probes exercise owned sources, a separate clean dependency JAR and a separate JAR declaring the pilot's private namespace. [Independent audit](foundation-steps-1-2-audit.md)
+
+| Audit finding | Correction and regression evidence |
+| --- | --- |
+| Private namespace supplied by a dependency | Inspect the dependency classpath and report external declarations of private types as well as references to those types from owned classes. Real Maven inputs exercise a pure external class and a JDBC-bearing wrapper. |
+| Fixtures could pass with disabled or misidentified rules | Separate the exact aggregate naming assertion, bytecode-edge diagnostic and erased-import diagnostic. Run the normal Maven architecture test against disposable positive and negative production inputs. |
+| HTTP can bypass use-case dispatch | Match inbound application edges to the adapter's use case. Reject outbound ports and multiple dispatch targets. Exercise both a handler and an inbound interface with HTTP payloads. |
+| Foreign compiler inputs accepted | Validate the primary source root and reconcile all compiler input files with the owned source tree. Disallow source links leaving the service. Proof covers an overridden root, an additional compile root and a linked directory. |
+| Nested model and CQRS names missed | Inspect named member and local declarations. A nested artificial suffix or command fails while private implementation records pass. |
+| Regex and randomness misclassified | Allow reviewed regular expression types and externally supplied random generators. Reject implicit shuffle, including method references. |
+| Mixed HTTP payload accepted | Validate the complete generic payload shape, including approved containers and DTO direction. |
+| Package cycles missed | Use ArchUnit slices for both class and package cycles. The four-class regression forms a package cycle with an acyclic class graph. |
+| Arbitrary archive metadata accepted | Allow exactly the expected manifest and Maven descriptors as file entries. The ZIP regression inserts a resource and a versioned class entry separately. |
+| Standalone verification and restore overhead | Resolve settings from the active service copy, document the optional whitespace hook, and verify cached Maven bytes against the reviewed lock before an offline build. The dependency update script can reproduce or compare the lock from a clean resolution. CI selects cold-cache verification. |
+
+The implementation covers the existing tooling pilot. Live Spring bindings and future shared artifacts have their own implementation and evidence gates.
+
+The Windows acceptance run passed 14 tests per build with zero failures or skips and reproduced the tooling JAR in an isolated directory. The cold-cache run and the Ubuntu/WSL acceptance run also passed the full verifier before the final wrapped-payload positive fixture was added. The Maven probes rejected the foreign source roots and external namespace declarations on both operating systems.
+
+Disposable mutations caused the expected failures when the bytecode-edge call was removed, the exact `BookingAggregate` name was exempted, and the production architecture test was disconnected from its rules. The lock generator matched all 533 entries after a clean resolution. A separate restore replaced a deliberately corrupted cache entry and verified its checksum.
