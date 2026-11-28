@@ -115,8 +115,11 @@
           <failIfNoTests>true</failIfNoTests>
           <systemPropertyVariables>
             <architecture.basePackage>${architecture.basePackage}</architecture.basePackage>
+            <architecture.projectDirectory>${project.basedir}</architecture.projectDirectory>
+            <architecture.buildDirectory>${project.build.directory}</architecture.buildDirectory>
             <architecture.sourceDirectory>${project.build.sourceDirectory}</architecture.sourceDirectory>
             <architecture.outputDirectory>${project.build.outputDirectory}</architecture.outputDirectory>
+            <architecture.testOutputDirectory>${project.build.testOutputDirectory}</architecture.testOutputDirectory>
           </systemPropertyVariables>
         </configuration>
       </plugin>

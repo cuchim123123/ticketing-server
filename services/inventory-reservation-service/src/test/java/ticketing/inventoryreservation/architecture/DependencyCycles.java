@@ -1,63 +1,47 @@
 package ticketing.inventoryreservation.architecture;
 
 import com.tngtech.archunit.core.domain.JavaClass;
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.HashSet;
-import java.util.Map;
+import com.tngtech.archunit.core.domain.JavaClasses;
+import com.tngtech.archunit.library.dependencies.SliceAssignment;
+import com.tngtech.archunit.library.dependencies.SliceIdentifier;
+import com.tngtech.archunit.library.dependencies.SlicesRuleDefinition;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.TreeSet;
+import java.util.function.Function;
 
 final class DependencyCycles {
   private DependencyCycles() {}
 
-  static void examine(Iterable<JavaClass> classes, Set<String> violations) {
-    Map<String, Set<String>> graph = new TreeMap<>();
-    for (var type : classes) {
-      graph.computeIfAbsent(topLevel(type), key -> new TreeSet<>());
-    }
-    for (var type : classes) {
-      var origin = topLevel(type);
-      for (var edge : type.getDirectDependenciesFromSelf()) {
-        var target = topLevel(edge.getTargetClass());
-        if (graph.containsKey(target) && !origin.equals(target)) {
-          graph.get(origin).add(target);
-        }
-      }
-    }
-    Set<String> visited = new HashSet<>();
-    Set<String> active = new HashSet<>();
-    Deque<String> path = new ArrayDeque<>();
-    for (var type : graph.keySet()) {
-      visit(type, graph, visited, active, path, violations);
-    }
+  static void examine(JavaClasses classes, Set<String> violations) {
+    examineSlices(
+        classes, violations, "dependency cycle", type -> type.getName().split("\\$", 2)[0]);
+    examineSlices(classes, violations, "package cycle", JavaClass::getPackageName);
   }
 
-  private static void visit(
-      String node,
-      Map<String, Set<String>> graph,
-      Set<String> visited,
-      Set<String> active,
-      Deque<String> path,
-      Set<String> violations) {
-    if (active.contains(node)) {
-      violations.add("A3 dependency cycle: " + String.join(" -> ", path) + " -> " + node);
-      return;
-    }
-    if (!visited.add(node)) {
-      return;
-    }
-    path.addLast(node);
-    active.add(node);
-    for (var edge : graph.get(node)) {
-      visit(edge, graph, visited, active, path, violations);
-    }
-    active.remove(node);
-    path.removeLast();
-  }
+  private static void examineSlices(
+      JavaClasses classes,
+      Set<String> violations,
+      String label,
+      Function<JavaClass, String> partition) {
+    var slices =
+        new SliceAssignment() {
+          @Override
+          public SliceIdentifier getIdentifierOf(JavaClass type) {
+            return SliceIdentifier.of(partition.apply(type));
+          }
 
-  private static String topLevel(JavaClass type) {
-    return type.getName().split("\\$", 2)[0];
+          @Override
+          public String getDescription() {
+            return label;
+          }
+        };
+    SlicesRuleDefinition.slices()
+        .assignedFrom(slices)
+        .should()
+        .beFreeOfCycles()
+        .allowEmptyShould(true)
+        .evaluate(classes)
+        .getFailureReport()
+        .getDetails()
+        .forEach(details -> violations.add("A3 " + label + ": " + details));
   }
 }

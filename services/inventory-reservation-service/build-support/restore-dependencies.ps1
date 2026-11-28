@@ -1,10 +1,12 @@
 #Requires -Version 7.0
 param(
     [Parameter(Mandatory)]
-    [string] $Repository
+    [string] $Repository,
+    [switch] $ColdCache
 )
 $ErrorActionPreference = 'Stop'
-$lines = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'deps-resolved.sha256'))
+$lock = Join-Path $PSScriptRoot 'deps-resolved.sha256'
+$lines = @(Get-Content -LiteralPath $lock)
 $entries = [System.Collections.Generic.Dictionary[string, string]]::new(
     [StringComparer]::OrdinalIgnoreCase)
 foreach ($line in $lines) {
@@ -19,6 +21,11 @@ foreach ($line in $lines) {
 if ($entries.Count -eq 0) { throw 'The Maven artifact lock is empty.' }
 $curlName = if ($IsWindows) { 'curl.exe' } else { 'curl' }
 $curl = (Get-Command $curlName -CommandType Application -TotalCount 1).Source
+$cache = $null
+if (-not $ColdCache) {
+    $key = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+    $cache = Join-Path ([IO.Path]::GetTempPath()) "ticketing-maven-cache/$key"
+}
 
 $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
     $ErrorActionPreference = 'Stop'
@@ -26,6 +33,15 @@ $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
     $sha = $_.Value
     $destination = Join-Path $using:Repository $path
     $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination)
+    $cacheRoot = $using:cache
+    $cached = if ($cacheRoot) { Join-Path $cacheRoot $path }
+    if ($cached -and (Test-Path -LiteralPath $cached -PathType Leaf)) {
+        Copy-Item -LiteralPath $cached -Destination $destination
+        if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -eq $sha) {
+            $path
+            return
+        }
+    }
     $arguments = @('--fail', '--silent', '--show-error', '--retry', '4', '--retry-all-errors',
         '--connect-timeout', '15', '--max-time', '60', '--output', $destination,
         "https://repo.maven.apache.org/maven2/$path")
@@ -37,6 +53,16 @@ $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
     Remove-Item -LiteralPath $errorLog
     if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $sha) {
         throw "SHA-256 mismatch for $path"
+    }
+    if ($cached) {
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cached)
+        $temp = "$cached.$([guid]::NewGuid()).part"
+        try {
+            Copy-Item -LiteralPath $destination -Destination $temp
+            [IO.File]::Move($temp, $cached, $true)
+        } finally {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+        }
     }
     $path
 } -ThrottleLimit 6)

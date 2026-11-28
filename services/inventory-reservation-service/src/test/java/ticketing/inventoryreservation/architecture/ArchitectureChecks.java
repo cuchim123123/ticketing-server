@@ -1,10 +1,12 @@
 package ticketing.inventoryreservation.architecture;
 
+import com.tngtech.archunit.core.domain.AccessTarget;
 import com.tngtech.archunit.core.domain.JavaClass;
+import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.domain.JavaModifier;
-import java.util.Collection;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Stream;
 
 final class ArchitectureChecks {
   private static final Set<String> AMBIENT_METHODS =
@@ -14,6 +16,8 @@ final class ArchitectureChecks {
           "java.lang.StrictMath.random",
           "java.lang.Class.forName",
           "java.lang.Class.getClassLoader",
+          "java.util.random.RandomGenerator.getDefault",
+          "java.util.random.RandomGenerator.of",
           "java.lang.Throwable.printStackTrace");
   private static final Set<String> CLOCK_TYPES =
       Set.of("java.time.Clock", "java.time.InstantSource");
@@ -25,13 +29,13 @@ final class ArchitectureChecks {
     layers = new LayerRules(base);
   }
 
-  Set<String> inspect(Collection<JavaClass> classes) {
+  Set<String> inspect(JavaClasses classes) {
     Set<String> violations = new TreeSet<>();
     for (var type : classes) {
       var role = PackageRole.parse(base, type.getPackageName());
-      var naming = NamingRules.invalid(role, topLevelName(type));
-      if (!naming.isEmpty()) {
-        violations.add(naming + ": " + type.getName());
+      inspectName(type, role, violations);
+      if (role.isInboundPort() && !type.isInterface()) {
+        violations.add("A5 inbound port must be an interface: " + type.getName());
       }
       inspectEdges(type, violations);
       if (role.isCore()) {
@@ -59,6 +63,20 @@ final class ArchitectureChecks {
     return violations;
   }
 
+  private static void inspectName(JavaClass type, PackageRole role, Set<String> violations) {
+    if (type.isAnonymousClass()) {
+      return;
+    }
+    var name = type.getSimpleName();
+    var finding =
+        type.isMemberClass() || type.isLocalClass()
+            ? NamingRules.invalidMember(role, name)
+            : NamingRules.invalid(role, name);
+    if (!finding.isEmpty()) {
+      violations.add(finding + ": " + type.getName());
+    }
+  }
+
   private void inspectEdges(JavaClass type, Set<String> violations) {
     for (var edge : type.getDirectDependenciesFromSelf()) {
       var target = edge.getTargetClass();
@@ -70,18 +88,24 @@ final class ArchitectureChecks {
   }
 
   private static void inspectAmbientCalls(JavaClass type, Set<String> violations) {
-    for (var call : type.getMethodCallsFromSelf()) {
-      var owner = call.getTargetOwner().getName();
-      var name = call.getName();
-      if (AMBIENT_METHODS.contains(owner + "." + name)
-          || (owner.startsWith("java.time.")
-              && name.equals("now")
-              && call.getTarget().getRawParameterTypes().stream()
-                  .noneMatch(parameter -> parameter.getName().equals("java.time.Clock")))
-          || (CLOCK_TYPES.contains(owner) && name.startsWith("system"))) {
-        violations.add("A6 ambient call: " + call.getDescription());
-      }
-    }
+    Stream.concat(
+            type.getMethodCallsFromSelf().stream(), type.getMethodReferencesFromSelf().stream())
+        .filter(access -> isAmbient(access.getTarget()))
+        .forEach(access -> violations.add("A6 ambient call: " + access.getDescription()));
+  }
+
+  private static boolean isAmbient(AccessTarget.CodeUnitAccessTarget method) {
+    var owner = method.getOwner().getName();
+    var name = method.getName();
+    return AMBIENT_METHODS.contains(owner + "." + name)
+        || (owner.equals("java.util.Collections")
+            && name.equals("shuffle")
+            && method.getRawParameterTypes().size() == 1)
+        || (owner.startsWith("java.time.")
+            && name.equals("now")
+            && method.getRawParameterTypes().stream()
+                .noneMatch(parameter -> parameter.getName().equals("java.time.Clock")))
+        || (CLOCK_TYPES.contains(owner) && name.startsWith("system"));
   }
 
   private static void inspectDomainModel(
@@ -101,12 +125,5 @@ final class ArchitectureChecks {
                     && method.getModifiers().contains(JavaModifier.PUBLIC)
                     && method.getRawReturnType().getName().equals("void"))
         .forEach(method -> violations.add("A5 public domain setter: " + method.getFullName()));
-  }
-
-  private static String topLevelName(JavaClass type) {
-    var name =
-        type.getName()
-            .substring(type.getPackageName().isEmpty() ? 0 : type.getPackageName().length() + 1);
-    return name.split("\\$", 2)[0];
   }
 }

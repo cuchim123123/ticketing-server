@@ -1,5 +1,8 @@
 #Requires -Version 7.0
-param([ValidateSet('All', 'V01', 'V02', 'V03', 'V04')][string] $Gate = 'All')
+param(
+    [ValidateSet('All', 'V01', 'V02', 'V03', 'V04')][string] $Gate = 'All',
+    [switch] $ColdCache
+)
 $ErrorActionPreference = 'Stop'
 $service = Split-Path -Parent $PSScriptRoot
 $java = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin/java' } else { 'java' }
@@ -18,11 +21,12 @@ if (-not $IsWindows -and -not (Get-Command unzip -ErrorAction SilentlyContinue))
 $scratch = New-Item -ItemType Directory -Path (
     Join-Path ([IO.Path]::GetTempPath()) "ticketing-foundation-$([guid]::NewGuid())")
 $mavenRepo = Join-Path $scratch.FullName 'maven'
-$settings = Join-Path $PSScriptRoot 'maven-settings.xml'
 $wrapper = if ($IsWindows) { '.\mvnw.cmd' } else { './mvnw' }
-$mavenArgs = @('-B', '-ntp', '-o', '-s', $settings, '-gs', $settings, "-Dmaven.repo.local=$mavenRepo")
+. (Join-Path $PSScriptRoot 'foundation-archive.ps1')
 
 function Invoke-Maven {
+    $settings = (Resolve-Path -LiteralPath 'build-support/maven-settings.xml').Path
+    $mavenArgs = @('-B', '-ntp', '-o', '-s', $settings, '-gs', $settings, "-Dmaven.repo.local=$mavenRepo")
     & $wrapper @mavenArgs @args
     if ($LASTEXITCODE -ne 0) { throw "Maven failed with exit $LASTEXITCODE." }
 }
@@ -42,21 +46,16 @@ function Assert-TestReports([string[]] $Suites) {
 function Get-BuildArtifactHash {
     $jars = @(Get-ChildItem -LiteralPath 'target' -Filter '*.jar' -File)
     if ($jars.Count -ne 1) { throw "Expected one JAR, found $($jars.Count)." }
-    $archive = [IO.Compression.ZipFile]::OpenRead($jars[0].FullName)
-    try {
-        $payload = @($archive.Entries | Where-Object { -not $_.FullName.StartsWith('META-INF/') })
-        if ($payload.Count -ne 0) { throw 'The tooling-only JAR contains runtime or fixture payload.' }
-    } finally {
-        $archive.Dispose()
-    }
+    [xml] $pom = Get-Content -Raw -LiteralPath 'pom.xml'
+    Assert-FoundationArchive $jars[0].FullName $pom.project.groupId $pom.project.artifactId
     (Get-FileHash -LiteralPath $jars[0].FullName).Hash
 }
 
 try {
-    & "$PSScriptRoot/restore-dependencies.ps1" -Repository $mavenRepo
+    & "$PSScriptRoot/restore-dependencies.ps1" -Repository $mavenRepo -ColdCache:$ColdCache
     Push-Location $service
     try {
-        $fixtures = @('RuleFixtureTest', 'TransportFixtureTest')
+        $fixtures = @('NamingFixtureTest', 'RuleFixtureTest', 'TransportFixtureTest')
         $allSuites = @('ArchitectureTest') + $fixtures
         switch ($Gate) {
             'V03' {
@@ -71,11 +70,10 @@ try {
                 Invoke-Maven clean verify
                 Assert-TestReports $allSuites
                 $first = Get-BuildArtifactHash
+                [xml] $pom = Get-Content -Raw -LiteralPath 'pom.xml'
+                $jar = (Get-ChildItem -LiteralPath 'target' -Filter '*.jar' -File).FullName
+                & "$PSScriptRoot/test-archive.ps1" -Scratch $scratch.FullName -Jar $jar -GroupId $pom.project.groupId -ArtifactId $pom.project.artifactId
             }
-        }
-        if ($Gate -in @('All', 'V04')) {
-            & "$PSScriptRoot/test-compiler.ps1" -Scratch $scratch.FullName -Repository $mavenRepo
-            & "$PSScriptRoot/test-artifact-boundary.ps1" -Scratch $scratch.FullName -Repository $mavenRepo
         }
     } finally {
         Pop-Location
@@ -91,6 +89,16 @@ try {
             $second = Get-BuildArtifactHash
             if ($first -ne $second) { throw "JAR digest changed: $first and $second" }
             Write-Host "Independent offline builds produced SHA-256 $first."
+        } finally {
+            Pop-Location
+        }
+    }
+    if ($Gate -in @('All', 'V04')) {
+        Push-Location $service
+        try {
+            & "$PSScriptRoot/test-compiler.ps1" -Scratch $scratch.FullName -Repository $mavenRepo
+            & "$PSScriptRoot/test-artifact-boundary.ps1" -Scratch $scratch.FullName -Repository $mavenRepo
+            & "$PSScriptRoot/test-architecture.ps1" -Scratch $scratch.FullName -Repository $mavenRepo
         } finally {
             Pop-Location
         }

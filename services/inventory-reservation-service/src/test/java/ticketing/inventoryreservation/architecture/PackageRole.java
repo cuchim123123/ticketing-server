@@ -46,4 +46,10 @@ record PackageRole(String feature, Layer layer, List<String> sections) {
   boolean isCore() {
     return layer == Layer.DOMAIN || layer == Layer.APPLICATION || layer == Layer.SHARED;
   }
+
+  boolean isInboundPort() {
+    return layer == Layer.APPLICATION
+        && sections.size() >= 2
+        && sections.subList(0, 2).equals(List.of("ports", "inbound"));
+  }
 }

@@ -39,4 +39,4 @@ jobs:
       - shell: pwsh
         env:
           TICKETING_CI_SERVICE: ${{ matrix.service }}
-        run: ./scripts/verify.ps1 -Service $env:TICKETING_CI_SERVICE
+        run: ./scripts/verify.ps1 -Service $env:TICKETING_CI_SERVICE -ColdCache

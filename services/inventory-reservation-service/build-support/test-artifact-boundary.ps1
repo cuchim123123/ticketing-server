@@ -8,12 +8,10 @@ $service = Split-Path -Parent $PSScriptRoot
 $wrapperName = if ($IsWindows) { 'mvnw.cmd' } else { 'mvnw' }
 $settings = Join-Path $PSScriptRoot 'maven-settings.xml'
 $project = New-Item -ItemType Directory -Path (Join-Path $Scratch 'artifact-boundary')
-$fixtureRepo = Join-Path $project.FullName 'maven'
-Copy-Item -LiteralPath $Repository -Destination $fixtureRepo -Recurse
 $pom = Join-Path $project.FullName 'pom.xml'
 
 function New-FixtureArtifact($Group, $Artifact, $Dependency = '') {
-    $dir = Join-Path $fixtureRepo "$($Group.Replace('.', '/'))/$Artifact/1.0.0"
+    $dir = Join-Path $Repository "$($Group.Replace('.', '/'))/$Artifact/1.0.0"
     $null = New-Item -ItemType Directory -Force -Path $dir
     @"
 <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -39,7 +37,7 @@ $dependency.InnerXml = '<groupId>fixture</groupId><artifactId>bridge</artifactId
 $null = $sourcePom.Project.SelectSingleNode("*[local-name()='dependencies']").AppendChild($dependency)
 $sourcePom.Save($pom)
 $mavenArgs = @('-B', '-ntp', '-o', '-s', $settings, '-gs', $settings,
-    "-Dmaven.repo.local=$fixtureRepo", '-f', $pom, 'validate')
+    "-Dmaven.repo.local=$Repository", '-f', $pom, 'validate')
 
 Push-Location $service
 try {

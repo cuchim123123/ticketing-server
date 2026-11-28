@@ -56,6 +56,96 @@ final class TransportFixtureTest {
   }
 
   @Test
+  void acceptsMatchingInboundInterfaceWithWrappedPayloads() throws Exception {
+    var path = "booking.presentation.http.listbookings";
+    var issues =
+        FixtureRunner.inspect(
+            scratch,
+            withAnnotations(
+                feature(path, "ListBookingsRequest", "public record ListBookingsRequest() {}"),
+                feature(path, "ListBookingsResponse", "public record ListBookingsResponse() {}"),
+                feature(
+                    "booking.application.ports.inbound.listbookings",
+                    "ListBookingsUseCase",
+                    "public interface ListBookingsUseCase { void list(); }"),
+                feature(
+                    path,
+                    "ListBookingsController",
+                    """
+            import fixture.service.modules.booking.application.ports.inbound.listbookings.ListBookingsUseCase;
+            import java.util.List;
+            import org.springframework.web.bind.annotation.GetMapping;
+            import org.springframework.web.bind.annotation.RequestBody;
+            public final class ListBookingsController {
+              @GetMapping public List<ListBookingsResponse> dispatch(
+                  @RequestBody List<ListBookingsRequest> body, ListBookingsUseCase useCase) {
+                useCase.list();
+                return List.of();
+              }
+            }
+            """)));
+    assertTrue(issues.isEmpty(), issues::toString);
+  }
+
+  @Test
+  void rejectsOutboundAccessSecondHandlerAndMixedBody() throws Exception {
+    var issues =
+        FixtureRunner.inspect(
+            scratch,
+            withAnnotations(
+                feature(HTTP, "GetBookingRequest", "public record GetBookingRequest() {}"),
+                feature(HTTP, "GetBookingResponse", "public record GetBookingResponse() {}"),
+                feature(
+                    "booking.application.queries.getbooking",
+                    "GetBookingHandler",
+                    "public final class GetBookingHandler { public void run() {} }"),
+                feature(
+                    "booking.application.queries.listbookings",
+                    "ListBookingsHandler",
+                    "public final class ListBookingsHandler { public void run() {} }"),
+                feature(
+                    "booking.application.ports.outbound",
+                    "StorePort",
+                    "public interface StorePort { void write(); }"),
+                feature(
+                    HTTP,
+                    "GetBookingController",
+                    """
+            import fixture.service.modules.booking.application.ports.outbound.StorePort;
+            import fixture.service.modules.booking.application.queries.getbooking.GetBookingHandler;
+            import fixture.service.modules.booking.application.queries.listbookings.ListBookingsHandler;
+            import java.util.Map;
+            import org.springframework.web.bind.annotation.GetMapping;
+            import org.springframework.web.bind.annotation.RequestBody;
+            public final class GetBookingController {
+              @GetMapping public GetBookingResponse dispatch(
+                  @RequestBody Map<GetBookingResponse, GetBookingRequest> body,
+                  StorePort store, GetBookingHandler handler, ListBookingsHandler second) {
+                handler.run();
+                second.run();
+                store.write();
+                return new GetBookingResponse();
+              }
+            }
+            """)));
+    assertTrue(
+        issues.contains(
+            "A4 source GetBookingController.java -> fixture.service.modules.booking.application.ports.outbound.StorePort"),
+        issues::toString);
+    assertTrue(
+        issues.contains(
+            "A4 multiple use-case dispatch targets: fixture.service.modules.booking.presentation.http.getbooking.GetBookingController"),
+        issues::toString);
+    assertTrue(
+        issues.stream()
+            .anyMatch(
+                issue ->
+                    issue.startsWith(
+                        "A5 HTTP request body: fixture.service.modules.booking.presentation.http.getbooking.GetBookingController.dispatch(")),
+        issues::toString);
+  }
+
+  @Test
   void rejectsMixedControllerRolesDirectionAndPersistencePayloads() throws Exception {
     var issues =
         FixtureRunner.inspect(

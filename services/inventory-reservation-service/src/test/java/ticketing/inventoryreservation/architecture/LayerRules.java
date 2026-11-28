@@ -3,6 +3,7 @@ package ticketing.inventoryreservation.architecture;
 import java.util.Set;
 
 final class LayerRules {
+  private static final String RANDOM_INPUT = "java.util.random.RandomGenerator";
   private static final Set<String> PURE_JAVA_PACKAGES =
       Set.of(
           "java.lang",
@@ -12,6 +13,7 @@ final class LayerRules {
           "java.time.temporal",
           "java.util",
           "java.util.function",
+          "java.util.regex",
           "java.util.stream");
   private static final Set<String> AMBIENT_TYPES =
       Set.of(
@@ -51,7 +53,8 @@ final class LayerRules {
       return projectEdge(source, PackageRole.parse(base, targetPackage));
     }
     if (source.isCore()
-        && (!PURE_JAVA_PACKAGES.contains(targetPackage) || AMBIENT_TYPES.contains(targetType))) {
+        && ((!PURE_JAVA_PACKAGES.contains(targetPackage) && !RANDOM_INPUT.equals(targetType))
+            || AMBIENT_TYPES.contains(targetType))) {
       return "A1";
     }
     if (source.layer() == PackageRole.Layer.PRESENTATION && !allowedTransport(targetPackage)) {
@@ -98,8 +101,8 @@ final class LayerRules {
       case PRESENTATION ->
           (target.layer() == PackageRole.Layer.PRESENTATION && sameTransportUseCase(source, target))
                   || (target.layer() == PackageRole.Layer.APPLICATION
-                      && Set.of("commands", "queries", "ports", "models", "exceptions")
-                          .contains(target.section()))
+                      && (Set.of("models", "exceptions").contains(target.section())
+                          || isMatchingEntryPoint(source, target)))
               ? ""
               : "A4";
       case INFRASTRUCTURE ->
@@ -112,6 +115,17 @@ final class LayerRules {
               : "A3";
       default -> "";
     };
+  }
+
+  private static boolean isMatchingEntryPoint(PackageRole source, PackageRole target) {
+    if (source.sections().size() < 2) {
+      return false;
+    }
+    var sections = target.sections();
+    var useCase = source.sections().get(1);
+    return sections.equals(java.util.List.of("commands", useCase))
+        || sections.equals(java.util.List.of("queries", useCase))
+        || sections.equals(java.util.List.of("ports", "inbound", useCase));
   }
 
   private static boolean sameTransportUseCase(PackageRole source, PackageRole target) {

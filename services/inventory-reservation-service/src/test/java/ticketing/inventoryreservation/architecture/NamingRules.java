@@ -39,6 +39,17 @@ final class NamingRules {
     return "";
   }
 
+  static String invalidMember(PackageRole role, String name) {
+    if (role.layer() == PackageRole.Layer.DOMAIN) {
+      return invalidDomain(role, name);
+    }
+    if (role.layer() == PackageRole.Layer.APPLICATION
+        && name.matches(".+(Command|Query|Handler|Result|UseCase)")) {
+      return "A5 application role requires its own file";
+    }
+    return name.endsWith("Entity") ? invalid(role, name) : "";
+  }
+
   private static String invalidDomain(PackageRole role, String name) {
     if (!MODEL_PACKAGES.contains(role.section())
         && !Set.of("events", "policies", "exceptions", "services").contains(role.section())) {
@@ -59,9 +70,15 @@ final class NamingRules {
           role.section().equals("commands")
               ? List.of("Command", "Handler", "Result")
               : List.of("Query", "Handler", "Result");
-      if (role.sections().size() < 2 || !matchesUseCase(role, name, suffixes)) {
+      if (role.sections().size() != 2 || !matchesUseCase(role, name, suffixes)) {
         return "A5 application use-case name or package";
       }
+    }
+    if (role.isInboundPort()
+        && (role.sections().size() != 3
+            || !name.endsWith("UseCase")
+            || !name.equalsIgnoreCase(role.sections().get(2) + "UseCase"))) {
+      return "A5 inbound port name or package";
     }
     return "";
   }

@@ -12,129 +12,75 @@ final class RuleFixtureTest {
   @TempDir Path scratch;
 
   @Test
-  void acceptsJavaBusinessNamesAndPureTypes() throws Exception {
+  void checksClassEdgesAndErasedImportsIndependently() throws Exception {
     var issues =
         inspect(
-            feature("booking.domain.aggregates", "Booking", "public final class Booking {}"),
-            feature("booking.domain.entities", "Ticket", "public final class Ticket {}"),
-            feature("booking.domain.valueobjects", "Email", "public record Email(String value) {}"),
-            feature(
-                "booking.domain.valueobjects",
-                "BookingId",
-                "public record BookingId(String value) {}"),
-            feature(
-                "booking.domain.valueobjects",
-                "Identity",
-                "public record Identity(String value) {}"),
-            feature(
-                "booking.domain.valueobjects",
-                "Money",
-                """
-            public final class Money {
-              private final int value;
-              public Money(int value) { this.value = value; }
-              public int amount() { return value; }
-            }
-            """),
-            feature(
-                "booking.domain.events", "BookingConfirmed", "public record BookingConfirmed() {}"),
-            feature(
-                "booking.domain.policies",
-                "CancellationPolicy",
-                "public interface CancellationPolicy {}"),
-            feature(
-                "booking.domain.exceptions",
-                "InvalidEmailException",
-                """
-            public final class InvalidEmailException extends RuntimeException {}
-            """),
             feature(
                 "booking.application.ports",
-                "BookingRepository",
+                "ReadPort",
                 """
-            public interface BookingRepository {}
-            """),
-            feature(
-                "booking.infrastructure.persistence.jpa",
-                "BookingEntity",
-                "public final class BookingEntity {}"),
-            feature(
-                "booking.infrastructure.persistence.jpa",
-                "BookingJpaEntity",
-                "public final class BookingJpaEntity {}"),
-            feature(
-                "booking.infrastructure.persistence.jpa",
-                "BookingPersistenceMapper",
-                """
-            import fixture.service.modules.booking.domain.aggregates.Booking;
-            public final class BookingPersistenceMapper {
-              public Booking map(BookingJpaEntity row) { return new Booking(); }
-            }
+            import java.io.File;
+            public interface ReadPort { java.sql.Connection read(); }
             """));
-    assertTrue(issues.isEmpty(), issues::toString);
+    assertTrue(issues.contains("A1 source ReadPort.java -> java.io.File"), issues::toString);
+    assertTrue(
+        issues.stream()
+            .anyMatch(
+                issue ->
+                    issue.startsWith(
+                        "A1 Method <fixture.service.modules.booking.application.ports.ReadPort.read()> has return type <java.sql.Connection>")),
+        issues::toString);
   }
 
   @Test
-  void rejectsRoleSuffixesAndMisplacedTypes() throws Exception {
+  void detectsPackageCyclesWithoutClassCycles() throws Exception {
     var issues =
         inspect(
             feature(
-                "booking.domain.aggregates",
-                "BookingAggregate",
-                "public record BookingAggregate() {}"),
-            feature(
-                "booking.domain.aggregates",
-                "BookingAggregateRoot",
-                "public record BookingAggregateRoot() {}"),
-            feature("booking.domain.entities", "TicketEntity", "public record TicketEntity() {}"),
-            feature("booking.domain.valueobjects", "EmailVO", "public record EmailVO() {}"),
-            feature(
-                "booking.domain.valueobjects",
-                "MoneyValueObject",
-                "public record MoneyValueObject() {}"),
-            feature(
-                "booking.application.models",
-                "BookingJpaEntity",
-                "public record BookingJpaEntity() {}"),
-            feature(
-                "booking.application.commands.cancelbooking",
-                "CancelBooking",
-                "public record CancelBooking() {}"),
-            feature(
-                "booking.domain.valueobjects",
-                "Money",
+                "booking.domain.policies.left",
+                "LeftPolicy",
                 """
-            public final class Money {
-              private int cents;
-              public void setCents(int cents) { this.cents = cents; }
+            public record LeftPolicy(fixture.service.modules.booking.domain.policies.right.RightRule rule) {}
+            """),
+            feature("booking.domain.policies.left", "LeftRule", "public record LeftRule() {}"),
+            feature(
+                "booking.domain.policies.right",
+                "RightPolicy",
+                """
+            public record RightPolicy(fixture.service.modules.booking.domain.policies.left.LeftRule rule) {}
+            """),
+            feature("booking.domain.policies.right", "RightRule", "public record RightRule() {}"));
+    expect(issues, "A3 package cycle", "booking.domain.policies.right");
+    assertTrue(
+        issues.stream().noneMatch(issue -> issue.startsWith("A3 dependency cycle")),
+        issues::toString);
+  }
+
+  @Test
+  void allowsRegexAndRejectsImplicitShuffle() throws Exception {
+    var issues =
+        inspect(
+            feature(
+                "booking.domain.valueobjects",
+                "Label",
+                """
+            public record Label(String text) {
+              public boolean matches() { return java.util.regex.Pattern.matches("[a-z]+", text); }
             }
             """),
             feature(
-                "booking.domain.entities",
-                "Ticket",
+                "booking.domain.policies",
+                "OrderPolicy",
                 """
-            public final class Ticket {
-              public void setState(String state) {}
+            public final class OrderPolicy {
+              public void implicit(java.util.List<String> items) { java.util.Collections.shuffle(items); }
+              public void explicit(java.util.List<String> items, java.util.random.RandomGenerator random) {
+                java.util.Collections.shuffle(items, random);
+              }
             }
-            """),
-            feature("booking.domain.aggregates", "Utils", "public final class Utils {}"),
-            new ArchitectureFixture(
-                "fixture.service.misc", "Shortcut", "public final class Shortcut {}"));
-    for (var type :
-        Set.of(
-            "BookingAggregate",
-            "BookingAggregateRoot",
-            "TicketEntity",
-            "EmailVO",
-            "MoneyValueObject",
-            "BookingJpaEntity",
-            "CancelBooking",
-            "Money.setCents",
-            "Ticket.setState",
-            "Utils")) {
-      expect(issues, "A5", type);
-    }
-    expect(issues, "A3", "Shortcut");
+            """));
+    expect(issues, "A6 ambient call", "OrderPolicy.implicit");
+    assertTrue(issues.size() == 1, issues::toString);
   }
 
   @Test

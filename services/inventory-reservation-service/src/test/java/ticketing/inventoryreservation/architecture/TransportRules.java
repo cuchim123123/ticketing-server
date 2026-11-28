@@ -2,7 +2,10 @@ package ticketing.inventoryreservation.architecture;
 
 import com.tngtech.archunit.core.domain.JavaClass;
 import com.tngtech.archunit.core.domain.JavaMethod;
+import com.tngtech.archunit.core.domain.JavaParameterizedType;
+import com.tngtech.archunit.core.domain.JavaType;
 import java.util.Set;
+import java.util.stream.Stream;
 
 final class TransportRules {
   private static final String WEB = "org.springframework.web.bind.annotation.";
@@ -19,6 +22,8 @@ final class TransportRules {
           "org.springframework.messaging.handler.annotation.MessageMapping",
           "org.springframework.messaging.handler.annotation.SubscribeMapping");
   private static final String KAFKA = "org.springframework.kafka.annotation.KafkaListener";
+  private static final Set<String> BODY_CONTAINERS =
+      Set.of("java.util.List", "java.util.Set", "java.util.Optional");
 
   private TransportRules() {}
 
@@ -40,9 +45,28 @@ final class TransportRules {
     if (entries.size() > 1 || (role.section().equals("http") && entries.size() != 1)) {
       violations.add("A4 one entry point per use case and transport: " + type.getName());
     }
+    if (dispatchesMultipleUseCases(type)) {
+      violations.add("A4 multiple use-case dispatch targets: " + type.getName());
+    }
     if (role.section().equals("http")) {
       entries.forEach(entry -> examineHttpSignature(type, entry, violations));
     }
+  }
+
+  private static boolean dispatchesMultipleUseCases(JavaClass type) {
+    return Stream.concat(
+                type.getMethodCallsFromSelf().stream(), type.getMethodReferencesFromSelf().stream())
+            .map(access -> access.getTargetOwner())
+            .filter(owner -> owner.getPackageName().contains(".application."))
+            .filter(
+                owner ->
+                    owner.getSimpleName().endsWith("Handler")
+                        || owner.getPackageName().contains(".application.ports.inbound."))
+            .map(JavaClass::getName)
+            .distinct()
+            .limit(2)
+            .count()
+        > 1;
   }
 
   private static boolean isEntryPoint(JavaMethod method) {
@@ -61,32 +85,33 @@ final class TransportRules {
                     || parameter.isAnnotatedWith(WEB + "RequestPart"))
         .forEach(
             parameter -> {
-              if (parameter.getType().getAllInvolvedRawTypes().stream()
-                  .noneMatch(raw -> matches(controller, raw, useCase + "Request"))) {
+              if (!isPayload(controller, parameter.getType(), useCase + "Request", false)) {
                 issues.add("A5 HTTP request body: " + entry.getFullName());
               }
             });
-    var returned = entry.getReturnType().getAllInvolvedRawTypes();
-    for (var raw : returned) {
-      if (!isResponseWrapper(raw) && !matches(controller, raw, useCase + "Response")) {
-        issues.add("A5 HTTP response payload: " + entry.getFullName() + " -> " + raw.getName());
-      }
+    var returned = entry.getReturnType();
+    if (!isPayload(controller, returned, useCase + "Response", true)) {
+      issues.add("A5 HTTP response payload: " + entry.getFullName() + " -> " + returned.getName());
     }
   }
 
-  private static boolean matches(JavaClass controller, JavaClass raw, String name) {
-    return raw.getPackageName().equals(controller.getPackageName())
-        && raw.getSimpleName().equals(name);
-  }
-
-  private static boolean isResponseWrapper(JavaClass raw) {
-    return Set.of(
-            "void",
-            "java.lang.Void",
-            "org.springframework.http.ResponseEntity",
-            "java.util.List",
-            "java.util.Set",
-            "java.util.Optional")
-        .contains(raw.getName());
+  private static boolean isPayload(
+      JavaClass controller, JavaType type, String name, boolean responseRoot) {
+    var raw = type.toErasure();
+    if (type instanceof JavaClass) {
+      return (raw.getPackageName().equals(controller.getPackageName())
+              && raw.getSimpleName().equals(name))
+          || (responseRoot && Set.of("void", "java.lang.Void").contains(raw.getName()));
+    }
+    if (!(type instanceof JavaParameterizedType container)
+        || container.getActualTypeArguments().size() != 1) {
+      return false;
+    }
+    var element = container.getActualTypeArguments().getFirst();
+    if (responseRoot && raw.getName().equals("org.springframework.http.ResponseEntity")) {
+      return element.getName().equals("java.lang.Void")
+          || isPayload(controller, element, name, false);
+    }
+    return BODY_CONTAINERS.contains(raw.getName()) && isPayload(controller, element, name, false);
   }
 }
