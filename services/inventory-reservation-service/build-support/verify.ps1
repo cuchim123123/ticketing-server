@@ -107,3 +107,6 @@ try {
 } finally {
     Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
 }
+
+# The negative probes validate nonzero Maven exits. Report the verifier's own status to callers.
+exit 0
