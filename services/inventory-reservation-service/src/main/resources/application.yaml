@@ -49,3 +49,8 @@ ticketing:
     probe-timeout: 2s
     max-concurrent-probes: 16
     otel-export-timeout: 2s
+  security:
+    issuer: ${JWT_ISSUER:ticketing-identity-service}
+    audience: ${JWT_AUDIENCE:ticketing-api}
+    public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
+    jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}

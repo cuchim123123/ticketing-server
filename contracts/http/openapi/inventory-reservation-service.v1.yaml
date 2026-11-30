@@ -1,0 +1,46 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Platform — Inventory & Reservation Service API
+  version: 1.0.0
+  description: >
+    Authoritative Redis Cluster + Lua + SQS FIFO ordered handoff + DynamoDB async journal
+    service per ADR-01 and ADR-02. Returns 201 HELD ONLY after positive SQS FIFO ACK while
+    lease remains valid; returns 202 PROCESSING on ambiguous handoff without resetting deadlines.
+servers:
+  - url: /api/v1
+paths:
+  /reservations:
+    post:
+      operationId: reserveInventory
+      summary: Atomically reserve one or more ticket categories within assigned escrow lane
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '201': { description: HELD after durable SQS FIFO ACK }
+        '202': { description: PROCESSING / ambiguous handoff; poll operation status with same key }
+        '409': { description: Stock/cap/limit/guard/idempotency conflict }
+  /reservations/operations/{operationId}:
+    get:
+      operationId: getReservationOperation
+      summary: Authoritative lookup of a reservation operation status and frozen deadline
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Operation status }
+        '404': { description: Unknown operation }
+  /admin/inventory/performances/{performanceId}:
+    get:
+      operationId: getPerformanceInventory
+      summary: Authoritative per-category conservation and lane epoch view (ORGANIZER_ADMIN)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Inventory buckets and lane status }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
