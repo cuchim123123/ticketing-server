@@ -1,0 +1,26 @@
+server:
+  port: ${SERVER_PORT:8089}
+  shutdown: graceful
+
+management:
+  server:
+    port: ${MANAGEMENT_PORT:9089}
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+spring:
+  application:
+    name: read-projection-service
+
+ticketing:
+  security:
+    issuer: ${TICKETING_JWT_ISSUER:ticketing-identity-service}
+    audience: ${TICKETING_JWT_AUDIENCE:ticketing-api}
+    public-key-pem: ${TICKETING_JWT_PUBLIC_KEY_PEM:}
+    jwks-uri: ${TICKETING_JWT_JWKS_URI:}

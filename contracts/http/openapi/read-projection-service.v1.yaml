@@ -1,0 +1,48 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Read Projection & Realtime SSE Service API
+  version: 1.0.0
+  description: Generation-fenced public snapshots, per-offer availability (sum_lanes min(stock, quota)), PUBLIC -> RESTRICTED privacy barriers, shadow-generation rebuilds, and authenticated Bearer-only booking SSE.
+paths:
+  /api/v1/public/catalog-snapshot:
+    get:
+      summary: Generation-fenced public catalog snapshot (PUBLIC items only)
+      responses:
+        '200': { description: Public snapshot with generation ETag }
+  /api/v1/public/performances/{performanceId}/availability:
+    get:
+      summary: Per-offer availability computed as sum_lanes min(availableSourceStock, remainingOfferQuota)
+      responses:
+        '200': { description: Offer availability views }
+  /api/v1/bookings/{bookingId}/stream:
+    get:
+      summary: Authenticated private booking SSE stream (Authorization Bearer ONLY; rejects query tokens; Last-Event-ID replay)
+      responses:
+        '200': { description: text/event-stream with snapshot + cursor replay }
+        '400': { description: Query token forbidden (SEC-004) }
+        '403': { description: Forbidden }
+  /api/v1/internal/projections/events/catalog:
+    post:
+      summary: Apply version-fenced catalog event
+      responses:
+        '200': { description: Applied status }
+  /api/v1/internal/projections/events/campaign:
+    post:
+      summary: Apply version-fenced campaign event with PUBLIC -> RESTRICTED privacy purge barrier
+      responses:
+        '200': { description: Applied / privacy-purged status }
+  /api/v1/internal/projections/events/availability:
+    post:
+      summary: Apply lane stock/quota snapshot and publish generation-fenced public snapshot
+      responses:
+        '200': { description: Computed availability }
+  /api/v1/internal/projections/events/booking:
+    post:
+      summary: Apply booking event and fan out to private SSE broker
+      responses:
+        '200': { description: Sequence assigned }
+  /api/v1/internal/projections/rebuild:
+    post:
+      summary: Execute shadow-generation projection rebuild with concurrent delta replay and atomic generation cutover
+      responses:
+        '200': { description: Cutover summary }

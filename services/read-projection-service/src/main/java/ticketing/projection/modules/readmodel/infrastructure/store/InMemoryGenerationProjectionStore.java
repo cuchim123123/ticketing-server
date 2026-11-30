@@ -1,0 +1,230 @@
+package ticketing.projection.modules.readmodel.infrastructure.store;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import ticketing.projection.modules.readmodel.application.models.BookingProjectionView;
+import ticketing.projection.modules.readmodel.application.models.BookingStreamEvent;
+import ticketing.projection.modules.readmodel.application.models.CampaignProjectionView;
+import ticketing.projection.modules.readmodel.application.models.EventListingView;
+import ticketing.projection.modules.readmodel.application.models.OfferAvailabilityView;
+import ticketing.projection.modules.readmodel.application.ports.outbound.ProjectionStorePort;
+
+public final class InMemoryGenerationProjectionStore implements ProjectionStorePort {
+  private final AtomicLong activeGen = new AtomicLong(1L);
+  private final AtomicLong maxAllocatedGen = new AtomicLong(1L);
+  private final Set<UUID> processedEvents = ConcurrentHashMap.newKeySet();
+  private final Map<Long, GenerationBucket> buckets = new ConcurrentHashMap<>();
+  private final Map<UUID, Long> privacyTombstones = new ConcurrentHashMap<>();
+  private final Map<UUID, AtomicLong> bookingSequences = new ConcurrentHashMap<>();
+  private final Map<UUID, List<BookingStreamEvent>> bookingEventLogs = new ConcurrentHashMap<>();
+
+  public InMemoryGenerationProjectionStore() {
+    buckets.put(1L, new GenerationBucket());
+  }
+
+  @Override
+  public long activeGeneration() {
+    return activeGen.get();
+  }
+
+  @Override
+  public boolean markEventProcessedOnce(UUID eventId) {
+    return processedEvents.add(eventId);
+  }
+
+  @Override
+  public boolean upsertEventListing(long generation, EventListingView listing) {
+    GenerationBucket bucket = bucket(generation);
+    final boolean[] applied = {false};
+    bucket.events.compute(
+        listing.eventId(),
+        (k, existing) -> {
+          if (existing != null && listing.sourceVersion() < existing.sourceVersion()) {
+            return existing;
+          }
+          applied[0] = true;
+          return listing;
+        });
+    return applied[0];
+  }
+
+  @Override
+  public List<EventListingView> listPublicEvents(long generation) {
+    return bucket(generation).events.values().stream()
+        .filter(e -> "PUBLISHED".equalsIgnoreCase(e.status()))
+        .sorted(Comparator.comparing(EventListingView::slug))
+        .toList();
+  }
+
+  @Override
+  public boolean upsertCampaign(long generation, CampaignProjectionView campaign) {
+    Long tombstoneRev = privacyTombstones.get(campaign.campaignId());
+    if (tombstoneRev != null
+        && "PUBLIC".equalsIgnoreCase(campaign.visibility())
+        && campaign.revision() <= tombstoneRev) {
+      return false;
+    }
+    GenerationBucket bucket = bucket(generation);
+    final boolean[] applied = {false};
+    bucket.campaigns.compute(
+        campaign.campaignId(),
+        (k, existing) -> {
+          if (existing != null && campaign.revision() < existing.revision()) {
+            return existing;
+          }
+          applied[0] = true;
+          return campaign;
+        });
+    return applied[0];
+  }
+
+  @Override
+  public Optional<CampaignProjectionView> findCampaign(long generation, UUID campaignId) {
+    return Optional.ofNullable(bucket(generation).campaigns.get(campaignId));
+  }
+
+  @Override
+  public List<CampaignProjectionView> listPublicCampaigns(long generation) {
+    return bucket(generation).campaigns.values().stream()
+        .filter(c -> "PUBLIC".equalsIgnoreCase(c.visibility()))
+        .filter(
+            c -> {
+              Long tomb = privacyTombstones.get(c.campaignId());
+              return tomb == null || c.revision() > tomb;
+            })
+        .sorted(Comparator.comparing(CampaignProjectionView::name))
+        .toList();
+  }
+
+  @Override
+  public void recordPrivacyTombstone(UUID campaignId, long revision, Instant purgedAt) {
+    privacyTombstones.merge(campaignId, revision, Math::max);
+  }
+
+  @Override
+  public Optional<Long> findPrivacyTombstoneRevision(UUID campaignId) {
+    return Optional.ofNullable(privacyTombstones.get(campaignId));
+  }
+
+  @Override
+  public boolean upsertOfferAvailability(long generation, OfferAvailabilityView availability) {
+    GenerationBucket bucket = bucket(generation);
+    String key = availability.performanceId() + ":" + availability.offerId();
+    final boolean[] applied = {false};
+    bucket.availability.compute(
+        key,
+        (k, existing) -> {
+          if (existing != null && availability.sourceVersion() < existing.sourceVersion()) {
+            return existing;
+          }
+          applied[0] = true;
+          return availability;
+        });
+    return applied[0];
+  }
+
+  @Override
+  public List<OfferAvailabilityView> listAvailabilityForPerformance(
+      long generation, UUID performanceId) {
+    return bucket(generation).availability.values().stream()
+        .filter(a -> a.performanceId().equals(performanceId))
+        .sorted(Comparator.comparing(a -> a.offerId().toString()))
+        .toList();
+  }
+
+  @Override
+  public BookingStreamEvent recordBookingUpdate(
+      long generation,
+      UUID bookingId,
+      UUID customerId,
+      String bookingStatus,
+      String paymentStatus,
+      String fulfillmentStatus,
+      long sourceVersion,
+      String eventType,
+      String payloadJson,
+      Instant occurredAt) {
+    long seq =
+        bookingSequences.computeIfAbsent(bookingId, k -> new AtomicLong(0L)).incrementAndGet();
+    BookingStreamEvent event =
+        new BookingStreamEvent(seq, bookingId, eventType, payloadJson, occurredAt);
+    List<BookingStreamEvent> log =
+        bookingEventLogs.computeIfAbsent(bookingId, k -> new ArrayList<>());
+    synchronized (log) {
+      log.add(event);
+    }
+    GenerationBucket bucket = bucket(generation);
+    bucket.bookings.compute(
+        bookingId,
+        (k, existing) -> {
+          if (existing != null && sourceVersion < existing.sourceVersion()) {
+            return existing;
+          }
+          List<BookingStreamEvent> snapshot;
+          synchronized (log) {
+            snapshot = List.copyOf(log);
+          }
+          return new BookingProjectionView(
+              bookingId,
+              customerId,
+              bookingStatus,
+              paymentStatus,
+              fulfillmentStatus,
+              seq,
+              sourceVersion,
+              occurredAt,
+              snapshot);
+        });
+    return event;
+  }
+
+  @Override
+  public Optional<BookingProjectionView> findBookingProjection(long generation, UUID bookingId) {
+    return Optional.ofNullable(bucket(generation).bookings.get(bookingId));
+  }
+
+  @Override
+  public List<BookingStreamEvent> listBookingEventsAfter(UUID bookingId, long afterSequence) {
+    List<BookingStreamEvent> log = bookingEventLogs.get(bookingId);
+    if (log == null) {
+      return List.of();
+    }
+    synchronized (log) {
+      return log.stream().filter(e -> e.sequence() > afterSequence).toList();
+    }
+  }
+
+  @Override
+  public long allocateShadowGeneration() {
+    long next = maxAllocatedGen.incrementAndGet();
+    buckets.put(next, new GenerationBucket());
+    return next;
+  }
+
+  @Override
+  public void cutoverActiveGeneration(long shadowGeneration) {
+    if (!buckets.containsKey(shadowGeneration)) {
+      throw new IllegalArgumentException("Unknown shadow generation: " + shadowGeneration);
+    }
+    activeGen.set(shadowGeneration);
+  }
+
+  private GenerationBucket bucket(long generation) {
+    return buckets.computeIfAbsent(generation, k -> new GenerationBucket());
+  }
+
+  private static final class GenerationBucket {
+    private final Map<UUID, EventListingView> events = new ConcurrentHashMap<>();
+    private final Map<UUID, CampaignProjectionView> campaigns = new ConcurrentHashMap<>();
+    private final Map<String, OfferAvailabilityView> availability = new ConcurrentHashMap<>();
+    private final Map<UUID, BookingProjectionView> bookings = new ConcurrentHashMap<>();
+  }
+}
