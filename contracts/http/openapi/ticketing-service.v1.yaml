@@ -1,0 +1,43 @@
+openapi: 3.1.0
+info:
+  title: Ticketing, ES256 QR Credentials & Gate Check-In Service API
+  version: 1.0.0
+  description: ADR-06 & ADR-07 authoritative ticket issuance, pre-issuance BLOCKED tombstones, ES256 QR retrieval (no-store), and atomic single-use gate check-in.
+paths:
+  /api/v1/tickets:
+    get:
+      summary: List customer ticket metadata (without raw QR tokens)
+      responses:
+        '200': { description: Ticket list }
+  /api/v1/tickets/{ticketId}/credential:
+    get:
+      summary: Authoritative owner retrieval of live ES256 signed QR credential (Cache-Control no-store)
+      responses:
+        '200': { description: Live credential }
+        '403': { description: Forbidden }
+        '409': { description: Ticket blocked }
+  /api/v1/gate/check-in:
+    post:
+      summary: Online single-use ES256 QR redemption for GATE_OPERATOR
+      responses:
+        '200': { description: Admission result (ADMITTED / ALREADY_USED / INVALID_SIGNATURE / ENTITLEMENT_BLOCKED / CHECKIN_WINDOW_CLOSED) }
+  /api/v1/internal/performance-gates:
+    post:
+      summary: Register or update performance check-in window and cancellation policy
+      responses:
+        '200': { description: Gate registered }
+  /api/v1/internal/performance-gates/{performanceId}/close:
+    post:
+      summary: Organizer performance cancellation gate closure barrier (CV-15)
+      responses:
+        '200': { description: Gate closed and entitlements blocked }
+  /api/v1/internal/bookings/{bookingId}/block-entitlement:
+    post:
+      summary: Irreversibly block booking entitlement (supporting pre-issuance BLOCKED tombstone, CV-10/25/26)
+      responses:
+        '200': { description: Entitlement blocked }
+  /api/v1/internal/bookings/{bookingId}/issue-tickets:
+    post:
+      summary: Issue exact cardinality of ES256 signed QR tickets with post-commit AVAILABLE verification before K
+      responses:
+        '200': { description: Tickets issued and verified AVAILABLE }

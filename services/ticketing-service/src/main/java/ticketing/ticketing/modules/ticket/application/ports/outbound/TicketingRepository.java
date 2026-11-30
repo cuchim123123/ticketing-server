@@ -1,0 +1,48 @@
+package ticketing.ticketing.modules.ticket.application.ports.outbound;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import ticketing.ticketing.modules.ticket.domain.aggregates.BookingEntitlement;
+import ticketing.ticketing.modules.ticket.domain.aggregates.PerformanceGate;
+import ticketing.ticketing.modules.ticket.domain.entities.Ticket;
+
+public interface TicketingRepository {
+  Optional<PerformanceGate> findGate(UUID performanceId);
+
+  Optional<PerformanceGate> findGateForUpdate(UUID performanceId);
+
+  PerformanceGate saveGate(PerformanceGate gate);
+
+  Optional<BookingEntitlement> findEntitlement(UUID bookingId);
+
+  List<BookingEntitlement> findEntitlementsByPerformance(UUID performanceId);
+
+  BookingEntitlement saveEntitlement(BookingEntitlement entitlement);
+
+  List<Ticket> findTicketsByBooking(UUID bookingId);
+
+  Optional<Ticket> findTicketById(UUID ticketId);
+
+  List<Ticket> saveAllTickets(List<Ticket> tickets);
+
+  boolean markTicketUsedAtomically(
+      UUID ticketId, UUID performanceId, UUID gateOperatorId, Instant checkedInAt);
+
+  boolean recordInboxOnce(
+      UUID messageId, String producer, UUID operationId, String messageType, Instant now);
+
+  void enqueueOutbox(
+      UUID id,
+      String aggregateType,
+      UUID aggregateId,
+      long aggregateVersion,
+      String eventType,
+      String destinationType,
+      String topicOrQueue,
+      String partitionOrGroupKey,
+      UUID operationId,
+      String payloadJson,
+      Instant now);
+}
