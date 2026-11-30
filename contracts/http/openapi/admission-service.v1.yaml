@@ -1,0 +1,52 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Platform — Admission & Waiting Room Service API
+  version: 1.0.0
+  description: >
+    Durable PostgreSQL waiting-room authority per ADR-03 with CSPRNG + HMAC-SHA256 cohort freeze,
+    2-minute non-renewable permits, CAS performance/lane binding, and AIMD adaptive capacity control.
+servers:
+  - url: /api/v1
+paths:
+  /admin/admission/waiting-rooms:
+    post:
+      operationId: openWaitingRoom
+      summary: Open or prepare a campaign waiting room (ORGANIZER_ADMIN / INTERNAL_SERVICE)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Waiting room opened }
+  /waiting-rooms/{campaignId}/snapshot:
+    get:
+      operationId: getPublicSnapshot
+      summary: Public aggregate waiting-room counts and progress (cacheable)
+      responses:
+        '200': { description: Aggregate public snapshot }
+  /waiting-rooms/{campaignId}/entries:
+    post:
+      operationId: joinQueue
+      summary: Join waiting room idempotently (returns existing active entry on reconnect)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: New queue entry created }
+        '200': { description: Existing active queue entry returned }
+  /waiting-rooms/{campaignId}/status:
+    get:
+      operationId: getMyQueueStatus
+      summary: Authenticated private queue status, adaptive poll interval, and grant/binding state
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Private status }
+  /admission/grants/{grantId}/bindings:
+    post:
+      operationId: bindGrant
+      summary: CAS bind or safely rebind active permit to performance/lane with signed evidence
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Active binding with signed evidence }
+        '409': { description: Rebind blocked by consumed or unknown prior lane state }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
