@@ -77,4 +77,21 @@ public class IdentityOutboxJpaEntity {
   public String getStatus() {
     return status;
   }
+
+  public UUID getAggregateId() {
+    return aggregateId;
+  }
+
+  public String getPayload() {
+    return payload;
+  }
+
+  public Instant getOccurredAt() {
+    return occurredAt;
+  }
+
+  public void markPublished(Instant now) {
+    this.status = "PUBLISHED";
+    this.publishedAt = now;
+  }
 }

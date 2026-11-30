@@ -1,12 +1,23 @@
 package ticketing.payment.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
 import ticketing.payment.modules.payment.application.commands.authorizesaferelease.AuthorizeSafeReleaseHandler;
 import ticketing.payment.modules.payment.application.commands.closeinitiationgate.CloseInitiationGateHandler;
 import ticketing.payment.modules.payment.application.commands.initiateattempt.InitiateAttemptHandler;
@@ -22,10 +33,13 @@ import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessi
 import ticketing.payment.modules.payment.application.queries.getpaymentsessionbybooking.GetPaymentSessionByBookingHandler;
 import ticketing.payment.modules.payment.application.queries.listpaymentproviders.ListPaymentProvidersHandler;
 import ticketing.payment.modules.payment.application.queries.listquarantinedpayments.ListQuarantinedPaymentsHandler;
+import ticketing.payment.modules.payment.infrastructure.grpc.PaymentGrpcServer;
+import ticketing.payment.modules.payment.infrastructure.messaging.PaymentMessagingRuntimeWorker;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentReadDao;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataClosureTombstoneRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentAttemptRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentOutboxRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentQuarantineRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataRefundOperationRepository;
@@ -92,6 +106,7 @@ public class PaymentModuleConfiguration {
       SpringDataPaymentQuarantineRepository quarantineRepository,
       SpringDataRefundOperationRepository refundRepository,
       SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository,
+      SpringDataPaymentOutboxRepository outboxRepository,
       Clock clock) {
     return new JpaPaymentSessionRepository(
         sessionRepository,
@@ -101,6 +116,7 @@ public class PaymentModuleConfiguration {
         quarantineRepository,
         refundRepository,
         releaseAuthorizationRepository,
+        outboxRepository,
         clock);
   }
 
@@ -190,5 +206,82 @@ public class PaymentModuleConfiguration {
       TransactionRunner transactions,
       Clock clock) {
     return new RequestRefundHandler(repository, providerRegistry, idGenerator, transactions, clock);
+  }
+
+  @Bean(destroyMethod = "close")
+  @Profile("!test")
+  SqsClient paymentSqsClient(PaymentInfrastructureProperties props) {
+    return SqsClient.builder()
+        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
+        .region(Region.of(props.effectiveAwsRegion()))
+        .credentialsProvider(
+            StaticCredentialsProvider.create(
+                AwsBasicCredentials.create(
+                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
+        .build();
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> paymentKafkaTemplate(PaymentInfrastructureProperties props) {
+    return new KafkaTemplate<>(
+        new DefaultKafkaProducerFactory<>(
+            Map.of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
+                props.effectiveKafkaBootstrapServers(),
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.ACKS_CONFIG,
+                "all")));
+  }
+
+  @Bean
+  @Profile("!test")
+  PaymentGrpcServer paymentGrpcServer(
+      PaymentInfrastructureProperties props,
+      GetPaymentSessionByBookingHandler getSessionHandler,
+      ListPaymentProvidersHandler listProvidersHandler,
+      ObjectMapper objectMapper) {
+    return new PaymentGrpcServer(
+        props.effectiveGrpcPort(), getSessionHandler, listProvidersHandler, objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  PaymentMessagingRuntimeWorker paymentMessagingRuntimeWorker(
+      PaymentInfrastructureProperties props,
+      SpringDataPaymentOutboxRepository outboxRepository,
+      SpringDataPaymentSessionRepository sessionRepository,
+      SpringDataPaymentAttemptRepository attemptRepository,
+      TransactionRunner transactions,
+      PrepareSessionHandler prepareSessionHandler,
+      CloseInitiationGateHandler closeGateHandler,
+      AuthorizeSafeReleaseHandler safeReleaseHandler,
+      RequestRefundHandler requestRefundHandler,
+      ReconcileAttemptHandler reconcileAttemptHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock) {
+    return new PaymentMessagingRuntimeWorker(
+        props.workersEnabled(),
+        outboxRepository,
+        sessionRepository,
+        attemptRepository,
+        transactions,
+        prepareSessionHandler,
+        closeGateHandler,
+        safeReleaseHandler,
+        requestRefundHandler,
+        reconcileAttemptHandler,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        props.effectiveCommandsQueueName(),
+        props.effectiveCatalogRepliesQueueName(),
+        props.effectiveEventsTopic());
   }
 }

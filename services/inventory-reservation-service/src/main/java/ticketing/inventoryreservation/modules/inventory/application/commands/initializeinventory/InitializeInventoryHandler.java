@@ -54,22 +54,33 @@ public final class InitializeInventoryHandler {
         int remainder = total % command.laneCount();
         laneShare.put(entry.getKey(), base + (laneId < remainder ? 1 : 0));
       }
-      Optional<MutationBatch> batch =
-          laneEngine.initializeCapacity(
+      final int currentLaneId = laneId;
+      boolean laneHandedOff =
+          laneEngine.executeSerialized(
               laneKey,
-              lease.epoch(),
-              lease.ownerInstanceId(),
-              command.operationId() + ":lane:" + laneId,
-              laneShare,
-              now);
-      if (batch.isPresent()) {
-        boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
-        if (!ack) {
-          throw new InventoryDomainException(
-              InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
-              "Failed to hand off capacity initialization batch for lane " + laneKey.fifoGroupId());
-        }
-        laneEngine.markDurableAck(laneKey, lease.epoch(), batch.get().toSeq());
+              () -> {
+                Optional<MutationBatch> batch =
+                    laneEngine.initializeCapacity(
+                        laneKey,
+                        lease.epoch(),
+                        lease.ownerInstanceId(),
+                        command.operationId() + ":lane:" + currentLaneId,
+                        laneShare,
+                        now);
+                if (batch.isPresent()) {
+                  boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
+                  if (!ack) {
+                    throw new InventoryDomainException(
+                        InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+                        "Failed to hand off capacity initialization batch for lane "
+                            + laneKey.fifoGroupId());
+                  }
+                  laneEngine.markDurableAck(laneKey, lease.epoch(), batch.get().toSeq());
+                  return true;
+                }
+                return false;
+              });
+      if (laneHandedOff) {
         handedOff++;
       }
     }

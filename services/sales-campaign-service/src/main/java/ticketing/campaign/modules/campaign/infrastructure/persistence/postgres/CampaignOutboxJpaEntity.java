@@ -127,4 +127,12 @@ public class CampaignOutboxJpaEntity {
   public Instant getOccurredAt() {
     return occurredAt;
   }
+
+  public UUID getAggregateId() {
+    return aggregateId;
+  }
+
+  public void markPublished() {
+    this.status = "PUBLISHED";
+  }
 }

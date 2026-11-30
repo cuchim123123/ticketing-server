@@ -49,4 +49,4 @@ local endHash = redis.sha1hex(priorHash .. "|" .. tostring(expectedEpoch) .. "|"
 redis.call("HSET", KEYS[1], "seq", tostring(seq), "priorHash", priorHash, "endHash", endHash, "updatedAt", tostring(nowSec))
 redis.call("HSET", KEYS[5], opKey, tostring(expectedEpoch) .. ":" .. tostring(seq))
 redis.call("RPUSH", KEYS[6], tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|TRANSFER_DEST_CREDIT|" .. opKey .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec))
-return {"OK", "CREDITED", tostring(expectedEpoch), tostring(seq), endHash}
+return {"OK", "CREDITED", tostring(expectedEpoch), tostring(seq), priorHash, endHash}

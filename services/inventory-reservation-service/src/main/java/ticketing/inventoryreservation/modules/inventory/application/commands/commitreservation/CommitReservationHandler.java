@@ -33,36 +33,41 @@ public final class CommitReservationHandler {
   public CommitReservationResult handle(CommitReservationCommand command) {
     Objects.requireNonNull(command, "command required");
     LaneKey laneKey = new LaneKey(command.performanceId(), command.laneId());
-    Instant now = clock.instant();
-    LaneLease lease =
-        journalStore
-            .findLease(laneKey)
-            .filter(l -> l.isValidAt(now))
-            .orElseThrow(
-                () ->
-                    new InventoryDomainException(
-                        InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-                        "Active lease unavailable for commit on lane " + laneKey.fifoGroupId()));
-    Optional<MutationBatch> batch =
-        laneEngine.executeCommit(
-            laneKey,
-            lease.epoch(),
-            lease.ownerInstanceId(),
-            command.operationId(),
-            command.reservationId(),
-            now);
-    long seq = 0L;
-    if (batch.isPresent()) {
-      boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
-      if (!ack) {
-        throw new InventoryDomainException(
-            InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
-            "Commit batch handoff unacknowledged");
-      }
-      seq = batch.get().toSeq();
-      laneEngine.markDurableAck(laneKey, lease.epoch(), seq);
-    }
-    return new CommitReservationResult(
-        command.operationId(), command.reservationId(), "COMMITTED", lease.epoch(), seq);
+    return laneEngine.executeSerialized(
+        laneKey,
+        () -> {
+          Instant now = clock.instant();
+          LaneLease lease =
+              journalStore
+                  .findLease(laneKey)
+                  .filter(l -> l.isValidAt(now))
+                  .orElseThrow(
+                      () ->
+                          new InventoryDomainException(
+                              InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                              "Active lease unavailable for commit on lane "
+                                  + laneKey.fifoGroupId()));
+          Optional<MutationBatch> batch =
+              laneEngine.executeCommit(
+                  laneKey,
+                  lease.epoch(),
+                  lease.ownerInstanceId(),
+                  command.operationId(),
+                  command.reservationId(),
+                  now);
+          long seq = 0L;
+          if (batch.isPresent()) {
+            boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
+            if (!ack) {
+              throw new InventoryDomainException(
+                  InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+                  "Commit batch handoff unacknowledged");
+            }
+            seq = batch.get().toSeq();
+            laneEngine.markDurableAck(laneKey, lease.epoch(), seq);
+          }
+          return new CommitReservationResult(
+              command.operationId(), command.reservationId(), "COMMITTED", lease.epoch(), seq);
+        });
   }
 }

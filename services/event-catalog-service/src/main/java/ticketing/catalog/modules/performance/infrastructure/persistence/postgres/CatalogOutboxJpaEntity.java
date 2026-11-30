@@ -127,4 +127,12 @@ public class CatalogOutboxJpaEntity {
   public Instant getOccurredAt() {
     return occurredAt;
   }
+
+  public UUID getAggregateId() {
+    return aggregateId;
+  }
+
+  public void markPublished() {
+    this.status = "PUBLISHED";
+  }
 }

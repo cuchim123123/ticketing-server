@@ -1,10 +1,21 @@
 package ticketing.booking.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.time.Clock;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
 import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeHandler;
 import ticketing.booking.modules.booking.application.commands.handleentitlementresult.HandleEntitlementResultHandler;
 import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationHandler;
@@ -19,6 +30,8 @@ import ticketing.booking.modules.booking.application.ports.outbound.BookingReadP
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.application.queries.getbookingdetail.GetBookingDetailHandler;
 import ticketing.booking.modules.booking.application.queries.listcustomerbookings.ListCustomerBookingsHandler;
+import ticketing.booking.modules.booking.infrastructure.grpc.BookingGrpcServer;
+import ticketing.booking.modules.booking.infrastructure.messaging.BookingMessagingRuntimeWorker;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingMessagingAdapter;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingReadDao;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingRepository;
@@ -172,5 +185,79 @@ public class BookingModuleConfiguration {
   @Bean
   ListCustomerBookingsHandler listCustomerBookingsHandler(BookingReadPort readPort) {
     return new ListCustomerBookingsHandler(readPort);
+  }
+
+  @Bean(destroyMethod = "close")
+  @Profile("!test")
+  SqsClient bookingSqsClient(BookingInfrastructureProperties props) {
+    return SqsClient.builder()
+        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
+        .region(Region.of(props.effectiveAwsRegion()))
+        .credentialsProvider(
+            StaticCredentialsProvider.create(
+                AwsBasicCredentials.create(
+                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
+        .build();
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> bookingKafkaTemplate(BookingInfrastructureProperties props) {
+    return new KafkaTemplate<>(
+        new DefaultKafkaProducerFactory<>(
+            Map.of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
+                props.effectiveKafkaBootstrapServers(),
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.ACKS_CONFIG,
+                "all")));
+  }
+
+  @Bean
+  @Profile("!test")
+  BookingGrpcServer bookingGrpcServer(
+      BookingInfrastructureProperties props,
+      GetBookingDetailHandler getBookingDetailHandler,
+      ListCustomerBookingsHandler listCustomerBookingsHandler,
+      ObjectMapper objectMapper) {
+    return new BookingGrpcServer(
+        props.effectiveGrpcPort(),
+        getBookingDetailHandler,
+        listCustomerBookingsHandler,
+        objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  BookingMessagingRuntimeWorker bookingMessagingRuntimeWorker(
+      BookingInfrastructureProperties props,
+      SpringDataBookingOutboxRepository outboxRepository,
+      TransactionRunner transactions,
+      MaterializeBookingHandler materializeHandler,
+      ApplyPaymentOutcomeHandler paymentOutcomeHandler,
+      HandleEntitlementResultHandler entitlementResultHandler,
+      HandleOrganizerCancellationHandler organizerCancellationHandler,
+      HandleRefundSettledHandler refundSettledHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper) {
+    return new BookingMessagingRuntimeWorker(
+        props.workersEnabled(),
+        outboxRepository,
+        transactions,
+        materializeHandler,
+        paymentOutcomeHandler,
+        entitlementResultHandler,
+        organizerCancellationHandler,
+        refundSettledHandler,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        props.effectiveCommandsQueueName(),
+        props.effectiveRepliesQueueName(),
+        props.effectiveEventsTopic());
   }
 }

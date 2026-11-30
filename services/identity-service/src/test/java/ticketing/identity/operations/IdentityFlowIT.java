@@ -24,10 +24,12 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
 import ticketing.identity.bootstrap.IdentityApplication;
 import ticketing.identity.modules.account.application.commands.assignrole.AssignRoleCommand;
 import ticketing.identity.modules.account.application.commands.assignrole.AssignRoleHandler;
 
+@ActiveProfiles("test")
 @SpringBootTest(
     classes = IdentityApplication.class,
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,

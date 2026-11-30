@@ -54,3 +54,13 @@ ticketing:
     audience: ${JWT_AUDIENCE:ticketing-api}
     public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
     jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}
+  catalog:
+    grpc-port: ${CATALOG_GRPC_PORT:9183}
+    aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
+    sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
+    aws-access-key: ${AWS_ACCESS_KEY_ID:local}
+    aws-secret-key: ${AWS_SECRET_ACCESS_KEY:local}
+    replies-queue-name: ${CATALOG_REPLIES_QUEUE:catalog-replies.fifo}
+    kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
+    events-topic: ${CATALOG_EVENTS_TOPIC:ticketing.catalog.events.v1}
+    workers-enabled: ${CATALOG_WORKERS_ENABLED:true}

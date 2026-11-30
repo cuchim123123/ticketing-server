@@ -3,10 +3,13 @@ package ticketing.catalog.bootstrap;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.autoconfigure.domain.EntityScan;
+import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 
-@SpringBootApplication(scanBasePackages = "ticketing.catalog")
+@SpringBootApplication(
+    scanBasePackages = "ticketing.catalog",
+    exclude = KafkaAutoConfiguration.class)
 @EntityScan(basePackages = "ticketing.catalog")
 @EnableJpaRepositories(basePackages = "ticketing.catalog")
 @ConfigurationPropertiesScan(basePackages = "ticketing.catalog.configuration")

@@ -55,4 +55,4 @@ updated = string.gsub(updated, "|HELD$", "|COMMITTED")
 redis.call("HSET", KEYS[4], reservationId, updated)
 redis.call("HSET", KEYS[5], opId, tostring(seq))
 redis.call("RPUSH", KEYS[6], tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|COMMIT|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec) .. "|" .. reservationId)
-return {"OK", "COMMITTED", tostring(seq), endHash}
+return {"OK", "COMMITTED", tostring(seq), priorHash, endHash}

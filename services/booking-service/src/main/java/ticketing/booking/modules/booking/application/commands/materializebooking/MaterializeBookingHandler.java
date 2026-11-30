@@ -84,6 +84,8 @@ public final class MaterializeBookingHandler {
                   + saved.id()
                   + "\",\"reservationId\":\""
                   + saved.reservationId()
+                  + "\",\"performanceId\":\""
+                  + saved.performanceId()
                   + "\",\"customerId\":\""
                   + saved.customerId()
                   + "\",\"amountMinor\":"

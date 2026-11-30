@@ -1,0 +1,78 @@
+package ticketing.campaign.configuration;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+@ConfigurationProperties(prefix = "ticketing.campaign.infra")
+public record CampaignInfrastructureProperties(
+    String sqsEndpoint,
+    String awsRegion,
+    String awsAccessKey,
+    String awsSecretKey,
+    String commandsQueueName,
+    String repliesQueueName,
+    String catalogRepliesQueueName,
+    String kafkaBootstrapServers,
+    String eventsTopic,
+    String catalogGrpcHost,
+    int catalogGrpcPort,
+    int grpcPort,
+    boolean workersEnabled) {
+
+  public String effectiveSqsEndpoint() {
+    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint : "http://127.0.0.1:4566";
+  }
+
+  public String effectiveAwsRegion() {
+    return awsRegion != null && !awsRegion.isBlank() ? awsRegion : "ap-southeast-1";
+  }
+
+  public String effectiveAwsAccessKey() {
+    return awsAccessKey != null && !awsAccessKey.isBlank() ? awsAccessKey : "test";
+  }
+
+  public String effectiveAwsSecretKey() {
+    return awsSecretKey != null && !awsSecretKey.isBlank() ? awsSecretKey : "test";
+  }
+
+  public String effectiveCommandsQueueName() {
+    return commandsQueueName != null && !commandsQueueName.isBlank()
+        ? commandsQueueName
+        : "campaign-commands.fifo";
+  }
+
+  public String effectiveRepliesQueueName() {
+    return repliesQueueName != null && !repliesQueueName.isBlank()
+        ? repliesQueueName
+        : "campaign-replies.fifo";
+  }
+
+  public String effectiveCatalogRepliesQueueName() {
+    return catalogRepliesQueueName != null && !catalogRepliesQueueName.isBlank()
+        ? catalogRepliesQueueName
+        : "catalog-replies.fifo";
+  }
+
+  public String effectiveKafkaBootstrapServers() {
+    return kafkaBootstrapServers != null && !kafkaBootstrapServers.isBlank()
+        ? kafkaBootstrapServers
+        : "127.0.0.1:19092";
+  }
+
+  public String effectiveEventsTopic() {
+    return eventsTopic != null && !eventsTopic.isBlank()
+        ? eventsTopic
+        : "ticketing.campaign.events.v1";
+  }
+
+  public String effectiveCatalogGrpcHost() {
+    return catalogGrpcHost != null && !catalogGrpcHost.isBlank() ? catalogGrpcHost : "127.0.0.1";
+  }
+
+  public int effectiveCatalogGrpcPort() {
+    return catalogGrpcPort > 0 ? catalogGrpcPort : 9183;
+  }
+
+  public int effectiveGrpcPort() {
+    return grpcPort > 0 ? grpcPort : 9184;
+  }
+}

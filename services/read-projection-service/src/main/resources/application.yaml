@@ -20,7 +20,22 @@ spring:
 
 ticketing:
   security:
-    issuer: ${TICKETING_JWT_ISSUER:ticketing-identity-service}
-    audience: ${TICKETING_JWT_AUDIENCE:ticketing-api}
-    public-key-pem: ${TICKETING_JWT_PUBLIC_KEY_PEM:}
-    jwks-uri: ${TICKETING_JWT_JWKS_URI:}
+    issuer: ${JWT_ISSUER:${TICKETING_JWT_ISSUER:ticketing-identity-service}}
+    audience: ${JWT_AUDIENCE:${TICKETING_JWT_AUDIENCE:ticketing-api}}
+    public-key-pem: ${JWT_PUBLIC_KEY_PEM:${TICKETING_JWT_PUBLIC_KEY_PEM:}}
+    jwks-uri: ${JWT_JWKS_URI:${TICKETING_JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}}
+  projection:
+    mongo-uri: ${PROJECTION_MONGO_URI:mongodb://127.0.0.1:27017/ticketing_projection?directConnection=true}
+    mongo-database: ${PROJECTION_MONGO_DB:ticketing_projection}
+    redis-host: ${PROJECTION_REDIS_HOST:127.0.0.1}
+    redis-port: ${PROJECTION_REDIS_PORT:6390}
+    redis-username: ${PROJECTION_REDIS_USER:projection_app}
+    redis-password: ${PROJECTION_REDIS_PASSWORD:local-projection-redis-pass}
+    aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
+    s3-endpoint: ${AWS_S3_ENDPOINT:http://127.0.0.1:4566}
+    aws-access-key: ${AWS_ACCESS_KEY_ID:local}
+    aws-secret-key: ${AWS_SECRET_ACCESS_KEY:local}
+    snapshot-bucket: ${PUBLIC_SNAPSHOT_BUCKET:ticketing-public-snapshots}
+    kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
+    kafka-group-id: ${PROJECTION_KAFKA_GROUP:read-projection-service-v1}
+    workers-enabled: ${PROJECTION_WORKERS_ENABLED:true}

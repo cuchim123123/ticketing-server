@@ -57,6 +57,22 @@ public final class PublishPerformanceHandler {
                       .filter(c -> c.status() == CategoryStatus.ACTIVE)
                       .count();
           if (wasDraft) {
+            StringBuilder capJson = new StringBuilder("{");
+            boolean firstCat = true;
+            for (var cat : saved.categories()) {
+              if (cat.status() == CategoryStatus.ACTIVE) {
+                if (!firstCat) {
+                  capJson.append(',');
+                }
+                firstCat = false;
+                capJson
+                    .append('"')
+                    .append(cat.id().value())
+                    .append("\":")
+                    .append(cat.configuredCapacity());
+              }
+            }
+            capJson.append('}');
             String payload =
                 "{\"performanceId\":\""
                     + saved.id().value()
@@ -64,6 +80,8 @@ public final class PublishPerformanceHandler {
                     + saved.eventId().value()
                     + "\",\"activeCategories\":"
                     + activeCount
+                    + ",\"laneCount\":4,\"configuredCapacityByCategory\":"
+                    + capJson
                     + "}";
             lifecyclePort.enqueueOutbox(
                 idGenerator.nextMessageId(),
@@ -77,6 +95,34 @@ public final class PublishPerformanceHandler {
                 operationId,
                 operationId,
                 payload,
+                now);
+            String gatePayload =
+                "{\"performanceId\":\""
+                    + saved.id().value()
+                    + "\",\"checkInOpensAt\":\""
+                    + saved.policy().checkInOpensAt()
+                    + "\",\"checkInClosesAt\":\""
+                    + saved.policy().checkInClosesAt()
+                    + "\",\"cancellationEnabled\":"
+                    + saved.policy().cancellationEnabled()
+                    + (saved.policy().cancellationDeadline() != null
+                        ? ",\"cancellationDeadline\":\""
+                            + saved.policy().cancellationDeadline()
+                            + "\""
+                        : "")
+                    + "}";
+            lifecyclePort.enqueueOutbox(
+                idGenerator.nextMessageId(),
+                "Performance",
+                saved.id().value(),
+                saved.version(),
+                "RegisterPerformanceGate",
+                "SQS",
+                "ticketing.commands.fifo",
+                "performance:" + saved.id().value(),
+                operationId,
+                operationId,
+                gatePayload,
                 now);
           }
           return new PublishPerformanceResult(

@@ -119,4 +119,16 @@ public class BookingOutboxJpaEntity {
   public Instant getOccurredAt() {
     return occurredAt;
   }
+
+  public UUID getAggregateId() {
+    return aggregateId;
+  }
+
+  public UUID getOperationId() {
+    return operationId;
+  }
+
+  public void markPublished() {
+    this.status = "PUBLISHED";
+  }
 }

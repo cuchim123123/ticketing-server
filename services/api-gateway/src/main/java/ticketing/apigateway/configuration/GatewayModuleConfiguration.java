@@ -79,8 +79,14 @@ public class GatewayModuleConfiguration {
   }
 
   @Bean
-  EdgeProxyFilter edgeProxyFilter(ProxyRequestHandler handler) {
-    return new EdgeProxyFilter(handler);
+  EdgeProxyFilter edgeProxyFilter(
+      ProxyRequestHandler handler,
+      TokenVerifierPort tokenVerifier,
+      GatewayProperties props,
+      Clock clock) {
+    String projectionUrl = props.upstreams().getOrDefault("projection", "");
+    return new EdgeProxyFilter(
+        handler, tokenVerifier, projectionUrl, props.allowedOrigins(), clock);
   }
 
   @Bean

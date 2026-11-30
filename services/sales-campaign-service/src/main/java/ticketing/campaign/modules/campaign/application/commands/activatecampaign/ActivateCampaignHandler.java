@@ -55,15 +55,83 @@ public final class ActivateCampaignHandler {
           Set<String> required =
               controlled ? Set.of("INVENTORY", "ADMISSION") : Set.of("INVENTORY");
           if (wasDraft) {
+            StringBuilder offersJson = new StringBuilder("[");
+            boolean firstOffer = true;
+            for (var offer : saved.offers()) {
+              if (!firstOffer) {
+                offersJson.append(',');
+              }
+              firstOffer = false;
+              offersJson
+                  .append("{\"offerId\":\"")
+                  .append(offer.id().value())
+                  .append("\",\"performanceId\":\"")
+                  .append(offer.performanceId())
+                  .append("\",\"categoryId\":\"")
+                  .append(offer.categoryId())
+                  .append("\",\"offerVersion\":")
+                  .append(saved.revision())
+                  .append(",\"priceMinorUnits\":")
+                  .append(offer.price().amountMinorUnits())
+                  .append(",\"currency\":\"")
+                  .append(offer.price().currency())
+                  .append("\",\"sourceType\":\"")
+                  .append(offer.inventorySource().type().name())
+                  .append("\"");
+              if (offer.inventorySource().requestedAllocationQuantity() != null) {
+                offersJson
+                    .append(",\"requestedAllocationQuantity\":")
+                    .append(offer.inventorySource().requestedAllocationQuantity());
+              }
+              if (offer.inventorySource().quantityCap() != null) {
+                offersJson
+                    .append(",\"quantityCap\":")
+                    .append(offer.inventorySource().quantityCap());
+              }
+              offersJson
+                  .append(",\"startsAt\":\"")
+                  .append(saved.window().startsAt())
+                  .append("\",\"endsAt\":\"")
+                  .append(saved.window().endsAt())
+                  .append("\",\"customerLimit\":")
+                  .append(saved.purchasePolicy().customerLimit())
+                  .append(",\"requiresPermit\":")
+                  .append(controlled)
+                  .append('}');
+            }
+            offersJson.append(']');
             String payload =
                 "{\"campaignId\":\""
                     + saved.id().value()
+                    + "\",\"eventId\":\""
+                    + saved.eventId()
                     + "\",\"revision\":"
                     + saved.revision()
                     + ",\"admissionMode\":\""
                     + saved.admissionPolicy().mode().name()
-                    + "\",\"offerCount\":"
+                    + "\",\"startsAt\":\""
+                    + saved.window().startsAt()
+                    + "\",\"endsAt\":\""
+                    + saved.window().endsAt()
+                    + "\""
+                    + (saved.admissionPolicy().queueOrderPolicy() != null
+                        ? ",\"queueOrderPolicy\":\""
+                            + saved.admissionPolicy().queueOrderPolicy().name()
+                            + "\""
+                        : "")
+                    + (saved.admissionPolicy().prequeueOpensAt() != null
+                        ? ",\"prequeueOpensAt\":\""
+                            + saved.admissionPolicy().prequeueOpensAt()
+                            + "\""
+                        : "")
+                    + ",\"permitTtlSeconds\":"
+                    + saved.admissionPolicy().permitTtlSeconds()
+                    + ",\"customerLimit\":"
+                    + saved.purchasePolicy().customerLimit()
+                    + ",\"offerCount\":"
                     + saved.offers().size()
+                    + ",\"offers\":"
+                    + offersJson
                     + "}";
             lifecyclePort.enqueueOutbox(
                 idGenerator.nextMessageId(),

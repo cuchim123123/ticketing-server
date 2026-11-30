@@ -27,6 +27,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import ticketing.inventoryreservation.bootstrap.InventoryReservationApplication;
@@ -37,6 +38,7 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.pro
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.InventorySourceType;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.OfferPolicy;
 
+@ActiveProfiles("test")
 @AutoConfigureObservability
 @SpringBootTest(
     classes = InventoryReservationApplication.class,

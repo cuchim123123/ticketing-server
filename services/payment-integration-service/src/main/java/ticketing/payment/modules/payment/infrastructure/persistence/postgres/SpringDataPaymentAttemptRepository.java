@@ -8,4 +8,6 @@ public interface SpringDataPaymentAttemptRepository
     extends JpaRepository<PaymentAttemptJpaEntity, UUID> {
   List<PaymentAttemptJpaEntity> findByPaymentSessionIdOrderByAttemptNumberAsc(
       UUID paymentSessionId);
+
+  List<PaymentAttemptJpaEntity> findByStatusIn(List<String> statuses);
 }

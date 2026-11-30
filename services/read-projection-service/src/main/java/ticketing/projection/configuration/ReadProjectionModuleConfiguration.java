@@ -1,10 +1,20 @@
 package ticketing.projection.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import java.net.URI;
 import java.time.Clock;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import ticketing.projection.modules.readmodel.application.commands.applyavailabilitysnapshot.ApplyAvailabilitySnapshotHandler;
 import ticketing.projection.modules.readmodel.application.commands.applybookingevent.ApplyBookingEventHandler;
 import ticketing.projection.modules.readmodel.application.commands.applycampaignevent.ApplyCampaignEventHandler;
@@ -17,7 +27,11 @@ import ticketing.projection.modules.readmodel.application.queries.getbookingstre
 import ticketing.projection.modules.readmodel.application.queries.getofferavailability.GetOfferAvailabilityHandler;
 import ticketing.projection.modules.readmodel.application.queries.getpubliccatalogsnapshot.GetPublicCatalogSnapshotHandler;
 import ticketing.projection.modules.readmodel.domain.policies.OfferAvailabilityPolicy;
+import ticketing.projection.modules.readmodel.infrastructure.kafka.ProjectionKafkaConsumerWorker;
+import ticketing.projection.modules.readmodel.infrastructure.mongo.MongoGenerationProjectionStore;
 import ticketing.projection.modules.readmodel.infrastructure.realtime.InProcessRealtimeBroker;
+import ticketing.projection.modules.readmodel.infrastructure.realtime.RedisPubSubRealtimeBroker;
+import ticketing.projection.modules.readmodel.infrastructure.storage.S3AndRedisPublicSnapshotStore;
 import ticketing.projection.modules.readmodel.infrastructure.store.GenerationFencedPublicSnapshotStore;
 import ticketing.projection.modules.readmodel.infrastructure.store.InMemoryGenerationProjectionStore;
 
@@ -34,20 +48,106 @@ public class ReadProjectionModuleConfiguration {
         props.issuer(), props.audience(), props.publicKeyPem(), props.jwksUri(), objectMapper);
   }
 
+  // --- Production / Local Infrastructure Adapters (@Profile("!test")) ---
+
+  @Bean(destroyMethod = "close")
+  @Profile("!test")
+  MongoClient projectionMongoClient(ProjectionInfrastructureProperties props) {
+    return MongoClients.create(props.mongoUri());
+  }
+
   @Bean
-  ProjectionStorePort projectionStorePort() {
+  @Profile("!test")
+  ProjectionStorePort mongoProjectionStorePort(
+      MongoClient mongoClient,
+      ProjectionInfrastructureProperties props,
+      ObjectMapper objectMapper) {
+    return new MongoGenerationProjectionStore(mongoClient, props.mongoDatabase(), objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  S3Client projectionS3Client(ProjectionInfrastructureProperties props) {
+    S3ClientBuilder builder =
+        S3Client.builder()
+            .region(Region.of(props.awsRegion()))
+            .credentialsProvider(
+                StaticCredentialsProvider.create(
+                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())))
+            .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+    if (props.s3Endpoint() != null && !props.s3Endpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.s3Endpoint()));
+    }
+    return builder.build();
+  }
+
+  @Bean
+  @Profile("!test")
+  PublicSnapshotStorePort s3AndRedisPublicSnapshotStore(
+      S3Client s3Client, ProjectionInfrastructureProperties props, ObjectMapper objectMapper) {
+    return new S3AndRedisPublicSnapshotStore(
+        s3Client,
+        props.snapshotBucket(),
+        props.redisHost(),
+        props.effectiveRedisPort(),
+        props.redisUsername(),
+        props.redisPassword(),
+        objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  RealtimeBrokerPort redisPubSubRealtimeBroker(
+      ProjectionInfrastructureProperties props, ObjectMapper objectMapper) {
+    return new RedisPubSubRealtimeBroker(
+        props.redisHost(),
+        props.effectiveRedisPort(),
+        props.redisUsername(),
+        props.redisPassword(),
+        objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  ProjectionKafkaConsumerWorker projectionKafkaConsumerWorker(
+      ProjectionInfrastructureProperties props,
+      ApplyCatalogEventHandler catalogHandler,
+      ApplyCampaignEventHandler campaignHandler,
+      ApplyAvailabilitySnapshotHandler availabilityHandler,
+      ApplyBookingEventHandler bookingHandler,
+      ObjectMapper objectMapper) {
+    return new ProjectionKafkaConsumerWorker(
+        props.workersEnabled(),
+        props.kafkaBootstrapServers(),
+        props.kafkaGroupId(),
+        catalogHandler,
+        campaignHandler,
+        availabilityHandler,
+        bookingHandler,
+        objectMapper);
+  }
+
+  // --- Isolated Test-Only Adapters (STRICTLY @Profile("test")) ---
+
+  @Bean
+  @Profile("test")
+  ProjectionStorePort testInMemoryProjectionStore() {
     return new InMemoryGenerationProjectionStore();
   }
 
   @Bean
-  PublicSnapshotStorePort publicSnapshotStorePort() {
+  @Profile("test")
+  PublicSnapshotStorePort testInMemoryPublicSnapshotStore() {
     return new GenerationFencedPublicSnapshotStore();
   }
 
   @Bean
-  RealtimeBrokerPort realtimeBrokerPort() {
+  @Profile("test")
+  RealtimeBrokerPort testInProcessRealtimeBroker() {
     return new InProcessRealtimeBroker();
   }
+
+  // --- Application Use Case Handlers ---
 
   @Bean
   OfferAvailabilityPolicy offerAvailabilityPolicy() {

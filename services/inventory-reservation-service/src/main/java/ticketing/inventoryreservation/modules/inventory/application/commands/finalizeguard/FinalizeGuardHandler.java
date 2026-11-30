@@ -33,34 +33,38 @@ public final class FinalizeGuardHandler {
   public FinalizeGuardResult handle(FinalizeGuardCommand command) {
     Objects.requireNonNull(command, "command required");
     LaneKey laneKey = new LaneKey(command.performanceId(), command.laneId());
-    Instant now = clock.instant();
-    LaneLease lease =
-        journalStore
-            .findLease(laneKey)
-            .filter(l -> l.isValidAt(now))
-            .orElseThrow(
-                () ->
-                    new InventoryDomainException(
-                        InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-                        "Active lease unavailable on lane " + laneKey.fifoGroupId()));
-    Optional<MutationBatch> batch =
-        laneEngine.executeFinalizeGuard(
-            laneKey,
-            lease.epoch(),
-            lease.ownerInstanceId(),
-            command.operationId(),
-            command.customerId(),
-            command.reservationId(),
-            now);
-    if (batch.isPresent()) {
-      boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
-      if (!ack) {
-        throw new InventoryDomainException(
-            InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
-            "FinalizeGuard batch handoff unacknowledged");
-      }
-      laneEngine.markDurableAck(laneKey, lease.epoch(), batch.get().toSeq());
-    }
-    return new FinalizeGuardResult(command.operationId(), command.reservationId(), true);
+    return laneEngine.executeSerialized(
+        laneKey,
+        () -> {
+          Instant now = clock.instant();
+          LaneLease lease =
+              journalStore
+                  .findLease(laneKey)
+                  .filter(l -> l.isValidAt(now))
+                  .orElseThrow(
+                      () ->
+                          new InventoryDomainException(
+                              InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                              "Active lease unavailable on lane " + laneKey.fifoGroupId()));
+          Optional<MutationBatch> batch =
+              laneEngine.executeFinalizeGuard(
+                  laneKey,
+                  lease.epoch(),
+                  lease.ownerInstanceId(),
+                  command.operationId(),
+                  command.customerId(),
+                  command.reservationId(),
+                  now);
+          if (batch.isPresent()) {
+            boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
+            if (!ack) {
+              throw new InventoryDomainException(
+                  InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+                  "FinalizeGuard batch handoff unacknowledged");
+            }
+            laneEngine.markDurableAck(laneKey, lease.epoch(), batch.get().toSeq());
+          }
+          return new FinalizeGuardResult(command.operationId(), command.reservationId(), true);
+        });
   }
 }

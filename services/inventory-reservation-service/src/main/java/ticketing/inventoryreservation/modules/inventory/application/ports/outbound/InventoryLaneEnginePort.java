@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.LuaReserveExecution;
 import ticketing.inventoryreservation.modules.inventory.application.models.RequestedItem;
@@ -144,6 +145,14 @@ public interface InventoryLaneEnginePort {
   void markDurableAck(LaneKey laneKey, long epoch, long ackedThroughSeq);
 
   Optional<LaneStateSnapshot> snapshotLane(LaneKey laneKey);
+
+  default Optional<LaneStateSnapshot> snapshotLaneCompact(LaneKey laneKey) {
+    return snapshotLane(laneKey);
+  }
+
+  default <T> T executeSerialized(LaneKey laneKey, Supplier<T> action) {
+    return action.get();
+  }
 
   Optional<ReservationSnapshot> findReservation(LaneKey laneKey, UUID reservationId);
 

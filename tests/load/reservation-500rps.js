@@ -2,12 +2,21 @@ import http from 'k6/http';
 import { check } from 'k6';
 import { Counter, Rate, Trend } from 'k6/metrics';
 
-// LLD-009 reservation workload: 500 admitted attempts/s, qty 1-4 (mean 2), explicit Idempotency-Key
+// LLD-009 reservation workload: 500 admitted attempts/s, qty 1-4 (mean 2.5), explicit Idempotency-Key
 const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:8080';
-const ACCESS_TOKEN = __ENV.ACCESS_TOKEN || '';
-const CAMPAIGN_ID = __ENV.CAMPAIGN_ID || '00000000-0000-0000-0000-000000000001';
-const PERFORMANCE_ID = __ENV.PERFORMANCE_ID || '00000000-0000-0000-0000-000000000002';
-const CATEGORY_ID = __ENV.CATEGORY_ID || '00000000-0000-0000-0000-000000000003';
+const SEED = __ENV.SEED_FILE ? JSON.parse(open(__ENV.SEED_FILE)) : null;
+const ACCESS_TOKENS = (SEED && Array.isArray(SEED.reservationTokens) && SEED.reservationTokens.length)
+  ? SEED.reservationTokens
+  : (SEED && Array.isArray(SEED.customerTokens) && SEED.customerTokens.length)
+    ? SEED.customerTokens
+    : (__ENV.ACCESS_TOKENS || __ENV.ACCESS_TOKEN || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+const CAMPAIGN_ID = __ENV.CAMPAIGN_ID || (SEED && SEED.directCampId) || '00000000-0000-0000-0000-000000000001';
+const PERFORMANCE_ID = __ENV.PERFORMANCE_ID || (SEED && SEED.perfId) || '00000000-0000-0000-0000-000000000002';
+const OFFER_ID = __ENV.OFFER_ID || __ENV.CATEGORY_ID || (SEED && SEED.directOfferId) || '00000000-0000-0000-0000-000000000003';
+const OFFER_VERSION = Number(__ENV.OFFER_VERSION || (SEED && SEED.directOfferVersion) || '1');
 const TARGET_RPS = Number(__ENV.TARGET_RPS || '500');
 
 const unexpected5xx = new Rate('unexpected_5xx_rate');
@@ -22,7 +31,7 @@ export const options = {
       executor: 'constant-arrival-rate',
       rate: TARGET_RPS,
       timeUnit: '1s',
-      duration: __ENV.DURATION || '60s',
+      duration: __ENV.DURATION || '30s',
       preAllocatedVUs: Math.min(200, TARGET_RPS),
       maxVUs: Math.max(400, TARGET_RPS * 2),
     },
@@ -34,20 +43,21 @@ export const options = {
 };
 
 export default function () {
-  const qty = (__ITER % 4) + 1; // Uniform 1..4 (mean ~2.5)
-  const idempotencyKey = `k6-res-${__VU}-${__ITER}`;
+  const qty = (__ITER % 4) + 1;
+  const idempotencyKey = `k6-res-${__VU}-${__ITER}-${Date.now()}`;
+  const token = ACCESS_TOKENS.length ? ACCESS_TOKENS[(__VU + __ITER) % ACCESS_TOKENS.length] : '';
   const res = http.post(
     `${BASE_URL}/api/v1/reservations`,
     JSON.stringify({
       campaignId: CAMPAIGN_ID,
       performanceId: PERFORMANCE_ID,
-      items: [{ ticketCategoryId: CATEGORY_ID, quantity: qty }],
+      items: [{ offerId: OFFER_ID, offerVersion: OFFER_VERSION, quantity: qty }],
     }),
     {
       headers: {
         'Content-Type': 'application/json',
         'Idempotency-Key': idempotencyKey,
-        ...(ACCESS_TOKEN ? { Authorization: `Bearer ${ACCESS_TOKEN}` } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
     },
   );

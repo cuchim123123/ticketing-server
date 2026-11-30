@@ -1,10 +1,21 @@
 package ticketing.ticketing.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.time.Clock;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
 import ticketing.ticketing.modules.ticket.application.commands.blockbookingentitlement.BlockBookingEntitlementHandler;
 import ticketing.ticketing.modules.ticket.application.commands.closeperformancegate.ClosePerformanceGateHandler;
 import ticketing.ticketing.modules.ticket.application.commands.issuetickets.IssueTicketsHandler;
@@ -18,6 +29,8 @@ import ticketing.ticketing.modules.ticket.application.queries.getticketcredentia
 import ticketing.ticketing.modules.ticket.application.queries.listcustomertickets.ListCustomerTicketsHandler;
 import ticketing.ticketing.modules.ticket.infrastructure.crypto.Es256QrCredentialSigner;
 import ticketing.ticketing.modules.ticket.infrastructure.crypto.UuidTicketingIdGenerator;
+import ticketing.ticketing.modules.ticket.infrastructure.grpc.TicketingGrpcServer;
+import ticketing.ticketing.modules.ticket.infrastructure.messaging.TicketingMessagingRuntimeWorker;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.JpaTicketReadDao;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.JpaTicketingRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataBookingEntitlementRepository;
@@ -131,5 +144,78 @@ public class TicketingModuleConfiguration {
   @Bean
   ListCustomerTicketsHandler listCustomerTicketsHandler(TicketReadPort readPort) {
     return new ListCustomerTicketsHandler(readPort);
+  }
+
+  @Bean(destroyMethod = "close")
+  @Profile("!test")
+  SqsClient ticketingSqsClient(TicketingInfrastructureProperties props) {
+    return SqsClient.builder()
+        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
+        .region(Region.of(props.effectiveAwsRegion()))
+        .credentialsProvider(
+            StaticCredentialsProvider.create(
+                AwsBasicCredentials.create(
+                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
+        .build();
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> ticketingKafkaTemplate(TicketingInfrastructureProperties props) {
+    return new KafkaTemplate<>(
+        new DefaultKafkaProducerFactory<>(
+            Map.of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
+                props.effectiveKafkaBootstrapServers(),
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.ACKS_CONFIG,
+                "all")));
+  }
+
+  @Bean
+  @Profile("!test")
+  TicketingGrpcServer ticketingGrpcServer(
+      TicketingInfrastructureProperties props,
+      GetTicketCredentialHandler getCredentialHandler,
+      ListCustomerTicketsHandler listCustomerTicketsHandler,
+      ObjectMapper objectMapper) {
+    return new TicketingGrpcServer(
+        props.effectiveGrpcPort(), getCredentialHandler, listCustomerTicketsHandler, objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  TicketingMessagingRuntimeWorker ticketingMessagingRuntimeWorker(
+      TicketingInfrastructureProperties props,
+      SpringDataTicketingOutboxRepository outboxRepository,
+      SpringDataPerformanceGateRepository gateRepository,
+      TransactionRunner transactions,
+      RegisterPerformanceGateHandler registerGateHandler,
+      IssueTicketsHandler issueTicketsHandler,
+      BlockBookingEntitlementHandler blockEntitlementHandler,
+      ClosePerformanceGateHandler closeGateHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock) {
+    return new TicketingMessagingRuntimeWorker(
+        props.workersEnabled(),
+        outboxRepository,
+        gateRepository,
+        transactions,
+        registerGateHandler,
+        issueTicketsHandler,
+        blockEntitlementHandler,
+        closeGateHandler,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        props.effectiveCommandsQueueName(),
+        props.effectiveCatalogRepliesQueueName(),
+        props.effectiveEventsTopic());
   }
 }

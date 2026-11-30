@@ -185,7 +185,7 @@ final class InventoryProtocolAndFaultTest {
                   ReserveInventoryResult res =
                       h.reserve.handle(
                           new ReserveInventoryCommand(
-                              UUID.randomUUID(),
+                              new UUID(0L, idx + 1L),
                               campId,
                               perfId,
                               "idem-" + idx,

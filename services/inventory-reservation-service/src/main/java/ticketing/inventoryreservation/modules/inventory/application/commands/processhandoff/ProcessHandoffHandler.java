@@ -57,7 +57,7 @@ public final class ProcessHandoffHandler {
         continue;
       }
       MutationBatch batch = env.mutationBatch();
-      LaneStateSnapshot snapshot = laneEngine.snapshotLane(batch.laneKey()).orElse(null);
+      LaneStateSnapshot snapshot = laneEngine.snapshotLaneCompact(batch.laneKey()).orElse(null);
       String status = journalStore.applyOrderedBatch(batch, snapshot, now);
       switch (status) {
         case "APPLIED" -> {

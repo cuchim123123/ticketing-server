@@ -90,6 +90,8 @@ public final class RequestPaidCancellationHandler {
                     + saved.id()
                     + "\",\"performanceId\":\""
                     + saved.performanceId()
+                    + "\",\"customerId\":\""
+                    + saved.customerId()
                     + "\",\"cancellationType\":\"ORDINARY\",\"reason\":\""
                     + reason
                     + "\"}",

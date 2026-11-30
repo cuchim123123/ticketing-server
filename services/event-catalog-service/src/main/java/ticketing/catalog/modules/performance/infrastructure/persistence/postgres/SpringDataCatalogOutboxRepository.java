@@ -7,4 +7,6 @@ import org.springframework.data.jpa.repository.JpaRepository;
 public interface SpringDataCatalogOutboxRepository
     extends JpaRepository<CatalogOutboxJpaEntity, UUID> {
   List<CatalogOutboxJpaEntity> findByAggregateIdOrderByOccurredAtAsc(UUID aggregateId);
+
+  List<CatalogOutboxJpaEntity> findTop25ByStatusOrderByOccurredAtAsc(String status);
 }

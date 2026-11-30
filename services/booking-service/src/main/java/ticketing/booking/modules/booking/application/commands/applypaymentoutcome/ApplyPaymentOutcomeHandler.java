@@ -85,6 +85,8 @@ public final class ApplyPaymentOutcomeHandler {
                       + saved.reservationId()
                       + "\",\"performanceId\":\""
                       + saved.performanceId()
+                      + "\",\"customerId\":\""
+                      + saved.customerId()
                       + "\",\"reason\":\"WITHDRAWAL_PRECEDED_LATE_COLLECTION\"}";
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
@@ -209,6 +211,8 @@ public final class ApplyPaymentOutcomeHandler {
                     + saved.id()
                     + "\",\"reservationId\":\""
                     + saved.reservationId()
+                    + "\",\"performanceId\":\""
+                    + saved.performanceId()
                     + "\",\"releaseAuthorizationId\":\""
                     + command.releaseAuthorizationId()
                     + "\"}";

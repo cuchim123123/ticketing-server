@@ -13,7 +13,7 @@ create_fifo_queue_no_dlq() {
   name="$1"
   aws --endpoint-url="$AWS_ENDPOINT" sqs create-queue \
     --queue-name "$name" \
-    --attributes "FifoQueue=true,ContentBasedDeduplication=false,VisibilityTimeout=60,MessageRetentionPeriod=1209600" >/dev/null
+    --attributes '{"FifoQueue":"true","ContentBasedDeduplication":"false","VisibilityTimeout":"60","MessageRetentionPeriod":"1209600"}' >/dev/null
   echo "Provisioned SQS FIFO (no automatic DLQ per ADR-01): $name"
 }
 
@@ -23,35 +23,35 @@ create_fifo_queue_with_dlq() {
   dlq="${base}-dlq.fifo"
   dlq_url="$(aws --endpoint-url="$AWS_ENDPOINT" sqs create-queue \
     --queue-name "$dlq" \
-    --attributes "FifoQueue=true,ContentBasedDeduplication=false,MessageRetentionPeriod=1209600" \
+    --attributes '{"FifoQueue":"true","ContentBasedDeduplication":"false","MessageRetentionPeriod":"1209600"}' \
     --query QueueUrl --output text)"
   dlq_arn="$(aws --endpoint-url="$AWS_ENDPOINT" sqs get-queue-attributes \
     --queue-url "$dlq_url" --attribute-names QueueArn --query Attributes.QueueArn --output text)"
-  redrive="{\"deadLetterTargetArn\":\"$dlq_arn\",\"maxReceiveCount\":\"5\"}"
+  attrs="{\"FifoQueue\":\"true\",\"ContentBasedDeduplication\":\"false\",\"VisibilityTimeout\":\"60\",\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"5\\\"}\"}"
   aws --endpoint-url="$AWS_ENDPOINT" sqs create-queue \
     --queue-name "$name" \
-    --attributes "FifoQueue=true,ContentBasedDeduplication=false,VisibilityTimeout=60,RedrivePolicy=$redrive" >/dev/null
+    --attributes "$attrs" >/dev/null
   echo "Provisioned SQS FIFO + DLQ: $name -> $dlq"
 }
 
-# ADR-01: inventory.persistence.fifo MUST NOT use automatic DLQ removal.
-create_fifo_queue_no_dlq "inventory.persistence.fifo"
+# ADR-01: inventory-persistence.fifo MUST NOT use automatic DLQ removal.
+create_fifo_queue_no_dlq "inventory-persistence.fifo"
 
 for q in \
-  inventory.commands.fifo \
-  inventory.recovery.fifo \
-  admission.commands.fifo \
-  catalog.commands.fifo \
-  campaign.commands.fifo \
-  booking.commands.fifo \
-  payment.commands.fifo \
-  payment.resolution.fifo \
-  refund.commands.fifo \
-  ticketing.commands.fifo \
-  booking.replies.fifo \
-  catalog.replies.fifo \
-  campaign.replies.fifo \
-  admission.replies.fifo
+  inventory-commands.fifo \
+  inventory-recovery.fifo \
+  admission-commands.fifo \
+  catalog-commands.fifo \
+  campaign-commands.fifo \
+  booking-commands.fifo \
+  payment-commands.fifo \
+  payment-resolution.fifo \
+  refund-commands.fifo \
+  ticketing-commands.fifo \
+  booking-replies.fifo \
+  catalog-replies.fifo \
+  campaign-replies.fifo \
+  admission-replies.fifo
 do
   create_fifo_queue_with_dlq "$q"
 done
@@ -62,6 +62,17 @@ for bucket in ticketing-public-snapshots ticketing-catalog-media; do
     --bucket "$bucket" \
     --create-bucket-configuration LocationConstraint="$REGION" >/dev/null 2>&1 || true
   echo "Provisioned S3 bucket: $bucket"
+done
+
+# Wait for DynamoDB Local readiness
+attempt=0
+until aws --endpoint-url="$DYNAMO_ENDPOINT" dynamodb list-tables >/dev/null 2>&1; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 30 ]; then
+    echo "Timed out waiting for DynamoDB Local at $DYNAMO_ENDPOINT" >&2
+    exit 1
+  fi
+  sleep 1
 done
 
 # DynamoDB tables for inventory-reservation-service (ADR-01 / ADR-02)

@@ -1,10 +1,23 @@
 package ticketing.admission.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.time.Clock;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.admission.modules.waitingroom.application.commands.bindgrant.BindGrantHandler;
 import ticketing.admission.modules.waitingroom.application.commands.freezecohort.FreezeCohortHandler;
 import ticketing.admission.modules.waitingroom.application.commands.issuegrants.IssueGrantsHandler;
@@ -22,13 +35,17 @@ import ticketing.admission.modules.waitingroom.domain.policies.AdaptiveCapacityP
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.EcdsaGrantEvidenceSigner;
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.HmacCohortRanker;
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.UuidAdmissionIdGenerator;
+import ticketing.admission.modules.waitingroom.infrastructure.gateway.GrpcInventoryBindingGateway;
 import ticketing.admission.modules.waitingroom.infrastructure.gateway.LocalInventoryBindingGateway;
+import ticketing.admission.modules.waitingroom.infrastructure.grpc.AdmissionGrpcServer;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomReadDao;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionGrantRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataGrantBindingRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataQueueEntryRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataWaitingRoomRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.redis.RedisAdmissionAcceleratedReadPort;
+import ticketing.admission.modules.waitingroom.infrastructure.workers.AdmissionRuntimeWorkers;
 import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
 @Configuration
@@ -70,11 +87,6 @@ public class AdmissionModuleConfiguration {
   }
 
   @Bean
-  LocalInventoryBindingGateway localInventoryBindingGateway() {
-    return new LocalInventoryBindingGateway();
-  }
-
-  @Bean
   AdaptiveCapacityPolicy adaptiveCapacityPolicy() {
     return new AdaptiveCapacityPolicy(10, 2, 200, 500, 15, 250, 5);
   }
@@ -89,8 +101,108 @@ public class AdmissionModuleConfiguration {
         roomRepository, entryRepository, grantRepository, bindingRepository);
   }
 
+  // --- Production / Local Infrastructure Adapters (@Profile("!test")) ---
+
   @Bean
-  WaitingRoomReadPort waitingRoomReadPort(
+  @Profile("!test")
+  InventoryBindingGatewayPort grpcInventoryBindingGateway(
+      AdmissionInfrastructureProperties props, ObjectMapper objectMapper) {
+    return new GrpcInventoryBindingGateway(
+        props.inventoryGrpcHost(), props.effectiveInventoryGrpcPort(), objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  RedisAdmissionAcceleratedReadPort redisAdmissionAcceleratedReadPort(
+      SpringDataWaitingRoomRepository roomRepository,
+      SpringDataQueueEntryRepository entryRepository,
+      SpringDataAdmissionGrantRepository grantRepository,
+      SpringDataGrantBindingRepository bindingRepository,
+      AdmissionInfrastructureProperties props,
+      ObjectMapper objectMapper) {
+    JpaWaitingRoomReadDao dao =
+        new JpaWaitingRoomReadDao(
+            roomRepository, entryRepository, grantRepository, bindingRepository);
+    return new RedisAdmissionAcceleratedReadPort(
+        dao,
+        props.redisHost(),
+        props.effectiveRedisPort(),
+        props.redisUsername(),
+        props.redisPassword(),
+        objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  SqsClient admissionSqsClient(AdmissionInfrastructureProperties props) {
+    SqsClientBuilder builder =
+        SqsClient.builder()
+            .region(Region.of(props.awsRegion()))
+            .credentialsProvider(
+                StaticCredentialsProvider.create(
+                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())));
+    if (props.sqsEndpoint() != null && !props.sqsEndpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.sqsEndpoint()));
+    }
+    return builder.build();
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> admissionKafkaTemplate(AdmissionInfrastructureProperties props) {
+    Map<String, Object> config = new LinkedHashMap<>();
+    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.kafkaBootstrapServers());
+    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.ACKS_CONFIG, "all");
+    return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
+  }
+
+  @Bean
+  @Profile("!test")
+  AdmissionGrpcServer admissionGrpcServer(
+      AdmissionInfrastructureProperties props,
+      WaitingRoomReadPort readPort,
+      ObjectMapper objectMapper,
+      Clock clock) {
+    return new AdmissionGrpcServer(props.effectiveGrpcPort(), readPort, objectMapper, clock);
+  }
+
+  @Bean
+  @Profile("!test")
+  AdmissionRuntimeWorkers admissionRuntimeWorkers(
+      AdmissionInfrastructureProperties props,
+      OpenWaitingRoomHandler openWaitingRoomHandler,
+      RedisAdmissionAcceleratedReadPort redisReadPort,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock) {
+    return new AdmissionRuntimeWorkers(
+        props.workersEnabled(),
+        openWaitingRoomHandler,
+        redisReadPort,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        props.commandsQueueName(),
+        props.catalogRepliesQueueName(),
+        props.campaignRepliesQueueName(),
+        props.eventsTopic());
+  }
+
+  // --- Isolated Test-Only Adapters (STRICTLY @Profile("test")) ---
+
+  @Bean
+  @Profile("test")
+  LocalInventoryBindingGateway localInventoryBindingGateway() {
+    return new LocalInventoryBindingGateway();
+  }
+
+  @Bean
+  @Profile("test")
+  WaitingRoomReadPort testJpaWaitingRoomReadPort(
       SpringDataWaitingRoomRepository roomRepository,
       SpringDataQueueEntryRepository entryRepository,
       SpringDataAdmissionGrantRepository grantRepository,
@@ -98,6 +210,8 @@ public class AdmissionModuleConfiguration {
     return new JpaWaitingRoomReadDao(
         roomRepository, entryRepository, grantRepository, bindingRepository);
   }
+
+  // --- Application Use Case Handlers ---
 
   @Bean
   OpenWaitingRoomHandler openWaitingRoomHandler(

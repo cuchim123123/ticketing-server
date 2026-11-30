@@ -18,9 +18,9 @@ spring:
   application:
     name: booking-service
   datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/booking_db}
-    username: ${SPRING_DATASOURCE_USERNAME:booking_app}
-    password: ${SPRING_DATASOURCE_PASSWORD:booking_local_pw}
+    url: ${BOOKING_DB_URL:${SPRING_DATASOURCE_URL:jdbc:postgresql://127.0.0.1:5432/booking_db}}
+    username: ${BOOKING_DB_USER:${SPRING_DATASOURCE_USERNAME:booking_app}}
+    password: ${BOOKING_DB_PASSWORD:${SPRING_DATASOURCE_PASSWORD:local-booking-pass}}
   jpa:
     open-in-view: false
     hibernate:
@@ -30,7 +30,19 @@ spring:
 
 ticketing:
   security:
-    issuer: ${TICKETING_JWT_ISSUER:ticketing-identity-service}
-    audience: ${TICKETING_JWT_AUDIENCE:ticketing-api}
-    public-key-pem: ${TICKETING_JWT_PUBLIC_KEY_PEM:}
-    jwks-uri: ${TICKETING_JWT_JWKS_URI:}
+    issuer: ${JWT_ISSUER:${TICKETING_JWT_ISSUER:ticketing-identity-service}}
+    audience: ${JWT_AUDIENCE:${TICKETING_JWT_AUDIENCE:ticketing-api}}
+    public-key-pem: ${JWT_PUBLIC_KEY_PEM:${TICKETING_JWT_PUBLIC_KEY_PEM:}}
+    jwks-uri: ${JWT_JWKS_URI:${TICKETING_JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}}
+  booking:
+    infra:
+      sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
+      aws-region: ${AWS_REGION:ap-southeast-1}
+      aws-access-key: ${AWS_ACCESS_KEY_ID:test}
+      aws-secret-key: ${AWS_SECRET_ACCESS_KEY:test}
+      commands-queue-name: ${BOOKING_COMMANDS_QUEUE:booking-commands.fifo}
+      replies-queue-name: ${BOOKING_REPLIES_QUEUE:booking-replies.fifo}
+      kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
+      events-topic: ${BOOKING_EVENTS_TOPIC:ticketing.booking.events.v1}
+      grpc-port: ${GRPC_PORT:9187}
+      workers-enabled: ${BOOKING_WORKERS_ENABLED:true}

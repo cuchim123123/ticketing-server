@@ -20,6 +20,8 @@ import ticketing.apigateway.modules.routing.domain.valueobjects.RouteTarget;
 public final class HttpClientUpstreamProxyAdapter implements UpstreamProxyPort {
   private static final Set<String> HOP_BY_HOP_RESPONSE_HEADERS =
       Set.of("connection", "keep-alive", "transfer-encoding", "upgrade", "content-length");
+  private static final Set<String> RESTRICTED_REQUEST_HEADERS =
+      Set.of("connection", "content-length", "expect", "host", "upgrade", "transfer-encoding");
 
   private final Map<RouteTarget, String> baseUrls;
   private final Duration timeout;
@@ -58,7 +60,7 @@ public final class HttpClientUpstreamProxyAdapter implements UpstreamProxyPort {
             .timeout(sseStream ? Duration.ofSeconds(30) : timeout);
     for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
       String lower = entry.getKey().toLowerCase(Locale.ROOT);
-      if (lower.startsWith(":") || "host".equals(lower) || "content-length".equals(lower)) {
+      if (lower.startsWith(":") || RESTRICTED_REQUEST_HEADERS.contains(lower)) {
         continue;
       }
       for (String val : entry.getValue()) {

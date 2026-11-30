@@ -8,14 +8,14 @@ flowchart TD
     CDN["Edge CDN + WAF + Private S3 Snapshots (DEP-002)"]
     GW["api-gateway :8080 (RS256 Verify, Header Strip, Raw Webhook Preserve)"]
 
-    ID["identity-service :8081 (RS256 Sole Signer + JWKS)"]
-    CAT["event-catalog-service :8082 (Venues, Events, Performances, 5-Barrier Cancel)"]
-    CMP["sales-campaign-service :8083 (Campaigns, Offers, Activation/Close)"]
-    INV["inventory-reservation-service :8084 (Escrow Hot Path + SEAL Recovery)"]
-    ADM["admission-service :8085 (Waiting Room, HMAC Freeze, AIMD, Permits)"]
-    PAY["payment-integration-service :8086 (Provider-Neutral + Stripe Adapter)"]
-    BKG["booking-service :8087 (Booking Saga + Frozen Terms)"]
-    TKT["ticketing-service :8088 (ES256 QR Credentials + Atomic Check-In)"]
+    INV["inventory-reservation-service :8081 / gRPC :9181 (Escrow Hot Path + SEAL Recovery)"]
+    ID["identity-service :8082 / gRPC :9182 (RS256 Sole Signer + JWKS)"]
+    CAT["event-catalog-service :8083 / gRPC :9183 (Venues, Events, Performances, 5-Barrier Cancel)"]
+    CMP["sales-campaign-service :8084 / gRPC :9184 (Campaigns, Offers, Activation/Close)"]
+    PAY["payment-integration-service :8085 / gRPC :9185 (Provider-Neutral + Stripe Adapter)"]
+    ADM["admission-service :8086 / gRPC :9186 (Waiting Room, HMAC Freeze, AIMD, Permits)"]
+    BKG["booking-service :8087 / gRPC :9187 (Booking Saga + Frozen Terms)"]
+    TKT["ticketing-service :8088 / gRPC :9188 (ES256 QR Credentials + Atomic Check-In)"]
     PRJ["read-projection-service :8089 (Snapshots, Shadow Rebuild, Bearer-Only SSE)"]
     EGR["payment-egress-gateway :8090 (Allowlisted HTTPS Proxy + SSRF Guard)"]
 
@@ -70,16 +70,16 @@ flowchart TD
 
 ## Service Port & Storage Registry
 
-| Service | HTTP Port | Mgmt Port | Primary Authoritative Store |
-|---|---|---|---|
-| `api-gateway` | `8080` | `9080` | Stateless (bounded JWKS cache) |
-| `identity-service` | `8081` | `9081` | PostgreSQL `identity_db` |
-| `event-catalog-service` | `8082` | `9082` | PostgreSQL `catalog_db` |
-| `sales-campaign-service` | `8083` | `9083` | PostgreSQL `campaign_db` |
-| `inventory-reservation-service` | `8084` | `9084` | Redis Cluster + SQS FIFO + DynamoDB |
-| `admission-service` | `8085` | `9085` | PostgreSQL `admission_db` + Admission Redis |
-| `payment-integration-service` | `8086` | `9086` | PostgreSQL `payment_db` |
-| `booking-service` | `8087` | `9087` | PostgreSQL `booking_db` |
-| `ticketing-service` | `8088` | `9088` | PostgreSQL `ticketing_db` |
-| `read-projection-service` | `8089` | `9089` | MongoDB + Projection Redis + S3/CDN |
-| `payment-egress-gateway` | `8090` | `9090` | Stateless allowlisted egress proxy |
+| Service | HTTP Port | Mgmt Port | gRPC Port | Primary Authoritative Store |
+|---|---|---|---|---|
+| `api-gateway` | `8080` | `9080` | — | Stateless (bounded JWKS cache) |
+| `inventory-reservation-service` | `8081` | `9081` | `9181` | Redis Cluster + SQS FIFO + DynamoDB |
+| `identity-service` | `8082` | `9082` | `9182` | PostgreSQL `identity_db` |
+| `event-catalog-service` | `8083` | `9083` | `9183` | PostgreSQL `catalog_db` |
+| `sales-campaign-service` | `8084` | `9084` | `9184` | PostgreSQL `campaign_db` |
+| `payment-integration-service` | `8085` | `9085` | `9185` | PostgreSQL `payment_db` |
+| `admission-service` | `8086` | `9086` | `9186` | PostgreSQL `admission_db` + Admission Redis |
+| `booking-service` | `8087` | `9087` | `9187` | PostgreSQL `booking_db` |
+| `ticketing-service` | `8088` | `9088` | `9188` | PostgreSQL `ticketing_db` |
+| `read-projection-service` | `8089` | `9089` | — | MongoDB rs0 + Projection Redis + S3/CDN |
+| `payment-egress-gateway` | `8090` | `9090` | — | Stateless allowlisted egress proxy |

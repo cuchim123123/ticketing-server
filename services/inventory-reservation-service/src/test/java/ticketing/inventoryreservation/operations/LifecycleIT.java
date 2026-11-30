@@ -13,8 +13,10 @@ import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpStatus;
+import org.springframework.test.context.ActiveProfiles;
 import ticketing.inventoryreservation.bootstrap.InventoryReservationApplication;
 
+@ActiveProfiles("test")
 @AutoConfigureObservability
 @SpringBootTest(
     classes = InventoryReservationApplication.class,

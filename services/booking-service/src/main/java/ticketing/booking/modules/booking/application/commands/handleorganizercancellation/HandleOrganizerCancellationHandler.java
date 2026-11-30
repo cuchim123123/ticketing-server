@@ -89,6 +89,8 @@ public final class HandleOrganizerCancellationHandler {
                       + saved.id()
                       + "\",\"performanceId\":\""
                       + saved.performanceId()
+                      + "\",\"customerId\":\""
+                      + saved.customerId()
                       + "\",\"cancellationType\":\"ORGANIZER\"}",
                   now);
             } else {

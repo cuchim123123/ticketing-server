@@ -15,6 +15,8 @@ services:
   # --- Profile: inventory (ADR-01 / AR-001 / AR-002: real 6-node Redis Cluster, 3P + 3R, NO auto failover) ---
   redis-inv-1:
     <<: *redis-inventory-node
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REDIS_INV_1_PORT:-7001}:7001"
     command:
       - sh
       - -ec
@@ -33,6 +35,8 @@ services:
 
   redis-inv-2:
     <<: *redis-inventory-node
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REDIS_INV_2_PORT:-7002}:7002"
     command:
       - sh
       - -ec
@@ -51,6 +55,8 @@ services:
 
   redis-inv-3:
     <<: *redis-inventory-node
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REDIS_INV_3_PORT:-7003}:7003"
     command:
       - sh
       - -ec
@@ -69,6 +75,8 @@ services:
 
   redis-inv-4:
     <<: *redis-inventory-node
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REDIS_INV_4_PORT:-7004}:7004"
     command:
       - sh
       - -ec
@@ -87,6 +95,8 @@ services:
 
   redis-inv-5:
     <<: *redis-inventory-node
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REDIS_INV_5_PORT:-7005}:7005"
     command:
       - sh
       - -ec
@@ -105,6 +115,8 @@ services:
 
   redis-inv-6:
     <<: *redis-inventory-node
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REDIS_INV_6_PORT:-7006}:7006"
     command:
       - sh
       - -ec
@@ -173,6 +185,8 @@ services:
     command:
       - postgres
       - -c
+      - max_connections=250
+      - -c
       - wal_level=logical
       - -c
       - max_replication_slots=12
@@ -227,7 +241,7 @@ services:
     networks:
       - aws-local-net
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4566/_localstack/health | grep -q '\"sqs\": \"running\"'"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4566/_localstack/health | grep -Eq '\"sqs\": \"(running|available)\"'"]
       interval: 4s
       timeout: 3s
       retries: 25
@@ -261,7 +275,7 @@ services:
     environment:
       KAFKA_NODE_ID: "1"
       KAFKA_PROCESS_ROLES: "broker,controller"
-      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:19092"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092"
       KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:19092"
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
@@ -296,7 +310,7 @@ services:
       OFFSET_STORAGE_REPLICATION_FACTOR: "1"
       STATUS_STORAGE_REPLICATION_FACTOR: "1"
     ports:
-      - "${BIND_HOST:-127.0.0.1}:${CONNECT_PORT:-8083}:8083"
+      - "${BIND_HOST:-127.0.0.1}:${CONNECT_PORT:-8093}:8083"
     networks:
       - streaming-net
       - postgres-net

@@ -27,6 +27,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import ticketing.admission.bootstrap.AdmissionApplication;
@@ -37,6 +38,7 @@ import ticketing.admission.modules.waitingroom.application.commands.issuegrants.
 import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySignals;
 import ticketing.admission.modules.waitingroom.infrastructure.gateway.LocalInventoryBindingGateway;
 
+@ActiveProfiles("test")
 @SpringBootTest(
     classes = AdmissionApplication.class,
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,

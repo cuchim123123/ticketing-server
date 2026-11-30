@@ -55,4 +55,4 @@ local endHash = redis.sha1hex(priorHash .. "|" .. tostring(expectedEpoch) .. "|"
 redis.call("HSET", KEYS[1], "seq", tostring(seq), "priorHash", priorHash, "endHash", endHash, "updatedAt", tostring(nowSec))
 redis.call("HSET", KEYS[5], opId, tostring(seq))
 redis.call("RPUSH", KEYS[6], tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|PREPARE_ALLOCATION|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec))
-return {"OK", "PREPARED", tostring(seq), endHash}
+return {"OK", "PREPARED", tostring(seq), priorHash, endHash}

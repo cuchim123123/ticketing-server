@@ -9,6 +9,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.LuaReserveExecution;
 import ticketing.inventoryreservation.modules.inventory.application.models.RequestedItem;
@@ -38,11 +40,23 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Rese
 public final class InMemoryLuaLaneEngine implements InventoryLaneEnginePort {
   private final HashPort hashPort;
   private final Map<LaneKey, LaneSlot> lanes = new ConcurrentHashMap<>();
+  private final Map<LaneKey, ReentrantLock> laneOrderLocks = new ConcurrentHashMap<>();
   private final Map<UUID, Integer> performanceLaneCounts = new ConcurrentHashMap<>();
   private final Map<String, ReservationSnapshot> globalOperations = new ConcurrentHashMap<>();
 
   public InMemoryLuaLaneEngine(HashPort hashPort) {
     this.hashPort = Objects.requireNonNull(hashPort, "hashPort required");
+  }
+
+  @Override
+  public <T> T executeSerialized(LaneKey laneKey, Supplier<T> action) {
+    ReentrantLock lock = laneOrderLocks.computeIfAbsent(laneKey, k -> new ReentrantLock());
+    lock.lock();
+    try {
+      return action.get();
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override

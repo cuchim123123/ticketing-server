@@ -1,10 +1,23 @@
 package ticketing.catalog.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.time.Clock;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.catalog.modules.event.application.commands.createevent.CreateEventHandler;
 import ticketing.catalog.modules.event.application.commands.updateevent.UpdateEventHandler;
 import ticketing.catalog.modules.event.application.ports.outbound.EventIdGenerator;
@@ -33,6 +46,8 @@ import ticketing.catalog.modules.performance.application.ports.outbound.Performa
 import ticketing.catalog.modules.performance.application.queries.getperformance.GetPerformanceHandler;
 import ticketing.catalog.modules.performance.application.queries.listeventperformances.ListEventPerformancesHandler;
 import ticketing.catalog.modules.performance.application.queries.validatecatalogtarget.ValidateCatalogTargetHandler;
+import ticketing.catalog.modules.performance.infrastructure.grpc.CatalogGrpcServer;
+import ticketing.catalog.modules.performance.infrastructure.messaging.CatalogMessagingRuntimeWorker;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceLifecycleAdapter;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceReadDao;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceRepository;
@@ -288,5 +303,66 @@ public class CatalogModuleConfiguration {
   ValidateCatalogTargetHandler validateCatalogTargetHandler(
       PerformanceReadPort performanceReadPort) {
     return new ValidateCatalogTargetHandler(performanceReadPort);
+  }
+
+  @Bean
+  @Profile("!test")
+  SqsClient catalogSqsClient(CatalogInfrastructureProperties props) {
+    SqsClientBuilder builder =
+        SqsClient.builder()
+            .region(Region.of(props.awsRegion()))
+            .credentialsProvider(
+                StaticCredentialsProvider.create(
+                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())));
+    if (props.sqsEndpoint() != null && !props.sqsEndpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.sqsEndpoint()));
+    }
+    return builder.build();
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> catalogKafkaTemplate(CatalogInfrastructureProperties props) {
+    Map<String, Object> config = new LinkedHashMap<>();
+    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.kafkaBootstrapServers());
+    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.ACKS_CONFIG, "all");
+    return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
+  }
+
+  @Bean
+  @Profile("!test")
+  CatalogGrpcServer catalogGrpcServer(
+      CatalogInfrastructureProperties props,
+      ValidateCatalogTargetHandler validateTargetHandler,
+      GetPerformanceHandler getPerformanceHandler,
+      ObjectMapper objectMapper) {
+    return new CatalogGrpcServer(
+        props.effectiveGrpcPort(), validateTargetHandler, getPerformanceHandler, objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  CatalogMessagingRuntimeWorker catalogMessagingRuntimeWorker(
+      CatalogInfrastructureProperties props,
+      SpringDataCatalogOutboxRepository outboxRepository,
+      TransactionRunner transactions,
+      CompletePerformancePublicationHandler completePublicationHandler,
+      RecordCancellationBarrierAckHandler recordBarrierAckHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper) {
+    return new CatalogMessagingRuntimeWorker(
+        props.workersEnabled(),
+        outboxRepository,
+        transactions,
+        completePublicationHandler,
+        recordBarrierAckHandler,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        props.repliesQueueName(),
+        props.eventsTopic());
   }
 }

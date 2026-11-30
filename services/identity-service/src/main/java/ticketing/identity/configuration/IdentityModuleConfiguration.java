@@ -2,8 +2,15 @@ package ticketing.identity.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import ticketing.identity.modules.account.application.commands.assignrole.AssignRoleHandler;
 import ticketing.identity.modules.account.application.commands.authenticateuser.AuthenticateUserHandler;
@@ -25,6 +32,8 @@ import ticketing.identity.modules.account.application.ports.outbound.UserReposit
 import ticketing.identity.modules.account.application.queries.getcurrentprofile.GetCurrentProfileHandler;
 import ticketing.identity.modules.account.application.queries.getjwks.GetJwksHandler;
 import ticketing.identity.modules.account.application.queries.listusers.ListUsersHandler;
+import ticketing.identity.modules.account.infrastructure.grpc.IdentityGrpcServer;
+import ticketing.identity.modules.account.infrastructure.messaging.IdentityOutboxRelayWorker;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.JpaAccountReadDao;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.JpaIdentityOutboxAdapter;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.JpaRefreshSessionStore;
@@ -256,5 +265,47 @@ public class IdentityModuleConfiguration {
   RemoveGroupMemberHandler removeGroupMemberHandler(
       CustomerGroupRepository groups, TransactionRunner transactions, Clock clock) {
     return new RemoveGroupMemberHandler(groups, transactions, clock);
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> identityKafkaTemplate(IdentityInfrastructureProperties props) {
+    Map<String, Object> config = new LinkedHashMap<>();
+    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.kafkaBootstrapServers());
+    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.ACKS_CONFIG, "all");
+    return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
+  }
+
+  @Bean
+  @Profile("!test")
+  IdentityGrpcServer identityGrpcServer(
+      IdentityInfrastructureProperties props,
+      GetCurrentProfileHandler profileHandler,
+      IssueAuthorizationLeaseHandler leaseHandler,
+      ListUsersHandler listUsersHandler,
+      ObjectMapper objectMapper) {
+    return new IdentityGrpcServer(
+        props.effectiveGrpcPort(), profileHandler, leaseHandler, listUsersHandler, objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  IdentityOutboxRelayWorker identityOutboxRelayWorker(
+      IdentityInfrastructureProperties props,
+      SpringDataIdentityOutboxRepository outboxRepository,
+      TransactionRunner transactions,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock) {
+    return new IdentityOutboxRelayWorker(
+        props.workersEnabled(),
+        outboxRepository,
+        transactions,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        props.eventsTopic());
   }
 }

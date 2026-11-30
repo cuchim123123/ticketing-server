@@ -29,10 +29,31 @@ $env:POSTGRES_PORT = '15432'
 $env:ADMISSION_REDIS_PORT = '16389'
 $env:DYNAMODB_PORT = '18000'
 $env:LOCALSTACK_PORT = '14566'
+$env:REDIS_INV_1_PORT = '17001'
+$env:REDIS_INV_2_PORT = '17002'
+$env:REDIS_INV_3_PORT = '17003'
+$env:REDIS_INV_4_PORT = '17004'
+$env:REDIS_INV_5_PORT = '17005'
+$env:REDIS_INV_6_PORT = '17006'
 
 try {
-    & docker compose -p $project -f $composeFile --profile inventory --profile admission --profile postgres --profile aws-local up -d --wait
+    & docker compose -p $project -f $composeFile --profile inventory --profile admission --profile postgres --profile aws-local up -d
     if ($LASTEXITCODE -ne 0) { throw "V06 compose up failed (exit $LASTEXITCODE)." }
+
+    # Wait for one-shot bootstrap containers (redis-inv-bootstrap, aws-local-bootstrap) to exit 0
+    foreach ($job in @('redis-inv-bootstrap', 'aws-local-bootstrap')) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(180)
+        while ($true) {
+            $state = (& docker compose -p $project -f $composeFile ps -a --format '{{.State}}|{{.ExitCode}}' $job 2>&1) -join ''
+            if ($state -match 'exited\|0') { break }
+            if ($state -match 'exited\|[1-9]') {
+                $logs = (& docker compose -p $project -f $composeFile logs $job 2>&1) -join "`n"
+                throw "Bootstrap container $job failed: $state`n$logs"
+            }
+            if ([DateTime]::UtcNow -gt $deadline) { throw "Timed out waiting for bootstrap container $job ($state)" }
+            Start-Sleep -Seconds 2
+        }
+    }
 
     & (Join-Path $PSScriptRoot 'probe-redis.ps1') -Project $project -ComposeFile $composeFile
     if ($LASTEXITCODE -ne 0) { throw 'V06 Redis probe failed.' }

@@ -75,43 +75,54 @@ public final class ExecuteEscrowTransferHandler {
 
     // Step 1: Source debit (G/D -> T in-transit) + durable handoff proof BEFORE crediting dest
     if (transfer.status() == TransferStatus.REQUESTED) {
-      LaneLease srcLease = requireActiveLease(srcKey, now);
-      Optional<MutationBatch> debitBatch =
-          laneEngine.executeTransferSourceDebit(
+      final EscrowTransfer currentTransfer = transfer;
+      transfer =
+          laneEngine.executeSerialized(
               srcKey,
-              srcLease.epoch(),
-              srcLease.ownerInstanceId(),
-              command.transferId(),
-              command.categoryId(),
-              command.offerId(),
-              command.sourceType(),
-              command.quantity(),
-              command.quotaQuantity(),
-              now);
-      if (debitBatch.isPresent()) {
-        boolean ack = fifoQueue.sendMutationBatch(debitBatch.get(), clock.instant());
-        if (!ack) {
-          return toResult(transfer);
-        }
-        laneEngine.markDurableAck(srcKey, srcLease.epoch(), debitBatch.get().toSeq());
-        transfer =
-            new EscrowTransfer(
-                transfer.transferId(),
-                transfer.performanceId(),
-                transfer.sourceLaneId(),
-                transfer.destinationLaneId(),
-                transfer.categoryId(),
-                transfer.offerId(),
-                transfer.sourceType(),
-                transfer.quantity(),
-                transfer.quotaQuantity(),
-                TransferStatus.SOURCE_DEBITED,
-                srcLease.epoch(),
-                debitBatch.get().toSeq(),
-                null,
-                null,
-                clock.instant());
-        journalStore.saveTransfer(transfer);
+              () -> {
+                LaneLease srcLease = requireActiveLease(srcKey, now);
+                Optional<MutationBatch> debitBatch =
+                    laneEngine.executeTransferSourceDebit(
+                        srcKey,
+                        srcLease.epoch(),
+                        srcLease.ownerInstanceId(),
+                        command.transferId(),
+                        command.categoryId(),
+                        command.offerId(),
+                        command.sourceType(),
+                        command.quantity(),
+                        command.quotaQuantity(),
+                        now);
+                if (debitBatch.isPresent()) {
+                  boolean ack = fifoQueue.sendMutationBatch(debitBatch.get(), clock.instant());
+                  if (!ack) {
+                    return currentTransfer;
+                  }
+                  laneEngine.markDurableAck(srcKey, srcLease.epoch(), debitBatch.get().toSeq());
+                  EscrowTransfer updated =
+                      new EscrowTransfer(
+                          currentTransfer.transferId(),
+                          currentTransfer.performanceId(),
+                          currentTransfer.sourceLaneId(),
+                          currentTransfer.destinationLaneId(),
+                          currentTransfer.categoryId(),
+                          currentTransfer.offerId(),
+                          currentTransfer.sourceType(),
+                          currentTransfer.quantity(),
+                          currentTransfer.quotaQuantity(),
+                          TransferStatus.SOURCE_DEBITED,
+                          srcLease.epoch(),
+                          debitBatch.get().toSeq(),
+                          null,
+                          null,
+                          clock.instant());
+                  journalStore.saveTransfer(updated);
+                  return updated;
+                }
+                return currentTransfer;
+              });
+      if (transfer.status() == TransferStatus.REQUESTED) {
+        return toResult(transfer);
       }
     }
 
@@ -143,50 +154,61 @@ public final class ExecuteEscrowTransferHandler {
             InventoryErrorCode.MISSING_SOURCE_DEBIT_PROOF,
             "Cannot credit destination without durable source debit proof");
       }
+      final EscrowTransfer currentTransfer = transfer;
       String proof =
-          transfer.transferId()
+          currentTransfer.transferId()
               + ":"
-              + transfer.sourceDebitEpoch()
+              + currentTransfer.sourceDebitEpoch()
               + ":"
-              + transfer.sourceDebitSeq();
-      LaneLease dstLease = requireActiveLease(dstKey, clock.instant());
-      Optional<MutationBatch> creditBatch =
-          laneEngine.executeTransferDestinationCredit(
+              + currentTransfer.sourceDebitSeq();
+      transfer =
+          laneEngine.executeSerialized(
               dstKey,
-              dstLease.epoch(),
-              dstLease.ownerInstanceId(),
-              command.transferId(),
-              proof,
-              command.categoryId(),
-              command.offerId(),
-              command.sourceType(),
-              command.quantity(),
-              command.quotaQuantity(),
-              clock.instant());
-      if (creditBatch.isPresent()) {
-        boolean ack = fifoQueue.sendMutationBatch(creditBatch.get(), clock.instant());
-        if (!ack) {
-          return toResult(transfer);
-        }
-        laneEngine.markDurableAck(dstKey, dstLease.epoch(), creditBatch.get().toSeq());
-        transfer =
-            new EscrowTransfer(
-                transfer.transferId(),
-                transfer.performanceId(),
-                transfer.sourceLaneId(),
-                transfer.destinationLaneId(),
-                transfer.categoryId(),
-                transfer.offerId(),
-                transfer.sourceType(),
-                transfer.quantity(),
-                transfer.quotaQuantity(),
-                TransferStatus.DESTINATION_CREDITED,
-                transfer.sourceDebitEpoch(),
-                transfer.sourceDebitSeq(),
-                dstLease.epoch(),
-                creditBatch.get().toSeq(),
-                clock.instant());
-        journalStore.saveTransfer(transfer);
+              () -> {
+                LaneLease dstLease = requireActiveLease(dstKey, clock.instant());
+                Optional<MutationBatch> creditBatch =
+                    laneEngine.executeTransferDestinationCredit(
+                        dstKey,
+                        dstLease.epoch(),
+                        dstLease.ownerInstanceId(),
+                        command.transferId(),
+                        proof,
+                        command.categoryId(),
+                        command.offerId(),
+                        command.sourceType(),
+                        command.quantity(),
+                        command.quotaQuantity(),
+                        clock.instant());
+                if (creditBatch.isPresent()) {
+                  boolean ack = fifoQueue.sendMutationBatch(creditBatch.get(), clock.instant());
+                  if (!ack) {
+                    return currentTransfer;
+                  }
+                  laneEngine.markDurableAck(dstKey, dstLease.epoch(), creditBatch.get().toSeq());
+                  EscrowTransfer updated =
+                      new EscrowTransfer(
+                          currentTransfer.transferId(),
+                          currentTransfer.performanceId(),
+                          currentTransfer.sourceLaneId(),
+                          currentTransfer.destinationLaneId(),
+                          currentTransfer.categoryId(),
+                          currentTransfer.offerId(),
+                          currentTransfer.sourceType(),
+                          currentTransfer.quantity(),
+                          currentTransfer.quotaQuantity(),
+                          TransferStatus.DESTINATION_CREDITED,
+                          currentTransfer.sourceDebitEpoch(),
+                          currentTransfer.sourceDebitSeq(),
+                          dstLease.epoch(),
+                          creditBatch.get().toSeq(),
+                          clock.instant());
+                  journalStore.saveTransfer(updated);
+                  return updated;
+                }
+                return currentTransfer;
+              });
+      if (transfer.status() == TransferStatus.IN_TRANSIT) {
+        return toResult(transfer);
       }
     }
 

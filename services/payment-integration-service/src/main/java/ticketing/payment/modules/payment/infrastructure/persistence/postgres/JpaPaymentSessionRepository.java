@@ -30,6 +30,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   private final SpringDataPaymentQuarantineRepository quarantineRepository;
   private final SpringDataRefundOperationRepository refundRepository;
   private final SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository;
+  private final SpringDataPaymentOutboxRepository outboxRepository;
   private final Clock clock;
 
   public JpaPaymentSessionRepository(
@@ -40,18 +41,24 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
       SpringDataPaymentQuarantineRepository quarantineRepository,
       SpringDataRefundOperationRepository refundRepository,
       SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository,
+      SpringDataPaymentOutboxRepository outboxRepository,
       Clock clock) {
-    this.sessionRepository = Objects.requireNonNull(sessionRepository, "sessionRepository");
-    this.attemptRepository = Objects.requireNonNull(attemptRepository, "attemptRepository");
-    this.tombstoneRepository = Objects.requireNonNull(tombstoneRepository, "tombstoneRepository");
+    this.sessionRepository =
+        Objects.requireNonNull(sessionRepository, "sessionRepository required");
+    this.attemptRepository =
+        Objects.requireNonNull(attemptRepository, "attemptRepository required");
+    this.tombstoneRepository =
+        Objects.requireNonNull(tombstoneRepository, "tombstoneRepository required");
     this.webhookInboxRepository =
-        Objects.requireNonNull(webhookInboxRepository, "webhookInboxRepository");
+        Objects.requireNonNull(webhookInboxRepository, "webhookInboxRepository required");
     this.quarantineRepository =
-        Objects.requireNonNull(quarantineRepository, "quarantineRepository");
-    this.refundRepository = Objects.requireNonNull(refundRepository, "refundRepository");
+        Objects.requireNonNull(quarantineRepository, "quarantineRepository required");
+    this.refundRepository = Objects.requireNonNull(refundRepository, "refundRepository required");
     this.releaseAuthorizationRepository =
-        Objects.requireNonNull(releaseAuthorizationRepository, "releaseAuthorizationRepository");
-    this.clock = Objects.requireNonNull(clock, "clock");
+        Objects.requireNonNull(
+            releaseAuthorizationRepository, "releaseAuthorizationRepository required");
+    this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
+    this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
   @Override
@@ -71,6 +78,9 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   public PaymentSession save(PaymentSession session) {
     PaymentSessionJpaEntity existing =
         sessionRepository.findById(session.id().value()).orElse(null);
+    boolean newlyCollected =
+        session.collectionStatus() == CollectionStatus.COLLECTED
+            && (existing == null || !"COLLECTED".equals(existing.getCollectionStatus()));
     PaymentSessionJpaEntity saved;
     if (existing == null) {
       saved =
@@ -130,6 +140,48 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
         attemptRepository.saveAndFlush(row);
       }
     }
+    if (newlyCollected) {
+      Instant now = clock.instant();
+      String providerCode =
+          session.collectedProviderCode() != null ? session.collectedProviderCode().value() : "";
+      String payload =
+          "{\"bookingId\":\""
+              + session.bookingId()
+              + "\",\"paymentSessionId\":\""
+              + session.id().value()
+              + "\",\"performanceId\":\""
+              + session.performanceId()
+              + "\",\"outcomeType\":\"COLLECTED\",\"providerCode\":\""
+              + providerCode
+              + "\"}";
+      UUID opId = UUID.randomUUID();
+      outboxRepository.saveAndFlush(
+          new PaymentOutboxJpaEntity(
+              UUID.randomUUID(),
+              "PaymentSession",
+              session.id().value(),
+              saved.getVersion(),
+              "PaymentOutcomeReported",
+              "SQS",
+              "booking.commands.fifo",
+              "booking:" + session.bookingId(),
+              opId,
+              payload,
+              now));
+      outboxRepository.saveAndFlush(
+          new PaymentOutboxJpaEntity(
+              UUID.randomUUID(),
+              "PaymentSession",
+              session.id().value(),
+              saved.getVersion(),
+              "PaymentCollected",
+              "KAFKA",
+              "payment.events",
+              session.bookingId().toString(),
+              opId,
+              payload,
+              now));
+    }
     return hydrate(saved);
   }
 
@@ -176,6 +228,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   @Override
   public void recordQuarantine(
       UUID paymentSessionId, UUID bookingId, ProviderCode providerCode, String reason) {
+    Instant now = clock.instant();
     quarantineRepository.saveAndFlush(
         new PaymentQuarantineJpaEntity(
             UUID.randomUUID(),
@@ -184,8 +237,44 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             providerCode.value(),
             reason,
             "OPEN",
-            clock.instant(),
+            now,
             null));
+    String safeReason = reason == null ? "QUARANTINED" : reason.replace("\"", "");
+    String payload =
+        "{\"bookingId\":\""
+            + bookingId
+            + "\",\"paymentSessionId\":\""
+            + paymentSessionId
+            + "\",\"outcomeType\":\"QUARANTINED\",\"detail\":\""
+            + safeReason
+            + "\"}";
+    UUID opId = UUID.randomUUID();
+    outboxRepository.saveAndFlush(
+        new PaymentOutboxJpaEntity(
+            UUID.randomUUID(),
+            "PaymentSession",
+            paymentSessionId,
+            0L,
+            "PaymentOutcomeReported",
+            "SQS",
+            "booking.commands.fifo",
+            "booking:" + bookingId,
+            opId,
+            payload,
+            now));
+    outboxRepository.saveAndFlush(
+        new PaymentOutboxJpaEntity(
+            UUID.randomUUID(),
+            "PaymentSession",
+            paymentSessionId,
+            0L,
+            "PaymentQuarantined",
+            "KAFKA",
+            "payment.events",
+            bookingId.toString(),
+            opId,
+            payload,
+            now));
   }
 
   @Override
@@ -203,6 +292,9 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   @Override
   public RefundOperation saveRefund(UUID paymentSessionId, UUID bookingId, RefundOperation refund) {
     RefundOperationJpaEntity existing = refundRepository.findById(refund.id().value()).orElse(null);
+    boolean newlyConfirmed =
+        refund.status() == RefundStatus.CONFIRMED
+            && (existing == null || !"CONFIRMED".equals(existing.getStatus()));
     RefundOperationJpaEntity saved;
     if (existing == null) {
       saved =
@@ -225,6 +317,48 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
       existing.setStatus(refund.status().name());
       existing.setUpdatedAt(refund.updatedAt());
       saved = refundRepository.saveAndFlush(existing);
+    }
+    if (newlyConfirmed) {
+      Instant now = clock.instant();
+      String ref =
+          refund.providerRefundReference() != null
+              ? refund.providerRefundReference().replace("\"", "")
+              : refund.id().value().toString();
+      String payload =
+          "{\"bookingId\":\""
+              + bookingId
+              + "\",\"refundId\":\""
+              + refund.id().value()
+              + "\",\"providerRefundReference\":\""
+              + ref
+              + "\"}";
+      UUID opId = UUID.randomUUID();
+      outboxRepository.saveAndFlush(
+          new PaymentOutboxJpaEntity(
+              UUID.randomUUID(),
+              "RefundOperation",
+              refund.id().value(),
+              0L,
+              "RefundSettled",
+              "SQS",
+              "booking.commands.fifo",
+              "booking:" + bookingId,
+              opId,
+              payload,
+              now));
+      outboxRepository.saveAndFlush(
+          new PaymentOutboxJpaEntity(
+              UUID.randomUUID(),
+              "RefundOperation",
+              refund.id().value(),
+              0L,
+              "RefundSettled",
+              "KAFKA",
+              "payment.events",
+              bookingId.toString(),
+              opId,
+              payload,
+              now));
     }
     return toRefundDomain(saved);
   }
@@ -253,6 +387,39 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
                 authorization.paymentSessionId(),
                 authorization.reason(),
                 authorization.authorizedAt()));
+    String payload =
+        "{\"bookingId\":\""
+            + saved.getBookingId()
+            + "\",\"outcomeType\":\"RELEASE_AUTHORIZED\",\"releaseAuthorizationId\":\""
+            + saved.getId()
+            + "\"}";
+    UUID opId = UUID.randomUUID();
+    outboxRepository.saveAndFlush(
+        new PaymentOutboxJpaEntity(
+            UUID.randomUUID(),
+            "ReleaseAuthorization",
+            saved.getId(),
+            0L,
+            "PaymentOutcomeReported",
+            "SQS",
+            "booking.commands.fifo",
+            "booking:" + saved.getBookingId(),
+            opId,
+            payload,
+            saved.getAuthorizedAt()));
+    outboxRepository.saveAndFlush(
+        new PaymentOutboxJpaEntity(
+            UUID.randomUUID(),
+            "ReleaseAuthorization",
+            saved.getId(),
+            0L,
+            "ReleaseAuthorized",
+            "KAFKA",
+            "payment.events",
+            saved.getBookingId().toString(),
+            opId,
+            payload,
+            saved.getAuthorizedAt()));
     return new ReleaseAuthorization(
         saved.getId(),
         saved.getBookingId(),

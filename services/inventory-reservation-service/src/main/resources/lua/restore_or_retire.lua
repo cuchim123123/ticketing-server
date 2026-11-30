@@ -71,4 +71,4 @@ redis.call("HSET", KEYS[1], "seq", tostring(seq), "priorHash", priorHash, "endHa
 local mType = resellable and "RESTORE" or "RETIRE"
 redis.call("HSET", KEYS[9], opId, mType .. ":" .. tostring(seq))
 redis.call("RPUSH", KEYS[10], tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|" .. mType .. "|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec) .. "|" .. reservationId)
-return {"OK", mType, tostring(seq), endHash}
+return {"OK", mType, tostring(seq), priorHash, endHash}

@@ -179,4 +179,4 @@ redis.call("HSET", KEYS[9], idemKey, fingerprint .. "|" .. resPayload)
 local pendingRec = tostring(currentEpoch) .. "|" .. tostring(seq) .. "|RESERVE|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec) .. "|" .. reservationId
 redis.call("RPUSH", KEYS[11], pendingRec)
 
-return {"OK", "RESERVED", reservationId, tostring(currentEpoch), tostring(seq), tostring(nowSec), tostring(checkoutDeadline), endHash}
+return {"OK", "RESERVED", reservationId, tostring(currentEpoch), tostring(seq), tostring(nowSec), tostring(checkoutDeadline), priorHash, endHash}

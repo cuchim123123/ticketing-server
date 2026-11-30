@@ -1,10 +1,21 @@
 package ticketing.campaign.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.time.Clock;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.sqs.SqsClient;
 import ticketing.campaign.modules.campaign.application.commands.activatecampaign.ActivateCampaignHandler;
 import ticketing.campaign.modules.campaign.application.commands.adjustofferallocation.AdjustOfferAllocationHandler;
 import ticketing.campaign.modules.campaign.application.commands.amendcampaigndraft.AmendCampaignDraftHandler;
@@ -20,6 +31,9 @@ import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampa
 import ticketing.campaign.modules.campaign.application.queries.getcampaign.GetCampaignHandler;
 import ticketing.campaign.modules.campaign.application.queries.listcampaignoffers.ListCampaignOffersHandler;
 import ticketing.campaign.modules.campaign.application.queries.listeventcampaigns.ListEventCampaignsHandler;
+import ticketing.campaign.modules.campaign.infrastructure.grpc.CampaignGrpcServer;
+import ticketing.campaign.modules.campaign.infrastructure.grpc.GrpcCatalogReferenceClient;
+import ticketing.campaign.modules.campaign.infrastructure.messaging.CampaignMessagingRuntimeWorker;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.CampaignUuidGenerator;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaCampaignLifecycleAdapter;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaCampaignReadDao;
@@ -170,5 +184,83 @@ public class CampaignModuleConfiguration {
       Clock clock) {
     return new AdjustOfferAllocationHandler(
         repository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean(destroyMethod = "close")
+  @Profile("!test")
+  SqsClient campaignSqsClient(CampaignInfrastructureProperties props) {
+    return SqsClient.builder()
+        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
+        .region(Region.of(props.effectiveAwsRegion()))
+        .credentialsProvider(
+            StaticCredentialsProvider.create(
+                AwsBasicCredentials.create(
+                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
+        .build();
+  }
+
+  @Bean
+  @Profile("!test")
+  KafkaTemplate<String, String> campaignKafkaTemplate(CampaignInfrastructureProperties props) {
+    return new KafkaTemplate<>(
+        new DefaultKafkaProducerFactory<>(
+            Map.of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
+                props.effectiveKafkaBootstrapServers(),
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
+                StringSerializer.class,
+                ProducerConfig.ACKS_CONFIG,
+                "all")));
+  }
+
+  @Bean
+  @Profile("!test")
+  GrpcCatalogReferenceClient grpcCatalogReferenceClient(
+      CampaignInfrastructureProperties props, ObjectMapper objectMapper) {
+    return new GrpcCatalogReferenceClient(
+        props.effectiveCatalogGrpcHost(), props.effectiveCatalogGrpcPort(), objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  CampaignGrpcServer campaignGrpcServer(
+      CampaignInfrastructureProperties props,
+      GetCampaignHandler getCampaignHandler,
+      ListCampaignOffersHandler listCampaignOffersHandler,
+      ObjectMapper objectMapper) {
+    return new CampaignGrpcServer(
+        props.effectiveGrpcPort(), getCampaignHandler, listCampaignOffersHandler, objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  CampaignMessagingRuntimeWorker campaignMessagingRuntimeWorker(
+      CampaignInfrastructureProperties props,
+      SpringDataCampaignOutboxRepository outboxRepository,
+      SpringDataSalesCampaignRepository campaignRepository,
+      SpringDataCampaignOfferRepository offerRepository,
+      TransactionRunner transactions,
+      CompleteCampaignActivationHandler completeActivationHandler,
+      CloseCampaignHandler closeCampaignHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper) {
+    return new CampaignMessagingRuntimeWorker(
+        props.workersEnabled(),
+        outboxRepository,
+        campaignRepository,
+        offerRepository,
+        transactions,
+        completeActivationHandler,
+        closeCampaignHandler,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        props.effectiveCommandsQueueName(),
+        props.effectiveRepliesQueueName(),
+        props.effectiveCatalogRepliesQueueName(),
+        props.effectiveEventsTopic());
   }
 }

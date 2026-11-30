@@ -35,8 +35,12 @@ public final class RoutePolicy {
     if (normalized.startsWith("/api/v1/events/") && normalized.endsWith("/campaigns")) {
       return new RouteDecision(RouteTarget.CAMPAIGN, false, false, false, true);
     }
+    if (normalized.startsWith("/api/v1/campaigns/") && normalized.contains("/queue")) {
+      return new RouteDecision(RouteTarget.ADMISSION, true, false, false, true);
+    }
     if (normalized.startsWith("/api/v1/campaigns")
         || normalized.startsWith("/api/v1/admin/campaigns")
+        || normalized.startsWith("/api/v1/admin/campaign-offers")
         || normalized.startsWith("/api/v1/admin/offers")) {
       boolean admin = normalized.startsWith("/api/v1/admin/");
       return new RouteDecision(RouteTarget.CAMPAIGN, admin, false, false, true);
@@ -47,6 +51,7 @@ public final class RoutePolicy {
         || normalized.startsWith("/api/v1/admin/events")
         || normalized.startsWith("/api/v1/performances")
         || normalized.startsWith("/api/v1/admin/performances")
+        || normalized.startsWith("/api/v1/admin/ticket-categories")
         || normalized.startsWith("/api/v1/admin/categories")) {
       boolean admin = normalized.startsWith("/api/v1/admin/");
       return new RouteDecision(RouteTarget.CATALOG, admin, false, false, admin);
@@ -62,8 +67,13 @@ public final class RoutePolicy {
         || normalized.startsWith("/api/v1/admin/inventory")) {
       return new RouteDecision(RouteTarget.INVENTORY, true, false, false, true);
     }
-    if (normalized.startsWith("/api/v1/bookings/") && normalized.endsWith("/stream")) {
+    if ((normalized.startsWith("/api/v1/bookings/") && normalized.endsWith("/stream"))
+        || normalized.startsWith("/sse/v1/bookings/")) {
       return new RouteDecision(RouteTarget.PROJECTION, true, false, true, true);
+    }
+    if ((normalized.startsWith("/api/v1/bookings/") && normalized.endsWith("/payment-attempts"))
+        || normalized.startsWith("/api/v1/payment-sessions")) {
+      return new RouteDecision(RouteTarget.PAYMENT, true, false, false, true);
     }
     if (normalized.startsWith("/api/v1/bookings")
         || normalized.startsWith("/api/v1/admin/bookings")) {

@@ -4,16 +4,16 @@ locals {
   # All 11 independently deployable platform services matching services/*/pom.xml
   http_services = {
     "api-gateway"                   = { port = 8080, mgmt_port = 9080, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 12, public_alb = true }
-    "payment-egress-gateway"        = { port = 8090, mgmt_port = 9090, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 6, public_alb = false }
-    "identity-service"              = { port = 8081, mgmt_port = 9081, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 8, public_alb = false }
-    "event-catalog-service"         = { port = 8082, mgmt_port = 9082, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 6, public_alb = false }
-    "sales-campaign-service"        = { port = 8083, mgmt_port = 9083, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 6, public_alb = false }
-    "inventory-reservation-service" = { port = 8084, mgmt_port = 9084, cpu = 2048, memory = 4096, min_tasks = 3, max_tasks = 18, public_alb = false }
-    "admission-service"             = { port = 8085, mgmt_port = 9085, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 12, public_alb = false }
-    "payment-integration-service"   = { port = 8086, mgmt_port = 9086, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 8, public_alb = false }
+    "inventory-reservation-service" = { port = 8081, mgmt_port = 9081, cpu = 2048, memory = 4096, min_tasks = 3, max_tasks = 18, public_alb = false }
+    "identity-service"              = { port = 8082, mgmt_port = 9082, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 8, public_alb = false }
+    "event-catalog-service"         = { port = 8083, mgmt_port = 9083, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 6, public_alb = false }
+    "sales-campaign-service"        = { port = 8084, mgmt_port = 9084, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 6, public_alb = false }
+    "payment-integration-service"   = { port = 8085, mgmt_port = 9085, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 8, public_alb = false }
+    "admission-service"             = { port = 8086, mgmt_port = 9086, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 12, public_alb = false }
     "booking-service"               = { port = 8087, mgmt_port = 9087, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 10, public_alb = false }
     "ticketing-service"             = { port = 8088, mgmt_port = 9088, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 10, public_alb = false }
     "read-projection-service"       = { port = 8089, mgmt_port = 9089, cpu = 1024, memory = 2048, min_tasks = 2, max_tasks = 14, public_alb = false }
+    "payment-egress-gateway"        = { port = 8090, mgmt_port = 9090, cpu = 512, memory = 1024, min_tasks = 2, max_tasks = 6, public_alb = false }
   }
 
   # Isolated worker pools (DEP-002 / DEP-003 bulkhead isolation)

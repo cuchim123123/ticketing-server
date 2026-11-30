@@ -64,62 +64,69 @@ public final class ReserveInventoryHandler {
     }
     LaneKey laneKey =
         LaneRouter.assignLane(command.performanceId(), command.customerId(), laneCount);
-    Instant now = clock.instant();
-    LaneLease lease =
-        journalStore
-            .findLease(laneKey)
-            .filter(l -> l.isValidAt(now))
-            .orElseThrow(
-                () ->
-                    new InventoryDomainException(
-                        InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-                        "Lane is fenced or has no valid active lease: " + laneKey.fifoGroupId()));
-
     String scopedIdemKey = command.customerId() + ":RESERVE:" + command.idempotencyKey().trim();
     String fingerprint = canonicalFingerprint(command);
     String operationId = "OP-" + hashPort.sha256Hex(scopedIdemKey).substring(0, 24);
     UUID candidateReservationId = idGenerator.nextId();
 
-    LuaReserveExecution exec =
-        laneEngine.executeReserveAndFreeze(
-            laneKey,
-            lease,
-            command.customerId(),
-            command.campaignId(),
-            scopedIdemKey,
-            fingerprint,
-            operationId,
-            candidateReservationId,
-            command.items(),
-            command.authLeaseExpiresAt(),
-            command.permitBindingKey(),
-            command.permitExpiresAt(),
-            now);
+    return laneEngine.executeSerialized(
+        laneKey,
+        () -> {
+          Instant opNow = clock.instant();
+          LaneLease activeLease =
+              journalStore
+                  .findLease(laneKey)
+                  .filter(l -> l.isValidAt(opNow))
+                  .orElseThrow(
+                      () ->
+                          new InventoryDomainException(
+                              InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                              "Lane is fenced or has no valid active lease: "
+                                  + laneKey.fifoGroupId()));
 
-    ReservationSnapshot reservation = exec.reservation();
-    if (exec.frozenBatch().isEmpty()) {
-      // Idempotent replay of an already-acknowledged reservation returns original frozen deadline
-      ReserveOutcome outcome =
-          reservation.status().name().equals("PROVISIONAL")
-              ? ReserveOutcome.PROCESSING
-              : ReserveOutcome.HELD;
-      return toResult(outcome, exec.replayed(), reservation);
-    }
+          LuaReserveExecution exec =
+              laneEngine.executeReserveAndFreeze(
+                  laneKey,
+                  activeLease,
+                  command.customerId(),
+                  command.campaignId(),
+                  scopedIdemKey,
+                  fingerprint,
+                  operationId,
+                  candidateReservationId,
+                  command.items(),
+                  command.authLeaseExpiresAt(),
+                  command.permitBindingKey(),
+                  command.permitExpiresAt(),
+                  opNow);
 
-    MutationBatch batch = exec.frozenBatch().get();
-    boolean brokerAck = fifoQueue.sendMutationBatch(batch, clock.instant());
-    Instant afterAck = clock.instant();
-    // ADR-01: Must have positive broker ACK while lease is STILL valid; otherwise return PROCESSING
-    boolean leaseStillValid =
-        journalStore
-            .findLease(laneKey)
-            .filter(l -> l.epoch() == lease.epoch() && l.isValidAt(afterAck))
-            .isPresent();
-    if (brokerAck && leaseStillValid) {
-      laneEngine.markDurableAck(laneKey, lease.epoch(), batch.toSeq());
-      return toResult(ReserveOutcome.HELD, exec.replayed(), reservation);
-    }
-    return toResult(ReserveOutcome.PROCESSING, exec.replayed(), reservation);
+          ReservationSnapshot reservation = exec.reservation();
+          if (exec.frozenBatch().isEmpty()) {
+            // Idempotent replay of an already-acknowledged reservation returns original frozen
+            // deadline
+            ReserveOutcome outcome =
+                reservation.status().name().equals("PROVISIONAL")
+                    ? ReserveOutcome.PROCESSING
+                    : ReserveOutcome.HELD;
+            return toResult(outcome, exec.replayed(), reservation);
+          }
+
+          MutationBatch batch = exec.frozenBatch().get();
+          boolean brokerAck = fifoQueue.sendMutationBatch(batch, clock.instant());
+          Instant afterAck = clock.instant();
+          // ADR-01: Must have positive broker ACK while lease is STILL valid; otherwise return
+          // PROCESSING
+          boolean leaseStillValid =
+              journalStore
+                  .findLease(laneKey)
+                  .filter(l -> l.epoch() == activeLease.epoch() && l.isValidAt(afterAck))
+                  .isPresent();
+          if (brokerAck && leaseStillValid) {
+            laneEngine.markDurableAck(laneKey, activeLease.epoch(), batch.toSeq());
+            return toResult(ReserveOutcome.HELD, exec.replayed(), reservation);
+          }
+          return toResult(ReserveOutcome.PROCESSING, exec.replayed(), reservation);
+        });
   }
 
   private String canonicalFingerprint(ReserveInventoryCommand command) {

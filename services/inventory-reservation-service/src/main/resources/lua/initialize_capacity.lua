@@ -66,4 +66,4 @@ end
 local record = tostring(epoch) .. "|" .. tostring(seq) .. "|INIT_CAPACITY|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec)
 redis.call("RPUSH", KEYS[9], record)
 redis.call("HSET", KEYS[8], opId, tostring(seq))
-return {"OK", "APPLIED", tostring(seq), endHash}
+return {"OK", "APPLIED", tostring(seq), priorHash, endHash}

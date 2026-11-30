@@ -38,38 +38,43 @@ public final class ReleaseReservationHandler {
           "INV-008: Unpaid release requires durable releaseAuthorizationId proof");
     }
     LaneKey laneKey = new LaneKey(command.performanceId(), command.laneId());
-    Instant now = clock.instant();
-    LaneLease lease =
-        journalStore
-            .findLease(laneKey)
-            .filter(l -> l.isValidAt(now))
-            .orElseThrow(
-                () ->
-                    new InventoryDomainException(
-                        InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-                        "Active lease unavailable for release on lane " + laneKey.fifoGroupId()));
-    Optional<MutationBatch> batch =
-        laneEngine.executeRelease(
-            laneKey,
-            lease.epoch(),
-            lease.ownerInstanceId(),
-            command.operationId(),
-            command.reservationId(),
-            command.releaseAuthorizationId(),
-            command.stillSellable(),
-            now);
-    long seq = 0L;
-    if (batch.isPresent()) {
-      boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
-      if (!ack) {
-        throw new InventoryDomainException(
-            InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
-            "Release batch handoff unacknowledged");
-      }
-      seq = batch.get().toSeq();
-      laneEngine.markDurableAck(laneKey, lease.epoch(), seq);
-    }
-    return new ReleaseReservationResult(
-        command.operationId(), command.reservationId(), "RELEASED", lease.epoch(), seq);
+    return laneEngine.executeSerialized(
+        laneKey,
+        () -> {
+          Instant now = clock.instant();
+          LaneLease lease =
+              journalStore
+                  .findLease(laneKey)
+                  .filter(l -> l.isValidAt(now))
+                  .orElseThrow(
+                      () ->
+                          new InventoryDomainException(
+                              InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                              "Active lease unavailable for release on lane "
+                                  + laneKey.fifoGroupId()));
+          Optional<MutationBatch> batch =
+              laneEngine.executeRelease(
+                  laneKey,
+                  lease.epoch(),
+                  lease.ownerInstanceId(),
+                  command.operationId(),
+                  command.reservationId(),
+                  command.releaseAuthorizationId(),
+                  command.stillSellable(),
+                  now);
+          long seq = 0L;
+          if (batch.isPresent()) {
+            boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
+            if (!ack) {
+              throw new InventoryDomainException(
+                  InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+                  "Release batch handoff unacknowledged");
+            }
+            seq = batch.get().toSeq();
+            laneEngine.markDurableAck(laneKey, lease.epoch(), seq);
+          }
+          return new ReleaseReservationResult(
+              command.operationId(), command.reservationId(), "RELEASED", lease.epoch(), seq);
+        });
   }
 }

@@ -45,65 +45,78 @@ public final class ConfigurePolicyHandler {
     int updated = 0;
     for (int laneId = 0; laneId < laneCount; laneId++) {
       LaneKey laneKey = new LaneKey(command.performanceId(), laneId);
-      LaneLease lease =
-          journalStore
-              .findLease(laneKey)
-              .filter(l -> l.isValidAt(now))
-              .orElseThrow(
-                  () ->
-                      new InventoryDomainException(
-                          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-                          "Active lease unavailable for lane " + laneKey.fifoGroupId()));
-      String laneOpId = command.operationId() + ":lane:" + laneId;
-      Optional<MutationBatch> batch =
-          switch (action) {
-            case "PREPARE_ALLOCATION" -> {
-              OfferPolicy policy = Objects.requireNonNull(command.offerPolicy(), "offerPolicy");
-              int totalDed =
-                  command.dedicatedAllocationTotal() == null
-                      ? 0
-                      : command.dedicatedAllocationTotal();
-              int laneDed = split(totalDed, laneCount, laneId);
-              Integer laneCap =
-                  command.totalQuantityCap() == null
-                      ? null
-                      : split(command.totalQuantityCap(), laneCount, laneId);
-              yield laneEngine.prepareDedicatedAllocation(
-                  laneKey,
-                  lease.epoch(),
-                  lease.ownerInstanceId(),
-                  laneOpId,
-                  policy.categoryId(),
-                  policy.offerId(),
-                  laneDed,
-                  laneCap,
-                  now);
-            }
-            case "ACTIVATE_POLICY" -> {
-              OfferPolicy policy = Objects.requireNonNull(command.offerPolicy(), "offerPolicy");
-              yield laneEngine.activateOfferPolicy(
-                  laneKey, lease.epoch(), lease.ownerInstanceId(), laneOpId, policy, now);
-            }
-            case "CLOSE_CAMPAIGN" ->
-                laneEngine.closeCampaign(
-                    laneKey,
-                    lease.epoch(),
-                    lease.ownerInstanceId(),
-                    laneOpId,
-                    Objects.requireNonNull(command.campaignId(), "campaignId"),
-                    now);
-            default ->
-                throw new InventoryDomainException(
-                    InventoryErrorCode.INVALID_REQUEST, "Unknown policy action: " + action);
-          };
-      if (batch.isPresent()) {
-        boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
-        if (!ack) {
-          throw new InventoryDomainException(
-              InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
-              "SQS FIFO handoff failed for policy action " + action);
-        }
-        laneEngine.markDurableAck(laneKey, lease.epoch(), batch.get().toSeq());
+      final int currentLaneId = laneId;
+      boolean laneUpdated =
+          laneEngine.executeSerialized(
+              laneKey,
+              () -> {
+                LaneLease lease =
+                    journalStore
+                        .findLease(laneKey)
+                        .filter(l -> l.isValidAt(now))
+                        .orElseThrow(
+                            () ->
+                                new InventoryDomainException(
+                                    InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                                    "Active lease unavailable for lane " + laneKey.fifoGroupId()));
+                String laneOpId = command.operationId() + ":lane:" + currentLaneId;
+                Optional<MutationBatch> batch =
+                    switch (action) {
+                      case "PREPARE_ALLOCATION" -> {
+                        OfferPolicy policy =
+                            Objects.requireNonNull(command.offerPolicy(), "offerPolicy");
+                        int totalDed =
+                            command.dedicatedAllocationTotal() == null
+                                ? 0
+                                : command.dedicatedAllocationTotal();
+                        int laneDed = split(totalDed, laneCount, currentLaneId);
+                        Integer laneCap =
+                            command.totalQuantityCap() == null
+                                ? null
+                                : split(command.totalQuantityCap(), laneCount, currentLaneId);
+                        yield laneEngine.prepareDedicatedAllocation(
+                            laneKey,
+                            lease.epoch(),
+                            lease.ownerInstanceId(),
+                            laneOpId,
+                            policy.categoryId(),
+                            policy.offerId(),
+                            laneDed,
+                            laneCap,
+                            now);
+                      }
+                      case "ACTIVATE_POLICY" -> {
+                        OfferPolicy policy =
+                            Objects.requireNonNull(command.offerPolicy(), "offerPolicy");
+                        yield laneEngine.activateOfferPolicy(
+                            laneKey, lease.epoch(), lease.ownerInstanceId(), laneOpId, policy, now);
+                      }
+                      case "CLOSE_CAMPAIGN" ->
+                          laneEngine.closeCampaign(
+                              laneKey,
+                              lease.epoch(),
+                              lease.ownerInstanceId(),
+                              laneOpId,
+                              Objects.requireNonNull(command.campaignId(), "campaignId"),
+                              now);
+                      default ->
+                          throw new InventoryDomainException(
+                              InventoryErrorCode.INVALID_REQUEST,
+                              "Unknown policy action: " + action);
+                    };
+                if (batch.isPresent()) {
+                  boolean ack = fifoQueue.sendMutationBatch(batch.get(), clock.instant());
+                  if (!ack) {
+                    throw new InventoryDomainException(
+                        InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+                        "SQS FIFO handoff failed for policy action " + action);
+                  }
+                  laneEngine.markDurableAck(laneKey, lease.epoch(), batch.get().toSeq());
+                  return true;
+                }
+                return false;
+              });
+      if (laneUpdated) {
         updated++;
       }
     }

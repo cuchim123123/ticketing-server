@@ -55,6 +55,20 @@ public final class CloseCampaignHandler {
           campaign.closeEarly(now);
           SalesCampaign saved = repository.save(campaign);
           if (firstClose) {
+            StringBuilder perfIds = new StringBuilder("[");
+            java.util.Set<UUID> uniquePerfs = new java.util.LinkedHashSet<>();
+            for (var offer : saved.offers()) {
+              uniquePerfs.add(offer.performanceId());
+            }
+            boolean firstPerf = true;
+            for (UUID pId : uniquePerfs) {
+              if (!firstPerf) {
+                perfIds.append(',');
+              }
+              firstPerf = false;
+              perfIds.append('"').append(pId).append('"');
+            }
+            perfIds.append(']');
             String payload =
                 "{\"campaignId\":\""
                     + saved.id().value()
@@ -62,7 +76,9 @@ public final class CloseCampaignHandler {
                     + saved.revision()
                     + ",\"reason\":\""
                     + reason
-                    + "\",\"reclaimOnlyUncommittedDedicated\":true,\"preserveHeldAndSold\":true}";
+                    + "\",\"performanceIds\":"
+                    + perfIds
+                    + ",\"reclaimOnlyUncommittedDedicated\":true,\"preserveHeldAndSold\":true}";
             lifecyclePort.enqueueOutbox(
                 idGenerator.nextMessageId(),
                 "SalesCampaign",

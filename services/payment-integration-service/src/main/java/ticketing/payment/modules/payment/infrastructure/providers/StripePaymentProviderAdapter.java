@@ -104,7 +104,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
             + "&metadata[attempt_id]="
             + encode(request.attemptId().toString());
     try {
-      HttpResponse<String> resp =
+      ProviderHttpResult resp =
           sendStripePost("/v1/payment_intents", form, request.idempotencyKey());
       if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
         JsonNode json = objectMapper.readTree(resp.body());
@@ -143,7 +143,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
           ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
     }
     try {
-      HttpResponse<String> resp =
+      ProviderHttpResult resp =
           sendStripePost(
               "/v1/payment_intents/" + encode(providerReference) + "/confirm",
               "payment_method=pm_card_visa",
@@ -183,7 +183,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
           ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
     }
     try {
-      HttpResponse<String> resp = sendStripeGet("/v1/payment_intents/" + encode(providerReference));
+      ProviderHttpResult resp = sendStripeGet("/v1/payment_intents/" + encode(providerReference));
       if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
         JsonNode json = objectMapper.readTree(resp.body());
         String status = json.path("status").asText("");
@@ -214,7 +214,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
           ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
     }
     try {
-      HttpResponse<String> resp =
+      ProviderHttpResult resp =
           sendStripePost(
               "/v1/payment_intents/" + encode(providerReference) + "/cancel", "", idempotencyKey);
       if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
@@ -247,7 +247,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
             + "&amount="
             + request.amount().amountMinorUnits();
     try {
-      HttpResponse<String> resp = sendStripePost("/v1/refunds", form, request.idempotencyKey());
+      ProviderHttpResult resp = sendStripePost("/v1/refunds", form, request.idempotencyKey());
       if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
         JsonNode json = objectMapper.readTree(resp.body());
         String status = json.path("status").asText("");
@@ -330,40 +330,71 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
     }
   }
 
-  private HttpResponse<String> sendStripePost(String path, String formBody, String idempotencyKey)
+  private record ProviderHttpResult(int statusCode, String body) {}
+
+  private ProviderHttpResult sendStripePost(String path, String formBody, String idempotencyKey)
       throws IOException, InterruptedException {
+    return sendStripe("POST", path, formBody, idempotencyKey);
+  }
+
+  private ProviderHttpResult sendStripeGet(String path) throws IOException, InterruptedException {
+    return sendStripe("GET", path, "", null);
+  }
+
+  private ProviderHttpResult sendStripe(
+      String method, String path, String formBody, String idempotencyKey)
+      throws IOException, InterruptedException {
+    String targetUrl = apiBaseUrl + path;
+    if (!egressGatewayUrl.isBlank()) {
+      Map<String, String> fwdHeaders = new java.util.LinkedHashMap<>();
+      fwdHeaders.put("Authorization", "Bearer " + secretKey);
+      if ("POST".equals(method)) {
+        fwdHeaders.put("Content-Type", "application/x-www-form-urlencoded");
+      }
+      if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+        fwdHeaders.put("Idempotency-Key", idempotencyKey);
+      }
+      Map<String, Object> envelope = new java.util.LinkedHashMap<>();
+      envelope.put("providerCode", "STRIPE");
+      envelope.put("method", method);
+      envelope.put("targetUrl", targetUrl);
+      envelope.put("headers", fwdHeaders);
+      envelope.put("body", formBody == null ? "" : formBody);
+      envelope.put("timeoutMs", (int) TIMEOUT.toMillis());
+      HttpRequest req =
+          HttpRequest.newBuilder(URI.create(egressGatewayUrl + "/api/v1/internal/egress/forward"))
+              .timeout(TIMEOUT)
+              .header("Content-Type", "application/json")
+              .POST(
+                  HttpRequest.BodyPublishers.ofString(
+                      objectMapper.writeValueAsString(envelope), StandardCharsets.UTF_8))
+              .build();
+      HttpResponse<String> resp =
+          httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode wrapped = objectMapper.readTree(resp.body());
+        return new ProviderHttpResult(
+            wrapped.path("statusCode").asInt(502), wrapped.path("body").asText(""));
+      }
+      return new ProviderHttpResult(resp.statusCode(), resp.body());
+    }
+
     HttpRequest.Builder req =
-        HttpRequest.newBuilder(resolveUri(path))
+        HttpRequest.newBuilder(URI.create(targetUrl))
             .timeout(TIMEOUT)
-            .header("Authorization", "Bearer " + secretKey)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .POST(HttpRequest.BodyPublishers.ofString(formBody, StandardCharsets.UTF_8));
+            .header("Authorization", "Bearer " + secretKey);
+    if ("POST".equals(method)) {
+      req.header("Content-Type", "application/x-www-form-urlencoded")
+          .POST(HttpRequest.BodyPublishers.ofString(formBody, StandardCharsets.UTF_8));
+    } else {
+      req.GET();
+    }
     if (idempotencyKey != null && !idempotencyKey.isBlank()) {
       req.header("Idempotency-Key", idempotencyKey);
     }
-    if (!egressGatewayUrl.isBlank()) {
-      req.header("X-Egress-Target-Host", URI.create(apiBaseUrl).getHost());
-    }
-    return httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-  }
-
-  private HttpResponse<String> sendStripeGet(String path) throws IOException, InterruptedException {
-    HttpRequest.Builder req =
-        HttpRequest.newBuilder(resolveUri(path))
-            .timeout(TIMEOUT)
-            .header("Authorization", "Bearer " + secretKey)
-            .GET();
-    if (!egressGatewayUrl.isBlank()) {
-      req.header("X-Egress-Target-Host", URI.create(apiBaseUrl).getHost());
-    }
-    return httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-  }
-
-  private URI resolveUri(String path) {
-    if (!egressGatewayUrl.isBlank()) {
-      return URI.create(egressGatewayUrl + "/egress/forward" + path);
-    }
-    return URI.create(apiBaseUrl + path);
+    HttpResponse<String> resp =
+        httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    return new ProviderHttpResult(resp.statusCode(), resp.body());
   }
 
   private void ensureEnabled() {

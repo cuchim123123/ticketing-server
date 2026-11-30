@@ -94,4 +94,40 @@ public class TicketingOutboxJpaEntity {
   public UUID getId() {
     return id;
   }
+
+  public UUID getAggregateId() {
+    return aggregateId;
+  }
+
+  public String getEventType() {
+    return eventType;
+  }
+
+  public String getDestinationType() {
+    return destinationType;
+  }
+
+  public String getTopicOrQueue() {
+    return topicOrQueue;
+  }
+
+  public String getPartitionOrGroupKey() {
+    return partitionOrGroupKey;
+  }
+
+  public UUID getOperationId() {
+    return operationId;
+  }
+
+  public String getPayloadJson() {
+    return payloadJson;
+  }
+
+  public Instant getOccurredAt() {
+    return occurredAt;
+  }
+
+  public void markPublished() {
+    this.status = "PUBLISHED";
+  }
 }
