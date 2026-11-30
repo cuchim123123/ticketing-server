@@ -1,0 +1,50 @@
+{
+  "uid": "ticketing-hotpath-inventory",
+  "title": "Ticketing — Inventory Hot Path & ADR-01 Durability",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["ticketing", "inventory", "adr-01"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Reservation Hot Path p50 / p95 / p99 Latency (Target p99 <= 500ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{uri=\"/api/v1/reservations\"}[1m])))", "legendFormat": "p99" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri=\"/api/v1/reservations\"}[1m])))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(http_server_requests_seconds_bucket{uri=\"/api/v1/reservations\"}[1m])))", "legendFormat": "p50" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Stock Conservation Violations (Must Be 0)",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum(ticketing_inventory_conservation_violations_total)" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Quarantined Lanes / Poison Staged Batches",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        { "expr": "sum(ticketing_inventory_lanes_quarantined)", "legendFormat": "Quarantined Lanes" },
+        { "expr": "sum(ticketing_inventory_poison_staging_records)", "legendFormat": "Poison Staged" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "SQS FIFO Pending Handoff Oldest Age (s) & Durable Prefix Lag",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "max(ticketing_inventory_pending_handoff_oldest_seconds)", "legendFormat": "Oldest Pending Handoff (s)" },
+        { "expr": "max(ticketing_inventory_sequence_gap_count)", "legendFormat": "Max Out-of-Order Gaps" }
+      ]
+    }
+  ]
+}

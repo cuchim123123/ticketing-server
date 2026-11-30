@@ -1,0 +1,41 @@
+{
+  "uid": "ticketing-admission-saga",
+  "title": "Ticketing — Admission Waiting Room, Booking Saga & Projection",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["ticketing", "admission", "booking", "projection"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Admission Grants Issued vs Outstanding Permits & AIMD Budget",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "sum(rate(ticketing_admission_grants_issued_total[1m]))", "legendFormat": "Grants/s" },
+        { "expr": "sum(ticketing_admission_outstanding_permits)", "legendFormat": "Outstanding Permits" },
+        { "expr": "max(ticketing_admission_aimd_budget)", "legendFormat": "AIMD Budget" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Booking Saga Transitions & Ticketing Credential Verification",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum by (status) (rate(ticketing_booking_transitions_total[1m]))", "legendFormat": "Booking {{status}}/s" },
+        { "expr": "sum(rate(ticketing_credentials_verified_available_total[1m]))", "legendFormat": "Verified QR/s" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Read Projection Lag (Target p99 <= 2s) & Active Authenticated SSE Streams",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(ticketing_projection_lag_seconds_bucket[1m])))", "legendFormat": "Projection Lag p99 (s)" },
+        { "expr": "sum(ticketing_projection_sse_active_streams)", "legendFormat": "Active Private SSE Streams" }
+      ]
+    }
+  ]
+}

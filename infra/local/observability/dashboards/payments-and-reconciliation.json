@@ -1,0 +1,39 @@
+{
+  "uid": "ticketing-payments-reconciliation",
+  "title": "Ticketing — Provider-Independent Payment, Safe Release & Refunds",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["ticketing", "payment", "adr-05"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Payment Attempts by Provider & Outcome",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "sum by (provider, outcome) (rate(ticketing_payment_attempts_total[1m]))", "legendFormat": "{{provider}} - {{outcome}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "UNKNOWN Attempts > 5m Past Deadline & Quarantined Conflicts",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum(ticketing_payment_unknown_attempts_past_deadline_seconds > 300)", "legendFormat": "Unknown > 5m" },
+        { "expr": "sum(ticketing_payment_quarantined_total)", "legendFormat": "Quarantined" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Safe Release Authorizations & Idempotent Refunds",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "sum(rate(ticketing_payment_safe_release_authorized_total[1m]))", "legendFormat": "Safe Releases/s" },
+        { "expr": "sum by (provider) (rate(ticketing_payment_refunds_succeeded_total[1m]))", "legendFormat": "Refunds Succeeded ({{provider}})/s" }
+      ]
+    }
+  ]
+}

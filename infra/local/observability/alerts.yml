@@ -1,0 +1,125 @@
+groups:
+  - name: ticketing-invariant-and-correctness-alerts
+    interval: 15s
+    rules:
+      - alert: InventoryConservationViolation
+        expr: sum(increase(ticketing_inventory_conservation_violations_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          domain: inventory
+          runbook: docs/runbooks/01-inventory-lane-fencing-and-seal-rebuild.md
+        annotations:
+          summary: "CRITICAL: Stock conservation invariant C = G + sum(D) + H + S + X + T violated"
+          description: "Immediately fence affected performance lane(s). Do NOT reopen lane without verified SEAL rebuild."
+
+      - alert: InventoryLaneQuarantined
+        expr: sum(ticketing_inventory_lanes_quarantined) > 0
+        for: 1m
+        labels:
+          severity: critical
+          domain: inventory
+          runbook: docs/runbooks/01-inventory-lane-fencing-and-seal-rebuild.md
+        annotations:
+          summary: "Inventory lane entered QUARANTINED state after failed verification or epoch fence"
+          description: "Inspect DynamoDB journal, poison staging, and lane metadata before executing SEAL recovery."
+
+      - alert: InventoryPendingHandoffAgeHigh
+        expr: max(ticketing_inventory_pending_handoff_oldest_seconds) > 30
+        for: 2m
+        labels:
+          severity: warning
+          domain: inventory
+          runbook: docs/runbooks/02-handoff-poison-staging-and-redrive.md
+        annotations:
+          summary: "Pending SQS FIFO handoff age exceeds 30s"
+          description: "Check inventory-persistence-worker saturation, DynamoDB throttling, and sequence gap staging."
+
+      - alert: InventoryPoisonStagingNonZero
+        expr: sum(ticketing_inventory_poison_staging_records) > 0
+        for: 1m
+        labels:
+          severity: critical
+          domain: inventory
+          runbook: docs/runbooks/02-handoff-poison-staging-and-redrive.md
+        annotations:
+          summary: "ADR-01 poison staging table contains unapplied handoff batch(es)"
+          description: "Investigate staged batch in inventory_poison_staging; NEVER silently skip or auto-delete."
+
+      - alert: PaymentUnknownOutcomePastDeadline
+        expr: sum(ticketing_payment_unknown_attempts_past_deadline_seconds > 300) > 0
+        for: 1m
+        labels:
+          severity: critical
+          domain: payment
+          runbook: docs/runbooks/03-payment-quarantine-and-reconciliation.md
+        annotations:
+          summary: "Payment attempt remains UNKNOWN > 5 minutes past reservation deadline"
+          description: "Do NOT force stock release. Run bounded provider reconciliation via payment-egress-gateway."
+
+      - alert: PaymentQuarantinedConflict
+        expr: sum(increase(ticketing_payment_quarantined_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          domain: payment
+          runbook: docs/runbooks/03-payment-quarantine-and-reconciliation.md
+        annotations:
+          summary: "Mismatched or post-release verified payment signal quarantined (CV-09/CV-23)"
+          description: "Review quarantined financial evidence and trigger idempotent refund on original provider if collected."
+
+      - alert: AdmissionStaleCapacitySignal
+        expr: max(ticketing_admission_capacity_signal_age_seconds) > 30
+        for: 1m
+        labels:
+          severity: warning
+          domain: admission
+        annotations:
+          summary: "AIMD admission policy operating under stale inventory signal fail-safe"
+          description: "Admission grant rate clamped to safe minimum until fresh inventory telemetry resumes."
+
+      - alert: TicketingIssuanceFailureNearCutoff
+        expr: sum(increase(ticketing_issuance_past_cutoff_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          domain: ticketing
+        annotations:
+          summary: "Collected booking lacked usable QR credential before performance cutoff K (CV-21/CV-22)"
+          description: "Verify exceptional refund workflow executed and no post-cutoff ticket was made redeemable."
+
+      - alert: ProjectionPrivacyPurgeFailed
+        expr: sum(increase(ticketing_projection_privacy_purge_failures_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          domain: projection
+          runbook: docs/runbooks/04-projection-shadow-rebuild-and-privacy-purge.md
+        annotations:
+          summary: "PUBLIC -> RESTRICTED visibility purge barrier failed (O-11)"
+          description: "Verify tombstone fence is active and purge public CDN/S3 snapshots immediately."
+
+      - alert: OutboxDeliveryLagHigh
+        expr: max(ticketing_outbox_oldest_unpublished_seconds) > 15
+        for: 2m
+        labels:
+          severity: warning
+          domain: messaging
+        annotations:
+          summary: "Transactional outbox delivery lag exceeds 15s (SLO p99 <= 5s)"
+          description: "Inspect Debezium Connect / Kafka broker health and PostgreSQL replication slot WAL usage."
+
+      - alert: GatewayUnexpected5xxRateHigh
+        expr: |
+          (
+            sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_server_requests_seconds_count[5m])), 1)
+          ) > 0.001
+        for: 2m
+        labels:
+          severity: warning
+          domain: edge
+        annotations:
+          summary: "Unexpected 5xx error ratio exceeds 0.1% provisional SLO"
+          description: "Separate intentional 429/business conflicts from genuine 5xx faults across gateway and upstream services."

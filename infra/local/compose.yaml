@@ -374,6 +374,7 @@ services:
     profiles: ["observability"]
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
       - "${BIND_HOST:-127.0.0.1}:9095:9090"
     networks:
@@ -387,6 +388,8 @@ services:
   grafana:
     image: grafana/grafana:11.4.0
     profiles: ["observability"]
+    volumes:
+      - ./observability/dashboards:/var/lib/grafana/dashboards:ro
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-local-grafana-only}
