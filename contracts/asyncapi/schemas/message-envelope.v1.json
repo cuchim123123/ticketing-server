@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ticketing.internal/contracts/asyncapi/message-envelope.v1.json",
+  "title": "TicketingMessageEnvelopeV1",
+  "type": "object",
+  "required": [
+    "messageId",
+    "messageType",
+    "schemaVersion",
+    "operationId",
+    "correlationId",
+    "aggregateId",
+    "aggregateVersion",
+    "producer",
+    "occurredAt",
+    "payload"
+  ],
+  "properties": {
+    "messageId": { "type": "string", "format": "uuid" },
+    "messageType": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "schemaVersion": { "type": "integer", "minimum": 1 },
+    "operationId": { "type": "string", "format": "uuid" },
+    "correlationId": { "type": "string", "format": "uuid" },
+    "causationId": { "type": ["string", "null"], "format": "uuid" },
+    "aggregateId": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "aggregateVersion": { "type": "integer", "minimum": 0 },
+    "producer": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "occurredAt": { "type": "string", "format": "date-time" },
+    "replyQueue": { "type": ["string", "null"] },
+    "workflowId": { "type": ["string", "null"] },
+    "epoch": { "type": ["integer", "null"], "minimum": 0 },
+    "sequence": { "type": ["integer", "null"], "minimum": 0 },
+    "payload": { "type": "object" }
+  },
+  "additionalProperties": false
+}

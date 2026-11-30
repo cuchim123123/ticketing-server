@@ -1,0 +1,82 @@
+asyncapi: 3.0.0
+info:
+  title: Ticketing Platform — Durable Messaging & Event Topology
+  version: 1.0.0
+  description: >
+    Authoritative SQS FIFO command/reply/handoff queues and Kafka integration event topics
+    per final/01-architecture-communication.md and ADR-01 through ADR-08.
+    inventory.persistence.fifo has NO automatic DLQ removal; poison staging happens in DynamoDB
+    prior to message deletion and failover uses same-group SEAL markers.
+channels:
+  # --- SQS FIFO Queues ---
+  inventory.persistence.fifo:
+    address: inventory.persistence.fifo
+    description: Ordered durable mutation handoff (MUTATION_BATCH + SEAL) with stable groupId=performanceId:laneId across all epochs. NO automatic DLQ.
+  inventory.commands.fifo:
+    address: inventory.commands.fifo
+    description: Targeted durable commands to Inventory (InitializeInventory, PrepareOfferAllocation, ActivateOfferPolicy, AdjustAllocation, CloseCampaignInventory, FencePerformance, RevokeGrantBinding, CommitReservation, ReleaseReservation, FinalizeReservationGuard, RestoreRefundedInventory, RetireCommitment).
+  inventory.recovery.fifo:
+    address: inventory.recovery.fifo
+    description: Lane recovery and failover work scoped by performanceId:laneId.
+  admission.commands.fifo:
+    address: admission.commands.fifo
+    description: Prepare/Activate/Close/Fence admission policies and grant revocation commands.
+  catalog.commands.fifo:
+    address: catalog.commands.fifo
+    description: Authorized catalog workflow commands scoped by performanceId.
+  campaign.commands.fifo:
+    address: campaign.commands.fifo
+    description: Campaign lifecycle and performance-offer disablement commands scoped by campaignId.
+  booking.commands.fifo:
+    address: booking.commands.fifo
+    description: Booking resolution commands (ResolvePerformanceBookings, deadline sweeps) scoped by bookingId.
+  payment.commands.fifo:
+    address: payment.commands.fifo
+    description: PreparePaymentSession, InitiatePaymentAttempt, ClosePaymentInitiation, ClosePerformancePaymentGate, ResolvePaymentOutcome.
+  payment.resolution.fifo:
+    address: payment.resolution.fifo
+    description: Scheduled background provider reconciliation work scoped by paymentSessionId.
+  refund.commands.fifo:
+    address: refund.commands.fifo
+    description: RequestFullRefund durable commands scoped by paymentSessionId.
+  ticketing.commands.fifo:
+    address: ticketing.commands.fifo
+    description: IssueTickets, BlockBookingEntitlement, ClosePerformanceGate scoped by bookingId or performanceId.
+  booking.replies.fifo:
+    address: booking.replies.fifo
+    description: Durable command replies to Booking Saga from Inventory, Payment, and Ticketing.
+  catalog.replies.fifo:
+    address: catalog.replies.fifo
+    description: Durable barrier replies to Catalog workflow from Inventory, Admission, Payment, Ticketing, Campaign, Booking.
+  campaign.replies.fifo:
+    address: campaign.replies.fifo
+    description: Durable prepare/activation/reclaim replies to Campaign workflow from Inventory and Admission.
+  admission.replies.fifo:
+    address: admission.replies.fifo
+    description: Durable RevokeGrantBinding replies from Inventory to Admission.
+
+  # --- Kafka Integration Event Topics ---
+  ticketing.identity.events.v1:
+    address: ticketing.identity.events.v1
+    description: User/role/group/eligibilityVersion facts (key=userId or groupId).
+  ticketing.catalog.events.v1:
+    address: ticketing.catalog.events.v1
+    description: Event/venue/performance/category lifecycle facts (key=eventId or performanceId).
+  ticketing.campaign.events.v1:
+    address: ticketing.campaign.events.v1
+    description: Effective campaign & offer facts (key=campaignId).
+  ticketing.admission.events.v1:
+    address: ticketing.admission.events.v1
+    description: Public aggregate waiting-room progress and grant consumption facts (key=campaignId or grantId).
+  ticketing.inventory.events.v1:
+    address: ticketing.inventory.events.v1
+    description: Persisted inventory outbox facts — ReservationAccepted, AvailabilityChanged, ReservationCommitted/Released (key=performanceId:laneId).
+  ticketing.booking.events.v1:
+    address: ticketing.booking.events.v1
+    description: Booking lifecycle and timeline facts (key=bookingId).
+  ticketing.payment.events.v1:
+    address: ticketing.payment.events.v1
+    description: Verified payment/refund facts and privacy-safe summaries (key=paymentSessionId or bookingId).
+  ticketing.entitlement.events.v1:
+    address: ticketing.entitlement.events.v1
+    description: Entitlement issuance, availability verification, block, and check-in facts (key=bookingId).

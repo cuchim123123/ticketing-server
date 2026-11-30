@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package ticketing.payment.v1;
+
+option java_multiple_files = true;
+option java_package = "ticketing.contracts.payment.v1";
+
+service PaymentInternalService {
+  rpc GetPaymentSessionEvidence(GetPaymentSessionEvidenceRequest) returns (GetPaymentSessionEvidenceResponse);
+  rpc GetPerformancePaymentGate(GetPerformancePaymentGateRequest) returns (GetPerformancePaymentGateResponse);
+}
+
+message GetPaymentSessionEvidenceRequest {
+  string booking_id = 1;
+}
+
+message GetPaymentSessionEvidenceResponse {
+  bool session_exists = 1;
+  string payment_session_id = 2;
+  string booking_id = 3;
+  string initiation_gate_status = 4;
+  string collection_status = 5;
+  string active_provider_code = 6;
+  string collected_provider_code = 7;
+  bool safe_for_unpaid_release = 8;
+  int64 version = 9;
+}
+
+message GetPerformancePaymentGateRequest {
+  string performance_id = 1;
+}
+
+message GetPerformancePaymentGateResponse {
+  string performance_id = 1;
+  string gate_status = 2;
+  string updated_at = 3;
+}

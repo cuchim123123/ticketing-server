@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package ticketing.catalog.v1;
+
+option java_multiple_files = true;
+option java_package = "ticketing.contracts.catalog.v1";
+
+service CatalogInternalService {
+  rpc ValidateEventPerformanceCategory(ValidateReferencesRequest) returns (ValidateReferencesResponse);
+  rpc GetPerformancePolicy(GetPerformancePolicyRequest) returns (GetPerformancePolicyResponse);
+  rpc ExportCatalogSnapshot(ExportCatalogSnapshotRequest) returns (ExportCatalogSnapshotResponse);
+}
+
+message ValidateReferencesRequest {
+  string event_id = 1;
+  string performance_id = 2;
+  string category_id = 3;
+}
+
+message ValidateReferencesResponse {
+  bool valid = 1;
+  string performance_status = 2;
+  int32 configured_capacity = 3;
+  int64 performance_version = 4;
+  string rejection_reason = 5;
+}
+
+message GetPerformancePolicyRequest {
+  string performance_id = 1;
+}
+
+message GetPerformancePolicyResponse {
+  string performance_id = 1;
+  string event_id = 2;
+  string venue_id = 3;
+  string starts_at = 4;
+  string ends_at = 5;
+  string last_sellable_at = 6;
+  string check_in_opens_at = 7;
+  string check_in_closes_at = 8;
+  bool cancellation_enabled = 9;
+  string cancellation_deadline = 10;
+  string status = 11;
+  int64 version = 12;
+  repeated CategorySummary categories = 13;
+}
+
+message CategorySummary {
+  string category_id = 1;
+  string code = 2;
+  string name = 3;
+  int32 configured_capacity = 4;
+  string status = 5;
+}
+
+message ExportCatalogSnapshotRequest {
+  string cursor = 1;
+  int32 page_size = 2;
+}
+
+message ExportCatalogSnapshotResponse {
+  repeated GetPerformancePolicyResponse performances = 1;
+  string next_cursor = 2;
+  int64 snapshot_watermark = 3;
+}

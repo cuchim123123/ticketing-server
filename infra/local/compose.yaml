@@ -12,7 +12,7 @@ x-redis-inventory-node: &redis-inventory-node
         memory: 256M
 
 services:
-  # --- Profile: inventory (AR-001 / AR-002: real 6-node Redis Cluster, 3P + 3R) ---
+  # --- Profile: inventory (ADR-01 / AR-001 / AR-002: real 6-node Redis Cluster, 3P + 3R, NO auto failover) ---
   redis-inv-1:
     <<: *redis-inventory-node
     command:
@@ -20,7 +20,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7001 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -38,7 +38,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7002 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -56,7 +56,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7003 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -74,7 +74,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7004 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -92,7 +92,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7005 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -110,7 +110,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7006 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -166,10 +166,18 @@ services:
           cpus: "0.50"
           memory: 256M
 
-  # --- Profile: postgres (DB-001 / DB-002: exclusive logical DBs & non-superuser roles) ---
+  # --- Profile: postgres (DB-001 / DB-002 / CDC logical replication) ---
   postgres:
     image: postgres:17.2-alpine
     profiles: ["postgres"]
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=12
+      - -c
+      - max_wal_senders=12
     environment:
       POSTGRES_USER: ${POSTGRES_ADMIN_USER:-ticketing_admin}
       POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-local-admin-pass-only}
@@ -192,7 +200,7 @@ services:
           cpus: "1.00"
           memory: 512M
 
-  # --- Profile: aws-local (AR-001 / AR-003 / AR-004: DynamoDB Local + SQS FIFO + S3) ---
+  # --- Profile: aws-local (ADR-01 / AR-001 / AR-003 / AR-004: DynamoDB Local + SQS FIFO + S3) ---
   dynamodb-local:
     image: amazon/dynamodb-local:2.5.4
     profiles: ["aws-local"]
@@ -229,6 +237,170 @@ services:
           cpus: "1.00"
           memory: 768M
 
+  aws-local-bootstrap:
+    image: amazon/aws-cli:2.22.35
+    profiles: ["aws-local"]
+    depends_on:
+      localstack: { condition: service_healthy }
+      dynamodb-local: { condition: service_started }
+    environment:
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-southeast-1}
+      LOCALSTACK_ENDPOINT: http://localstack:4566
+      DYNAMODB_ENDPOINT: http://dynamodb-local:8000
+    volumes:
+      - ./aws/init-aws.sh:/init-aws.sh:ro
+    entrypoint: ["sh", "/init-aws.sh"]
+    networks:
+      - aws-local-net
+    restart: "no"
+
+  # --- Profile: streaming (Kafka KRaft + Debezium Connect CDC outbox relay) ---
+  kafka:
+    image: apache/kafka:3.9.0
+    profiles: ["streaming"]
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:19092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${KAFKA_PORT:-19092}:19092"
+    networks:
+      - streaming-net
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 768M
+
+  debezium-connect:
+    image: quay.io/debezium/connect:3.0.0.Final
+    profiles: ["streaming"]
+    depends_on:
+      kafka: { condition: service_started }
+    environment:
+      BOOTSTRAP_SERVERS: "kafka:9092"
+      GROUP_ID: "ticketing-debezium-connect"
+      CONFIG_STORAGE_TOPIC: "connect_configs"
+      OFFSET_STORAGE_TOPIC: "connect_offsets"
+      STATUS_STORAGE_TOPIC: "connect_statuses"
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${CONNECT_PORT:-8083}:8083"
+    networks:
+      - streaming-net
+      - postgres-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 512M
+
+  # --- Profile: projection (MongoDB replica set rs0 + isolated Projection Redis) ---
+  mongodb:
+    image: mongo:8.0.4
+    profiles: ["projection"]
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${MONGO_PORT:-27017}:27017"
+    networks:
+      - projection-net
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'try { rs.status().ok } catch (e) { rs.initiate({_id: \"rs0\", members: [{_id: 0, host: \"mongodb:27017\"}]}).ok }' | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 768M
+
+  redis-projection:
+    image: redis:7.4.2-alpine
+    profiles: ["projection"]
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 6379
+        --user default off
+        --user projection_app on ">${PROJECTION_REDIS_PASSWORD:-local-projection-redis-pass}" "~*" "&*" "+@all"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PROJECTION_REDIS_PORT:-6390}:6379"
+    networks:
+      - projection-net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user projection_app -a ${PROJECTION_REDIS_PASSWORD:-local-projection-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  # --- Profile: observability (OTel Collector + Prometheus + Grafana) ---
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.117.0
+    profiles: ["observability"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:4317:4317"
+      - "${BIND_HOST:-127.0.0.1}:4318:4318"
+      - "${BIND_HOST:-127.0.0.1}:8889:8889"
+    networks:
+      - observability-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: ["observability"]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:9095:9090"
+    networks:
+      - observability-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-local-grafana-only}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:3000:3000"
+    networks:
+      - observability-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
 networks:
   inventory-net:
     driver: bridge
@@ -237,6 +409,12 @@ networks:
   postgres-net:
     driver: bridge
   aws-local-net:
+    driver: bridge
+  streaming-net:
+    driver: bridge
+  projection-net:
+    driver: bridge
+  observability-net:
     driver: bridge
 
 volumes:

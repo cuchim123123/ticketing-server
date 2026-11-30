@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package ticketing.booking.v1;
+
+option java_multiple_files = true;
+option java_package = "ticketing.contracts.booking.v1";
+
+service BookingInternalService {
+  rpc GetBookingCommercialSummary(GetBookingCommercialSummaryRequest) returns (GetBookingCommercialSummaryResponse);
+  rpc ExportBookingsSnapshot(ExportBookingsSnapshotRequest) returns (ExportBookingsSnapshotResponse);
+}
+
+message GetBookingCommercialSummaryRequest {
+  string booking_id = 1;
+}
+
+message GetBookingCommercialSummaryResponse {
+  string booking_id = 1;
+  string reservation_id = 2;
+  string customer_id = 3;
+  string campaign_id = 4;
+  string performance_id = 5;
+  string status = 6;
+  string fulfillment_status = 7;
+  int64 total_amount = 8;
+  string currency = 9;
+  string checkout_deadline = 10;
+  int64 version = 11;
+}
+
+message ExportBookingsSnapshotRequest {
+  string cursor = 1;
+  int32 page_size = 2;
+}
+
+message ExportBookingsSnapshotResponse {
+  repeated GetBookingCommercialSummaryResponse bookings = 1;
+  string next_cursor = 2;
+  int64 snapshot_watermark = 3;
+}

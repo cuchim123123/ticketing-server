@@ -1,0 +1,59 @@
+spring:
+  application:
+    name: api-gateway
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+management:
+  server:
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
+    port: ${MANAGEMENT_PORT:9080}
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+  metrics:
+    tags:
+      service: api-gateway
+  tracing:
+    propagation:
+      type: w3c
+  otlp:
+    tracing:
+      timeout: 2s
+      export:
+        enabled: ${OTEL_TRACES_EXPORT_ENABLED:false}
+
+ticketing:
+  gateway:
+    jwt-issuer: ${JWT_ISSUER:ticketing-identity-service}
+    jwt-audience: ${JWT_AUDIENCE:ticketing-api}
+    jwt-public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
+    jwt-jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}
+    allowed-origins:
+      - ${FRONTEND_ORIGIN:http://localhost:5173}
+      - http://127.0.0.1:5173
+    max-body-bytes: 262144
+    max-webhook-body-bytes: 524288
+    rate-limit-per-minute: ${GATEWAY_RATE_LIMIT_PER_MIN:600}
+    upstream-timeout-ms: 10000
+    upstreams:
+      identity: ${IDENTITY_SERVICE_URL:http://127.0.0.1:8082}
+      catalog: ${CATALOG_SERVICE_URL:http://127.0.0.1:8083}
+      campaign: ${CAMPAIGN_SERVICE_URL:http://127.0.0.1:8084}
+      payment: ${PAYMENT_SERVICE_URL:http://127.0.0.1:8085}
+      inventory: ${INVENTORY_SERVICE_URL:http://127.0.0.1:8081}
+      admission: ${ADMISSION_SERVICE_URL:http://127.0.0.1:8086}
+      booking: ${BOOKING_SERVICE_URL:http://127.0.0.1:8087}
+      ticketing: ${TICKETING_SERVICE_URL:http://127.0.0.1:8088}
+      projection: ${PROJECTION_SERVICE_URL:http://127.0.0.1:8089}
