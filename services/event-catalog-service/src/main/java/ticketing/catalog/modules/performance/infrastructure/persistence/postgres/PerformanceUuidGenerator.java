@@ -15,4 +15,9 @@ public final class PerformanceUuidGenerator implements PerformanceIdGenerator {
   public CategoryId nextCategoryId() {
     return new CategoryId(UUID.randomUUID());
   }
+
+  @Override
+  public UUID nextMessageId() {
+    return UUID.randomUUID();
+  }
 }

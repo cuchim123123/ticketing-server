@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import ticketing.catalog.modules.performance.application.models.CatalogValidationView;
 import ticketing.catalog.modules.performance.application.models.PerformanceView;
 import ticketing.catalog.modules.performance.application.models.TicketCategoryView;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceReadPort;
@@ -29,6 +30,33 @@ public final class JpaPerformanceReadDao implements PerformanceReadPort {
     return performanceRepo.findByEventIdOrderByStartsAtAsc(eventId).stream()
         .map(this::toView)
         .toList();
+  }
+
+  @Override
+  public Optional<CatalogValidationView> validateTarget(UUID performanceId, UUID categoryId) {
+    return performanceRepo
+        .findById(performanceId)
+        .flatMap(
+            perf ->
+                categoryRepo
+                    .findById(categoryId)
+                    .filter(cat -> cat.getPerformanceId().equals(performanceId))
+                    .map(
+                        cat ->
+                            new CatalogValidationView(
+                                "PUBLISHED".equals(perf.getStatus())
+                                    && "ACTIVE".equals(cat.getStatus()),
+                                perf.getEventId(),
+                                perf.getId(),
+                                cat.getId(),
+                                perf.getStatus(),
+                                cat.getStatus(),
+                                cat.getConfiguredCapacity(),
+                                perf.getLastSellableAt(),
+                                perf.getCheckInOpensAt(),
+                                perf.getCheckInClosesAt(),
+                                perf.isCancellationEnabled(),
+                                perf.getCancellationDeadline())));
   }
 
   private PerformanceView toView(PerformanceJpaEntity p) {

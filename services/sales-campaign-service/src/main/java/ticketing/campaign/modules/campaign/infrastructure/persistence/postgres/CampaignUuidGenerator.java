@@ -15,4 +15,9 @@ public final class CampaignUuidGenerator implements CampaignIdGenerator {
   public OfferId nextOfferId() {
     return new OfferId(UUID.randomUUID());
   }
+
+  @Override
+  public UUID nextMessageId() {
+    return UUID.randomUUID();
+  }
 }

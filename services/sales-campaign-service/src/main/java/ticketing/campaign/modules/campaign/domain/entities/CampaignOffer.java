@@ -87,6 +87,12 @@ public final class CampaignOffer {
     this.updatedAt = Objects.requireNonNull(now, "now required");
   }
 
+  public void adjustAllocation(InventorySource newInventorySource, Instant now) {
+    this.inventorySource =
+        Objects.requireNonNull(newInventorySource, "newInventorySource required");
+    this.updatedAt = Objects.requireNonNull(now, "now required");
+  }
+
   public OfferId id() {
     return id;
   }

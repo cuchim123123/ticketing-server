@@ -80,3 +80,12 @@ CREATE TABLE inbox_events (
     message_type VARCHAR(128) NOT NULL,
     processed_at TIMESTAMP WITH TIME ZONE NOT NULL
 );
+
+CREATE TABLE campaign_barriers (
+    campaign_id     UUID NOT NULL REFERENCES sales_campaigns (id) ON DELETE RESTRICT,
+    revision        BIGINT NOT NULL CHECK (revision >= 1),
+    participant     VARCHAR(64) NOT NULL,
+    operation_id    UUID NOT NULL,
+    acknowledged_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (campaign_id, revision, participant)
+);

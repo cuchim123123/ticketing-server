@@ -22,7 +22,7 @@ public final class Performance {
   private CatalogVenueId venueId;
   private PerformanceWindow window;
   private PerformancePolicy policy;
-  private final PerformanceStatus status;
+  private PerformanceStatus status;
   private final long version;
   private final Instant createdAt;
   private Instant updatedAt;
@@ -128,6 +128,88 @@ public final class Performance {
     target.amendDraft(newName, newConfiguredCapacity, newStatus, now);
     this.updatedAt = Objects.requireNonNull(now, "now must not be null");
     return target;
+  }
+
+  public void startPublishing(Instant now) {
+    if (status == PerformanceStatus.PUBLISHING || status == PerformanceStatus.PUBLISHED) {
+      return;
+    }
+    requireDraft();
+    boolean hasActiveCategory =
+        categories.stream()
+            .anyMatch(c -> c.status() == CategoryStatus.ACTIVE && c.configuredCapacity() > 0);
+    if (!hasActiveCategory) {
+      throw new PerformanceDomainException(
+          "Cannot publish performance without at least one ACTIVE ticket category");
+    }
+    this.status = PerformanceStatus.PUBLISHING;
+    this.updatedAt = Objects.requireNonNull(now, "now must not be null");
+  }
+
+  public void completePublication(Instant now) {
+    if (status == PerformanceStatus.PUBLISHED) {
+      return;
+    }
+    if (status != PerformanceStatus.PUBLISHING) {
+      throw new PerformanceDomainException(
+          "Cannot complete publication from status " + status + "; expected PUBLISHING");
+    }
+    this.status = PerformanceStatus.PUBLISHED;
+    this.updatedAt = Objects.requireNonNull(now, "now must not be null");
+  }
+
+  public void reschedule(
+      CatalogVenueId newVenueId,
+      PerformanceWindow newWindow,
+      PerformancePolicy newPolicy,
+      Instant now) {
+    Objects.requireNonNull(now, "now must not be null");
+    if (status != PerformanceStatus.DRAFT && status != PerformanceStatus.PUBLISHED) {
+      throw new PerformanceDomainException(
+          "Only DRAFT or PUBLISHED performances can be rescheduled; current status is " + status);
+    }
+    if (!now.isBefore(this.policy.checkInOpensAt())) {
+      throw new PerformanceDomainException(
+          "Cannot reschedule performance once check-in has opened at "
+              + this.policy.checkInOpensAt());
+    }
+    if (newVenueId != null) {
+      this.venueId = newVenueId;
+    }
+    if (newWindow != null) {
+      this.window = newWindow;
+    }
+    if (newPolicy != null) {
+      this.policy = newPolicy;
+    }
+    this.updatedAt = now;
+  }
+
+  public void initiateCancellation(Instant now) {
+    Objects.requireNonNull(now, "now must not be null");
+    if (status == PerformanceStatus.CANCELLATION_PENDING || status == PerformanceStatus.CANCELLED) {
+      return;
+    }
+    if (status != PerformanceStatus.PUBLISHED && status != PerformanceStatus.PUBLISHING) {
+      throw new PerformanceDomainException(
+          "Only PUBLISHING or PUBLISHED performances can be cancelled; current status is "
+              + status);
+    }
+    this.status = PerformanceStatus.CANCELLATION_PENDING;
+    this.updatedAt = now;
+  }
+
+  public void completeCancellation(Instant now) {
+    Objects.requireNonNull(now, "now must not be null");
+    if (status == PerformanceStatus.CANCELLED) {
+      return;
+    }
+    if (status != PerformanceStatus.CANCELLATION_PENDING) {
+      throw new PerformanceDomainException(
+          "Cannot complete cancellation from status " + status + "; expected CANCELLATION_PENDING");
+    }
+    this.status = PerformanceStatus.CANCELLED;
+    this.updatedAt = now;
   }
 
   private void requireDraft() {

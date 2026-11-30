@@ -146,13 +146,15 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
       }
     }
 
-    revisionRepository.saveAndFlush(
-        new CampaignRevisionJpaEntity(
-            UUID.randomUUID(),
-            saved.getId(),
-            campaign.revision(),
-            serializeSnapshot(campaign),
-            campaign.updatedAt()));
+    if (!revisionRepository.existsByCampaignIdAndRevision(saved.getId(), campaign.revision())) {
+      revisionRepository.saveAndFlush(
+          new CampaignRevisionJpaEntity(
+              UUID.randomUUID(),
+              saved.getId(),
+              campaign.revision(),
+              serializeSnapshot(campaign),
+              campaign.updatedAt()));
+    }
 
     return hydrate(saved);
   }

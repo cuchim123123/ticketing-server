@@ -26,7 +26,7 @@ public final class SalesCampaign {
   private SalesWindow window;
   private AdmissionPolicy admissionPolicy;
   private PurchasePolicy purchasePolicy;
-  private final CampaignStatus status;
+  private CampaignStatus status;
   private long revision;
   private final long version;
   private final Instant createdAt;
@@ -193,6 +193,109 @@ public final class SalesCampaign {
     target.amendDraft(newPrice, newInventorySource, newStatus, now);
     this.revision = this.revision + 1L;
     this.updatedAt = Objects.requireNonNull(now, "now required");
+    return target;
+  }
+
+  public void beginActivation(Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (status == CampaignStatus.ACTIVATING || status == CampaignStatus.ACTIVE) {
+      return;
+    }
+    if (status == CampaignStatus.CLOSED || status == CampaignStatus.CANCELLED) {
+      throw new CampaignDomainException(
+          "Closed or cancelled campaign cannot be reopened; current status is " + status);
+    }
+    boolean hasActiveOffer = offers.stream().anyMatch(o -> o.status() == OfferStatus.ACTIVE);
+    if (!hasActiveOffer) {
+      throw new CampaignDomainException(
+          "Cannot activate campaign without at least one ACTIVE offer");
+    }
+    this.status = CampaignStatus.ACTIVATING;
+    this.revision = this.revision + 1L;
+    this.updatedAt = now;
+  }
+
+  public void completeActivation(long acknowledgedRevision, Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (status == CampaignStatus.ACTIVE && acknowledgedRevision == this.revision) {
+      return;
+    }
+    if (status != CampaignStatus.ACTIVATING) {
+      throw new CampaignDomainException(
+          "Cannot complete campaign activation from status " + status);
+    }
+    if (acknowledgedRevision != this.revision) {
+      throw new CampaignDomainException(
+          "Activation revision mismatch: expected "
+              + this.revision
+              + " got "
+              + acknowledgedRevision);
+    }
+    this.status = CampaignStatus.ACTIVE;
+    this.updatedAt = now;
+  }
+
+  public void closeEarly(Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (status == CampaignStatus.CLOSED) {
+      return;
+    }
+    if (status != CampaignStatus.ACTIVATING && status != CampaignStatus.ACTIVE) {
+      throw new CampaignDomainException(
+          "Only ACTIVATING or ACTIVE campaigns can be closed early; current status is " + status);
+    }
+    this.status = CampaignStatus.CLOSED;
+    this.revision = this.revision + 1L;
+    this.updatedAt = now;
+  }
+
+  public CampaignOffer adjustOfferAllocation(
+      OfferId offerId,
+      Integer newRequestedAllocationQuantity,
+      Integer newQuantityCap,
+      int chargeableConsumption,
+      Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (status != CampaignStatus.DRAFT && status != CampaignStatus.ACTIVE) {
+      throw new CampaignDomainException(
+          "Offer allocation can only be adjusted in DRAFT or ACTIVE status; current status is "
+              + status);
+    }
+    if (chargeableConsumption < 0) {
+      throw new CampaignDomainException("chargeableConsumption must be >= 0");
+    }
+    CampaignOffer target =
+        offers.stream()
+            .filter(o -> o.id().equals(offerId))
+            .findFirst()
+            .orElseThrow(
+                () ->
+                    new CampaignDomainException("Offer not found in campaign: " + offerId.value()));
+    if (newRequestedAllocationQuantity != null
+        && newRequestedAllocationQuantity < chargeableConsumption) {
+      throw new CampaignDomainException(
+          "Requested allocation "
+              + newRequestedAllocationQuantity
+              + " cannot be below chargeable consumption "
+              + chargeableConsumption);
+    }
+    if (newQuantityCap != null && newQuantityCap < chargeableConsumption) {
+      throw new CampaignDomainException(
+          "Quantity cap "
+              + newQuantityCap
+              + " cannot be below chargeable consumption "
+              + chargeableConsumption);
+    }
+    InventorySource updatedSource =
+        new InventorySource(
+            target.inventorySource().type(),
+            newRequestedAllocationQuantity != null
+                ? newRequestedAllocationQuantity
+                : target.inventorySource().requestedAllocationQuantity(),
+            newQuantityCap != null ? newQuantityCap : target.inventorySource().quantityCap());
+    target.adjustAllocation(updatedSource, now);
+    this.revision = this.revision + 1L;
+    this.updatedAt = now;
     return target;
   }
 

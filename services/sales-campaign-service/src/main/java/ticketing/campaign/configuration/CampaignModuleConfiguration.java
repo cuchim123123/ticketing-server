@@ -5,20 +5,29 @@ import java.time.Clock;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.transaction.PlatformTransactionManager;
+import ticketing.campaign.modules.campaign.application.commands.activatecampaign.ActivateCampaignHandler;
+import ticketing.campaign.modules.campaign.application.commands.adjustofferallocation.AdjustOfferAllocationHandler;
 import ticketing.campaign.modules.campaign.application.commands.amendcampaigndraft.AmendCampaignDraftHandler;
 import ticketing.campaign.modules.campaign.application.commands.amendcampaignofferdraft.AmendCampaignOfferDraftHandler;
+import ticketing.campaign.modules.campaign.application.commands.closecampaign.CloseCampaignHandler;
+import ticketing.campaign.modules.campaign.application.commands.completecampaignactivation.CompleteCampaignActivationHandler;
 import ticketing.campaign.modules.campaign.application.commands.configurecampaignoffer.ConfigureCampaignOfferHandler;
 import ticketing.campaign.modules.campaign.application.commands.createcampaign.CreateCampaignHandler;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignIdGenerator;
+import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignLifecyclePort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignReadPort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampaignRepository;
 import ticketing.campaign.modules.campaign.application.queries.getcampaign.GetCampaignHandler;
 import ticketing.campaign.modules.campaign.application.queries.listcampaignoffers.ListCampaignOffersHandler;
 import ticketing.campaign.modules.campaign.application.queries.listeventcampaigns.ListEventCampaignsHandler;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.CampaignUuidGenerator;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaCampaignLifecycleAdapter;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaCampaignReadDao;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaSalesCampaignRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignBarrierRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignInboxRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignOfferRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignOutboxRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignRevisionRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataSalesCampaignRepository;
 import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
@@ -111,5 +120,55 @@ public class CampaignModuleConfiguration {
   @Bean
   ListCampaignOffersHandler listCampaignOffersHandler(CampaignReadPort readPort) {
     return new ListCampaignOffersHandler(readPort);
+  }
+
+  @Bean
+  CampaignLifecyclePort campaignLifecyclePort(
+      SpringDataCampaignOutboxRepository outboxRepository,
+      SpringDataCampaignInboxRepository inboxRepository,
+      SpringDataCampaignBarrierRepository barrierRepository) {
+    return new JpaCampaignLifecycleAdapter(outboxRepository, inboxRepository, barrierRepository);
+  }
+
+  @Bean
+  ActivateCampaignHandler activateCampaignHandler(
+      SalesCampaignRepository repository,
+      CampaignLifecyclePort lifecyclePort,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new ActivateCampaignHandler(repository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  CompleteCampaignActivationHandler completeCampaignActivationHandler(
+      SalesCampaignRepository repository,
+      CampaignLifecyclePort lifecyclePort,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new CompleteCampaignActivationHandler(
+        repository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  CloseCampaignHandler closeCampaignHandler(
+      SalesCampaignRepository repository,
+      CampaignLifecyclePort lifecyclePort,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new CloseCampaignHandler(repository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  AdjustOfferAllocationHandler adjustOfferAllocationHandler(
+      SalesCampaignRepository repository,
+      CampaignLifecyclePort lifecyclePort,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new AdjustOfferAllocationHandler(
+        repository, lifecyclePort, idGenerator, transactions, clock);
   }
 }

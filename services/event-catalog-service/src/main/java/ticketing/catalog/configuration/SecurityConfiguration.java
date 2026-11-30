@@ -29,6 +29,8 @@ public class SecurityConfiguration {
                     .permitAll()
                     .requestMatchers("/api/v1/admin/**")
                     .hasRole("ORGANIZER_ADMIN")
+                    .requestMatchers("/api/v1/internal/**")
+                    .hasAnyRole("ORGANIZER_ADMIN", "INTERNAL_SERVICE")
                     .anyRequest()
                     .authenticated())
         .addFilterBefore(bearerTokenFilter, UsernamePasswordAuthenticationFilter.class)

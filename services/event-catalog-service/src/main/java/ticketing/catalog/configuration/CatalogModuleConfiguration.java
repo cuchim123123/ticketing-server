@@ -17,18 +17,29 @@ import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEv
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEventRepository;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.SpringDataEventRepository;
 import ticketing.catalog.modules.performance.application.commands.amendticketcategorydraft.AmendTicketCategoryDraftHandler;
+import ticketing.catalog.modules.performance.application.commands.completeperformancepublication.CompletePerformancePublicationHandler;
 import ticketing.catalog.modules.performance.application.commands.configureticketcategory.ConfigureTicketCategoryHandler;
 import ticketing.catalog.modules.performance.application.commands.createperformance.CreatePerformanceHandler;
+import ticketing.catalog.modules.performance.application.commands.initiateperformancecancellation.InitiatePerformanceCancellationHandler;
+import ticketing.catalog.modules.performance.application.commands.publishperformance.PublishPerformanceHandler;
+import ticketing.catalog.modules.performance.application.commands.recordcancellationbarrierack.RecordCancellationBarrierAckHandler;
+import ticketing.catalog.modules.performance.application.commands.rescheduleperformance.ReschedulePerformanceHandler;
 import ticketing.catalog.modules.performance.application.commands.updateperformancedraft.UpdatePerformanceDraftHandler;
 import ticketing.catalog.modules.performance.application.ports.outbound.CatalogReferenceReader;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceIdGenerator;
+import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceLifecyclePort;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceReadPort;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceRepository;
 import ticketing.catalog.modules.performance.application.queries.getperformance.GetPerformanceHandler;
 import ticketing.catalog.modules.performance.application.queries.listeventperformances.ListEventPerformancesHandler;
+import ticketing.catalog.modules.performance.application.queries.validatecatalogtarget.ValidateCatalogTargetHandler;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceLifecycleAdapter;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceReadDao;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.PerformanceUuidGenerator;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogInboxRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogOutboxRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataPerformanceBarrierRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataPerformanceRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataTicketCategoryRepository;
 import ticketing.catalog.modules.venue.application.commands.createvenue.CreateVenueHandler;
@@ -207,5 +218,75 @@ public class CatalogModuleConfiguration {
   ListEventPerformancesHandler listEventPerformancesHandler(
       PerformanceReadPort performanceReadPort) {
     return new ListEventPerformancesHandler(performanceReadPort);
+  }
+
+  @Bean
+  PerformanceLifecyclePort performanceLifecyclePort(
+      SpringDataCatalogOutboxRepository outboxRepository,
+      SpringDataCatalogInboxRepository inboxRepository,
+      SpringDataPerformanceBarrierRepository barrierRepository) {
+    return new JpaPerformanceLifecycleAdapter(outboxRepository, inboxRepository, barrierRepository);
+  }
+
+  @Bean
+  PublishPerformanceHandler publishPerformanceHandler(
+      PerformanceRepository performanceRepository,
+      PerformanceLifecyclePort lifecyclePort,
+      PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new PublishPerformanceHandler(
+        performanceRepository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  CompletePerformancePublicationHandler completePerformancePublicationHandler(
+      PerformanceRepository performanceRepository,
+      PerformanceLifecyclePort lifecyclePort,
+      PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new CompletePerformancePublicationHandler(
+        performanceRepository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  ReschedulePerformanceHandler reschedulePerformanceHandler(
+      PerformanceRepository performanceRepository,
+      CatalogReferenceReader referenceReader,
+      PerformanceLifecyclePort lifecyclePort,
+      PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new ReschedulePerformanceHandler(
+        performanceRepository, referenceReader, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  InitiatePerformanceCancellationHandler initiatePerformanceCancellationHandler(
+      PerformanceRepository performanceRepository,
+      PerformanceLifecyclePort lifecyclePort,
+      PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new InitiatePerformanceCancellationHandler(
+        performanceRepository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  RecordCancellationBarrierAckHandler recordCancellationBarrierAckHandler(
+      PerformanceRepository performanceRepository,
+      PerformanceLifecyclePort lifecyclePort,
+      PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new RecordCancellationBarrierAckHandler(
+        performanceRepository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  ValidateCatalogTargetHandler validateCatalogTargetHandler(
+      PerformanceReadPort performanceReadPort) {
+    return new ValidateCatalogTargetHandler(performanceReadPort);
   }
 }
