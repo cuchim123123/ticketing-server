@@ -76,7 +76,10 @@ final class SourceRules {
     @Override
     public Void visitAnnotation(AnnotationTree node, Void unused) {
       var name = node.getAnnotationType().toString();
-      if (name.equals("SuppressWarnings") || name.equals("java.lang.SuppressWarnings")) {
+      if (name.equals("SuppressWarnings")
+          || name.equals("java.lang.SuppressWarnings")
+          || name.equals("SuppressFBWarnings")
+          || name.equals("edu.umd.cs.findbugs.annotations.SuppressFBWarnings")) {
         violations.add("A6 suppression in " + file);
       }
       return super.visitAnnotation(node, unused);

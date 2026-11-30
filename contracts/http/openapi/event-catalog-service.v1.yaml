@@ -1,0 +1,89 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Platform — Event Catalog Service API
+  version: 1.0.0
+  description: >
+    Authoritative Event Catalog bounded context API (FR-005–010, PRD-002 v1.4, BP-039/049/050/051).
+    Owns events, reusable venues, draft performances, configured schedules/policies, and configured
+    ticket category capacities. Does not own effective available/held/sold inventory counters.
+servers:
+  - url: /api/v1
+paths:
+  /events:
+    get:
+      operationId: listEvents
+      summary: Browse and filter events
+      responses:
+        '200': { description: Events list }
+  /events/{id}:
+    get:
+      operationId: getEvent
+      summary: Get event details
+      responses:
+        '200': { description: Event detail }
+  /events/{id}/performances:
+    get:
+      operationId: listEventPerformances
+      summary: List performances for an event
+      responses:
+        '200': { description: Performances list }
+  /performances/{id}:
+    get:
+      operationId: getPerformance
+      summary: Get performance details and configured ticket categories
+      responses:
+        '200': { description: Performance detail }
+  /venues:
+    get:
+      operationId: listVenues
+      summary: List venues
+      responses:
+        '200': { description: Venues list }
+  /admin/events:
+    post:
+      operationId: createEvent
+      summary: Create a draft event (ORGANIZER_ADMIN)
+      responses:
+        '201': { description: Event created }
+  /admin/events/{id}:
+    patch:
+      operationId: updateEvent
+      summary: Update event metadata (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Event updated }
+  /admin/venues:
+    post:
+      operationId: createVenue
+      summary: Create a reusable venue with validated IANA timezone (ORGANIZER_ADMIN)
+      responses:
+        '201': { description: Venue created }
+  /admin/venues/{id}:
+    patch:
+      operationId: updateVenue
+      summary: Update venue details (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Venue updated }
+  /admin/events/{id}/performances:
+    post:
+      operationId: createPerformance
+      summary: Create a draft performance enforcing disjoint cancellation/check-in windows (ORGANIZER_ADMIN)
+      responses:
+        '201': { description: Performance created }
+  /admin/performances/{id}:
+    patch:
+      operationId: updatePerformanceDraft
+      summary: Amend draft performance schedule and policy (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Draft performance updated }
+  /admin/performances/{id}/ticket-categories:
+    post:
+      operationId: configureTicketCategory
+      summary: Configure a performance ticket category and finite configured capacity (ORGANIZER_ADMIN)
+      responses:
+        '201': { description: Ticket category configured }
+  /admin/ticket-categories/{id}:
+    patch:
+      operationId: amendTicketCategoryDraft
+      summary: Amend draft ticket category configuration (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Ticket category amended }

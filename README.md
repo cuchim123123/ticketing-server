@@ -1,27 +1,43 @@
 # Ticketing server
 
-The backend repository contains independently buildable services. The current foundation delivers the Inventory & Reservation Maven project, executable architecture rules and the initial CI workflow. The design baseline and work-package boundaries are in the [Foundation Implementation Plan](docs/implementation/foundation-implementation-plan.md).
+The backend repository contains independently buildable Java 21 / Spring Boot 3.5.16 services following DDD, Clean Architecture, Hexagonal Architecture, and CQRS.
+
+## Services & Architecture Decisions
+
+| Service | Bounded Context | Status |
+| --- | --- | --- |
+| `services/inventory-reservation-service/` | Inventory & Reservation (Foundation Pilot) | Foundation `F01`–`F07` shell + observability + architecture gates verified; Redis Lua / SQS FIFO / DynamoDB critical path gated on `O-01`–`O-03` |
+| `services/identity-service/` | Identity & Access | Implemented & verified (`V1__init_identity.sql`, JWT auth, RBAC, customer groups, `eligibility_version`, outbox) |
+| `services/event-catalog-service/` | Event Catalog | Implemented & verified (`V1__init_catalog.sql`, venues with IANA timezone, events, draft performances, half-open venue non-overlap, disjoint cancellation/check-in, ticket categories) |
+| `services/sales-campaign-service/` | Sales Campaign | Implemented & verified (`V1__init_campaign.sql`, generic configurable campaigns without campaign-type enum per `CR-001`, server-side visibility without leaking group IDs, minor-unit offers, `GENERAL`/`DEDICATED` sourcing without fallback) |
+| `services/payment-integration-service/` | Payment Integration | Provider-agnostic core implemented & verified per [`ADR-001`](docs/adr/ADR-001-payment-provider-independence.md) (`V1__init_payment.sql`, capability-aware provider registry, single unresolved attempt, safe-release invariant, closure tombstones, quarantine; live provider adapters gated on `O-06`/`O-07`) |
+
+Key design records:
+- [ADR-001: Payment Provider Independence](docs/adr/ADR-001-payment-provider-independence.md)
+- [Foundation Implementation Plan](docs/implementation/foundation-implementation-plan.md)
+- [Foundation Evidence](docs/implementation/foundation-evidence.md)
+- OpenAPI contracts under `contracts/http/openapi/`
+- Local infrastructure Compose topology under `infra/local/` and operational probes under `tests/ops/`
 
 ## Verify
 
-Install the Eclipse Temurin version recorded in the service's `.java-version` and point `JAVA_HOME` at it. Use PowerShell 7 and curl. On Linux install `unzip` and a SHA-256 command for Maven Wrapper.
+Install the Eclipse Temurin version recorded in each service's `.java-version` and point `JAVA_HOME` at it. Use PowerShell 7 (`pwsh`) and `curl`. On Linux install `unzip` and a SHA-256 command for Maven Wrapper.
 
 ```powershell
-pwsh -File scripts/verify.ps1
+pwsh -NoProfile -File scripts/verify.ps1
 ```
 
-The runner verifies the SHA-256 of every locked Maven artifact as it restores it from the local cache or Central. It then builds offline in both the checkout and an isolated service copy with its own Maven settings. Use `-ColdCache` to download the full lock independently of the local cache. The gates cover strict compilation, formatting, lint, repository and package boundaries, and the tooling JAR's exact metadata entries.
+The runner discovers all services via `scripts/discover-services.ps1`, verifies the SHA-256 of every locked Maven artifact, builds offline in both the checkout and an isolated service copy, validates executable JAR metadata and reproducibility, and enforces strict compilation (`-Xlint:all -Werror -proc:none`), Spotless, Checkstyle `10.26.1`, SpotBugs `4.9.3.0`, ArchUnit/javac architecture rules, unit tests, and Failsafe integration tests.
 
-List services with `pwsh -File scripts/discover-services.ps1`. Select one using `-Service services/inventory-reservation-service` or run one gate using `-Gate V01`, `V02`, `V03` or `V04`. Each service also runs independently from its own directory:
+Select one service or gate:
 
 ```powershell
-pwsh -File build-support/verify.ps1
+pwsh -NoProfile -File scripts/verify.ps1 -Service services/identity-service
+pwsh -NoProfile -File scripts/verify.ps1 -Gate V05
 ```
 
-For quick local iteration use `./mvnw -B -ntp clean verify` on Linux or `.\mvnw.cmd -B -ntp clean verify` on Windows. Use `spotless:apply` to format Java. The full PowerShell verification is the acceptance command. Opt in to the pre-commit whitespace check with `git config core.hooksPath .githooks`.
-
-After changing Maven dependencies, run `pwsh -File build-support/update-dependency-lock.ps1` inside the service. Review the generated artifact changes and run the full gate with the new lock. The generator's `-Check` mode compares the lock with a fresh resolution.
+For quick local iteration inside a service directory, run `./mvnw -B -ntp clean verify` (Linux) or `.\mvnw.cmd -B -ntp clean verify` (Windows). Use `spotless:apply` to format Java. After changing Maven dependencies, run `pwsh -NoProfile -File build-support/update-dependency-lock.ps1` inside the service.
 
 ## Architecture checks
 
-Use feature-first Java packages and business names for domain types. Maven compiler inputs must belong to the service's own `src/main/java` tree. A dependency cannot define classes in the service's private namespace. Presentation dispatches through the matching command or query handler or through an interface under `application.ports.inbound.<usecase>`. Persistence and messaging ports stay on the application and infrastructure side. The checks inspect source, bytecode, class cycles and package cycles. The verifier also exercises the production architecture test with real Maven inputs. [Foundation Implementation Plan](docs/implementation/foundation-implementation-plan.md)
+Every service enforces feature-first packages (`modules/<feature>/`), natural domain names without artificial suffixes (`Entity`, `Aggregate`, `VO`, `Dto`), strict core purity (zero Spring/JPA/SDK/SQL/ambient calls in `domain` and `application`), isolated single-use-case thin controllers, zero cross-feature or cross-service dependencies, zero `@SuppressWarnings`/`@SuppressFBWarnings`, and bounded thread pools.

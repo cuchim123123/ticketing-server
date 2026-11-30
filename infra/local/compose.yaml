@@ -1,0 +1,243 @@
+name: ${COMPOSE_PROJECT_NAME:-ticketing-local}
+
+x-redis-inventory-node: &redis-inventory-node
+  image: redis:7.4.2-alpine
+  profiles: ["inventory"]
+  networks:
+    - inventory-net
+  deploy:
+    resources:
+      limits:
+        cpus: "0.50"
+        memory: 256M
+
+services:
+  # --- Profile: inventory (AR-001 / AR-002: real 6-node Redis Cluster, 3P + 3R) ---
+  redis-inv-1:
+    <<: *redis-inventory-node
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 7001 --cluster-enabled yes --cluster-config-file nodes.conf
+        --cluster-node-timeout 5000 --appendonly yes
+        --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --user default off
+        --user inventory_app on ">${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}" "~*" "&*" "+@all"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -p 7001 --user inventory_app -a ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  redis-inv-2:
+    <<: *redis-inventory-node
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 7002 --cluster-enabled yes --cluster-config-file nodes.conf
+        --cluster-node-timeout 5000 --appendonly yes
+        --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --user default off
+        --user inventory_app on ">${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}" "~*" "&*" "+@all"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -p 7002 --user inventory_app -a ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  redis-inv-3:
+    <<: *redis-inventory-node
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 7003 --cluster-enabled yes --cluster-config-file nodes.conf
+        --cluster-node-timeout 5000 --appendonly yes
+        --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --user default off
+        --user inventory_app on ">${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}" "~*" "&*" "+@all"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -p 7003 --user inventory_app -a ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  redis-inv-4:
+    <<: *redis-inventory-node
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 7004 --cluster-enabled yes --cluster-config-file nodes.conf
+        --cluster-node-timeout 5000 --appendonly yes
+        --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --user default off
+        --user inventory_app on ">${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}" "~*" "&*" "+@all"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -p 7004 --user inventory_app -a ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  redis-inv-5:
+    <<: *redis-inventory-node
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 7005 --cluster-enabled yes --cluster-config-file nodes.conf
+        --cluster-node-timeout 5000 --appendonly yes
+        --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --user default off
+        --user inventory_app on ">${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}" "~*" "&*" "+@all"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -p 7005 --user inventory_app -a ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  redis-inv-6:
+    <<: *redis-inventory-node
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 7006 --cluster-enabled yes --cluster-config-file nodes.conf
+        --cluster-node-timeout 5000 --appendonly yes
+        --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
+        --user default off
+        --user inventory_app on ">${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}" "~*" "&*" "+@all"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -p 7006 --user inventory_app -a ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+
+  redis-inv-bootstrap:
+    image: redis:7.4.2-alpine
+    profiles: ["inventory"]
+    depends_on:
+      redis-inv-1: { condition: service_healthy }
+      redis-inv-2: { condition: service_healthy }
+      redis-inv-3: { condition: service_healthy }
+      redis-inv-4: { condition: service_healthy }
+      redis-inv-5: { condition: service_healthy }
+      redis-inv-6: { condition: service_healthy }
+    environment:
+      INVENTORY_REDIS_PASSWORD: ${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}
+    volumes:
+      - ./redis/bootstrap-cluster.sh:/bootstrap-cluster.sh:ro
+    command: ["sh", "/bootstrap-cluster.sh"]
+    networks:
+      - inventory-net
+    restart: "no"
+
+  # --- Profile: admission (AR-008: isolated Redis instance & credentials) ---
+  redis-admission:
+    image: redis:7.4.2-alpine
+    profiles: ["admission"]
+    command:
+      - sh
+      - -ec
+      - >-
+        exec redis-server --port 6379 --appendonly yes
+        --user default off
+        --user admission_app on ">${ADMISSION_REDIS_PASSWORD:-local-admission-redis-pass}" "~*" "&*" "+@all"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${ADMISSION_REDIS_PORT:-6389}:6379"
+    networks:
+      - admission-net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning --user admission_app -a ${ADMISSION_REDIS_PASSWORD:-local-admission-redis-pass} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  # --- Profile: postgres (DB-001 / DB-002: exclusive logical DBs & non-superuser roles) ---
+  postgres:
+    image: postgres:17.2-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-ticketing_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-local-admin-pass-only}
+      POSTGRES_DB: postgres
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./postgres/init-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - postgres-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-ticketing_admin} -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+
+  # --- Profile: aws-local (AR-001 / AR-003 / AR-004: DynamoDB Local + SQS FIFO + S3) ---
+  dynamodb-local:
+    image: amazon/dynamodb-local:2.5.4
+    profiles: ["aws-local"]
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${DYNAMODB_PORT:-8000}:8000"
+    networks:
+      - aws-local-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  localstack:
+    image: localstack/localstack:4.2.0
+    profiles: ["aws-local"]
+    environment:
+      SERVICES: sqs,s3
+      DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-southeast-1}
+      EAGER_SERVICE_LOADING: "1"
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${LOCALSTACK_PORT:-4566}:4566"
+    networks:
+      - aws-local-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4566/_localstack/health | grep -q '\"sqs\": \"running\"'"]
+      interval: 4s
+      timeout: 3s
+      retries: 25
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 768M
+
+networks:
+  inventory-net:
+    driver: bridge
+  admission-net:
+    driver: bridge
+  postgres-net:
+    driver: bridge
+  aws-local-net:
+    driver: bridge
+
+volumes:
+  postgres-data:

@@ -88,8 +88,6 @@ final class RuleFixtureTest {
     var issues =
         inspect(
             new ArchitectureFixture("jakarta.persistence", "Entity", "public @interface Entity {}"),
-            new ArchitectureFixture(
-                "org.springframework.stereotype", "Component", "public @interface Component {}"),
             feature(
                 "booking.domain.aggregates",
                 "Booking",
@@ -197,6 +195,40 @@ final class RuleFixtureTest {
     expect(issues, "A6 suppression", "CancelBookingHandler");
     assertTrue(
         issues.stream().noneMatch(issue -> issue.contains("BookingQueryAdapter")),
+        issues::toString);
+  }
+
+  @Test
+  void rejectsUnboundedExecutorsAndSupportsJava21PatternMatching() throws Exception {
+    var issues =
+        inspect(
+            feature(
+                "booking.domain.policies",
+                "ClassificationPolicy",
+                """
+            public final class ClassificationPolicy {
+              public String label(Object input) {
+                return switch (input) {
+                  case String text -> text;
+                  case Integer count -> count.toString();
+                  default -> "other";
+                };
+              }
+            }
+            """),
+            feature(
+                "booking.infrastructure.workers",
+                "LeakyPool",
+                """
+            import java.util.concurrent.ExecutorService;
+            import java.util.concurrent.Executors;
+            public final class LeakyPool {
+              public ExecutorService create() { return Executors.newCachedThreadPool(); }
+            }
+            """));
+    expect(issues, "A6 unbounded executor", "LeakyPool");
+    assertTrue(
+        issues.stream().noneMatch(issue -> issue.contains("ClassificationPolicy")),
         issues::toString);
   }
 

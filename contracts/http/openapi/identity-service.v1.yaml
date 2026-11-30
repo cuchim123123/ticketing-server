@@ -1,0 +1,449 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Platform — Identity & Access Service API
+  version: 1.0.0
+  description: >
+    Authoritative Identity & Access bounded context API (FR-001–004, FR-012).
+    Roles are strictly separated from Customer Groups. Eligibility changes increment
+    user eligibilityVersion and emit durable outbox facts so downstream services never
+    rely solely on stale JWT group claims.
+servers:
+  - url: /api/v1
+paths:
+  /auth/register:
+    post:
+      operationId: registerUser
+      summary: Register a new customer account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterUserRequest'
+      responses:
+        '201':
+          description: Account registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterUserResponse'
+        '409':
+          description: Email already registered
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+        '422':
+          description: Semantic validation failure
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+  /auth/login:
+    post:
+      operationId: authenticateUser
+      summary: Authenticate with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthenticateUserRequest'
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthenticateUserResponse'
+        '401':
+          description: Invalid credentials
+  /auth/refresh:
+    post:
+      operationId: refreshSession
+      summary: Rotate stateful refresh session and issue fresh access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshSessionRequest'
+      responses:
+        '200':
+          description: Session rotated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshSessionResponse'
+        '401':
+          description: Invalid, expired, or revoked refresh session
+  /auth/logout:
+    post:
+      operationId: revokeSession
+      summary: Revoke an active refresh session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeSessionRequest'
+      responses:
+        '204':
+          description: Session revoked
+  /users/me:
+    get:
+      operationId: getCurrentProfile
+      summary: Get authenticated user profile
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Current user profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetCurrentProfileResponse'
+    patch:
+      operationId: updateProfile
+      summary: Update authenticated user display name
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfileRequest'
+      responses:
+        '200':
+          description: Updated profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateProfileResponse'
+  /admin/users:
+    get:
+      operationId: listUsers
+      summary: List platform users (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Users list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListUsersResponse'
+  /admin/users/{id}/roles/{roleCode}:
+    put:
+      operationId: assignRole
+      summary: Assign an authorization role to a user (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: roleCode
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [CUSTOMER, ORGANIZER_ADMIN, GATE_OPERATOR]
+      responses:
+        '200':
+          description: Role assigned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssignRoleResponse'
+    delete:
+      operationId: removeRole
+      summary: Remove an authorization role from a user (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: roleCode
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [CUSTOMER, ORGANIZER_ADMIN, GATE_OPERATOR]
+      responses:
+        '200':
+          description: Role removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemoveRoleResponse'
+  /admin/customer-groups:
+    post:
+      operationId: createCustomerGroup
+      summary: Create a customer eligibility group (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomerGroupRequest'
+      responses:
+        '201':
+          description: Customer group created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateCustomerGroupResponse'
+    get:
+      operationId: listCustomerGroups
+      summary: List customer eligibility groups (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Customer groups list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListCustomerGroupsResponse'
+  /admin/customer-groups/{id}:
+    patch:
+      operationId: updateCustomerGroup
+      summary: Update a customer group metadata or status (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCustomerGroupRequest'
+      responses:
+        '200':
+          description: Customer group updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateCustomerGroupResponse'
+  /admin/customer-groups/{id}/members/{customerId}:
+    put:
+      operationId: addGroupMember
+      summary: Add a customer to an eligibility group (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: customerId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Member added
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddGroupMemberResponse'
+    delete:
+      operationId: removeGroupMember
+      summary: Remove a customer from an eligibility group (ORGANIZER_ADMIN)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: customerId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Member removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemoveGroupMemberResponse'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ProblemDetail:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+        traceId: { type: string }
+    RegisterUserRequest:
+      type: object
+      required: [email, displayName, password]
+      properties:
+        email: { type: string, format: email }
+        displayName: { type: string, minLength: 1, maxLength: 120 }
+        password: { type: string, minLength: 8, maxLength: 128 }
+    RegisterUserResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        email: { type: string }
+        displayName: { type: string }
+        roles: { type: array, items: { type: string } }
+        eligibilityVersion: { type: integer, format: int64 }
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        expiresAt: { type: string, format: date-time }
+    AuthenticateUserRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    AuthenticateUserResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        email: { type: string }
+        displayName: { type: string }
+        roles: { type: array, items: { type: string } }
+        eligibilityVersion: { type: integer, format: int64 }
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        expiresAt: { type: string, format: date-time }
+    RefreshSessionRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken: { type: string }
+    RefreshSessionResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        expiresAt: { type: string, format: date-time }
+    RevokeSessionRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken: { type: string }
+    GetCurrentProfileResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        email: { type: string }
+        displayName: { type: string }
+        status: { type: string }
+        roles: { type: array, items: { type: string } }
+        eligibilityVersion: { type: integer, format: int64 }
+    UpdateProfileRequest:
+      type: object
+      required: [displayName]
+      properties:
+        displayName: { type: string, minLength: 1, maxLength: 120 }
+    UpdateProfileResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        email: { type: string }
+        displayName: { type: string }
+        version: { type: integer, format: int64 }
+    ListUsersResponse:
+      type: object
+      properties:
+        users:
+          type: array
+          items:
+            $ref: '#/components/schemas/GetCurrentProfileResponse'
+    AssignRoleResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        roles: { type: array, items: { type: string } }
+        eligibilityVersion: { type: integer, format: int64 }
+    RemoveRoleResponse:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        roles: { type: array, items: { type: string } }
+        eligibilityVersion: { type: integer, format: int64 }
+    CreateCustomerGroupRequest:
+      type: object
+      required: [name, description]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+    CreateCustomerGroupResponse:
+      type: object
+      properties:
+        groupId: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string }
+        version: { type: integer, format: int64 }
+    ListCustomerGroupsResponse:
+      type: object
+      properties:
+        groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/CreateCustomerGroupResponse'
+    UpdateCustomerGroupRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+        status: { type: string, enum: [ACTIVE, ARCHIVED] }
+    UpdateCustomerGroupResponse:
+      type: object
+      properties:
+        groupId: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string }
+        version: { type: integer, format: int64 }
+    AddGroupMemberResponse:
+      type: object
+      properties:
+        groupId: { type: string, format: uuid }
+        customerId: { type: string, format: uuid }
+        joinedAt: { type: string, format: date-time }
+    RemoveGroupMemberResponse:
+      type: object
+      properties:
+        groupId: { type: string, format: uuid }
+        customerId: { type: string, format: uuid }
+        removed: { type: boolean }

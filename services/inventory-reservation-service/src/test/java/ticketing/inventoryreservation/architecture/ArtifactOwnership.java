@@ -19,6 +19,9 @@ final class ArtifactOwnership {
       Set<Path> ownOutputs,
       Set<String> violations)
       throws IOException {
+    if (classpath == null || classpath.isBlank()) {
+      return;
+    }
     var prefix = base.replace('.', '/') + "/";
     for (var element : classpath.split(Pattern.quote(File.pathSeparator))) {
       var path = Path.of(element).toAbsolutePath().normalize();
@@ -46,7 +49,7 @@ final class ArtifactOwnership {
     }
     for (var type : owned) {
       for (var edge : type.getDirectDependenciesFromSelf()) {
-        var target = edge.getTargetClass();
+        var target = edge.getTargetClass().getBaseComponentType();
         if (target.getPackageName().startsWith(base + ".") && !owned.contain(target.getName())) {
           violations.add(
               "A2 reference to service-private type outside owned output: "

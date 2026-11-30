@@ -1,0 +1,56 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Platform — Sales Campaign Service API
+  version: 1.0.0
+  description: >
+    Authoritative Sales Campaign bounded context API (PRD-003 v1.1, CR-001, BP-001–007).
+    Implements generic configurable campaigns (zero campaign-type enum), visibility and
+    customer-group eligibility policies, admission policies, campaign offers with minor-unit
+    pricing, and explicit GENERAL vs DEDICATED inventory sourcing without automatic fallback.
+    Draft campaigns hold zero stock claims; distributed activation/allocation remains gated on O-05.
+servers:
+  - url: /api/v1
+paths:
+  /events/{id}/campaigns:
+    get:
+      operationId: listEventCampaigns
+      summary: List visible campaigns for an event (enforces server-side visibility)
+      responses:
+        '200': { description: Visible campaigns list }
+  /campaigns/{id}:
+    get:
+      operationId: getCampaign
+      summary: Get campaign details (enforces server-side visibility, never leaks private group IDs)
+      responses:
+        '200': { description: Campaign detail }
+        '404': { description: Campaign not found or not visible to caller }
+  /campaigns/{id}/offers:
+    get:
+      operationId: listCampaignOffers
+      summary: List offers configured for a visible campaign
+      responses:
+        '200': { description: Campaign offers list }
+  /admin/events/{id}/campaigns:
+    post:
+      operationId: createCampaign
+      summary: Create a generic draft sales campaign (ORGANIZER_ADMIN)
+      responses:
+        '201': { description: Draft campaign created }
+  /admin/campaigns/{id}:
+    patch:
+      operationId: amendCampaignDraft
+      summary: Amend draft campaign configuration (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Draft campaign amended }
+  /admin/campaigns/{id}/offers:
+    post:
+      operationId: configureCampaignOffer
+      summary: Configure an offer for a draft campaign (ORGANIZER_ADMIN)
+      responses:
+        '201': { description: Campaign offer configured }
+  /admin/campaign-offers/{id}:
+    patch:
+      operationId: amendCampaignOfferDraft
+      summary: Amend a draft campaign offer (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Campaign offer amended }

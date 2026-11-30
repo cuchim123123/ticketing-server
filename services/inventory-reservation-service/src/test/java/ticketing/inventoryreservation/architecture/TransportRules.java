@@ -45,28 +45,31 @@ final class TransportRules {
     if (entries.size() > 1 || (role.section().equals("http") && entries.size() != 1)) {
       violations.add("A4 one entry point per use case and transport: " + type.getName());
     }
-    if (dispatchesMultipleUseCases(type)) {
+    long dispatchTargets = countUseCaseDispatchTargets(type);
+    if (dispatchTargets > 1) {
       violations.add("A4 multiple use-case dispatch targets: " + type.getName());
+    }
+    if (role.section().equals("http") && entries.size() == 1 && dispatchTargets == 0) {
+      violations.add("A4 controller must dispatch to its use case: " + type.getName());
     }
     if (role.section().equals("http")) {
       entries.forEach(entry -> examineHttpSignature(type, entry, violations));
     }
   }
 
-  private static boolean dispatchesMultipleUseCases(JavaClass type) {
+  private static long countUseCaseDispatchTargets(JavaClass type) {
     return Stream.concat(
-                type.getMethodCallsFromSelf().stream(), type.getMethodReferencesFromSelf().stream())
-            .map(access -> access.getTargetOwner())
-            .filter(owner -> owner.getPackageName().contains(".application."))
-            .filter(
-                owner ->
-                    owner.getSimpleName().endsWith("Handler")
-                        || owner.getPackageName().contains(".application.ports.inbound."))
-            .map(JavaClass::getName)
-            .distinct()
-            .limit(2)
-            .count()
-        > 1;
+            type.getMethodCallsFromSelf().stream(), type.getMethodReferencesFromSelf().stream())
+        .map(access -> access.getTargetOwner())
+        .filter(owner -> owner.getPackageName().contains(".application."))
+        .filter(
+            owner ->
+                owner.getSimpleName().endsWith("Handler")
+                    || owner.getPackageName().contains(".application.ports.inbound."))
+        .map(JavaClass::getName)
+        .distinct()
+        .limit(2)
+        .count();
   }
 
   private static boolean isEntryPoint(JavaMethod method) {

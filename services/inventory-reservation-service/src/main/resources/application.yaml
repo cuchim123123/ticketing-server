@@ -1,0 +1,51 @@
+spring:
+  application:
+    name: inventory-reservation-service
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8081}
+  shutdown: graceful
+
+management:
+  server:
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
+    port: ${MANAGEMENT_PORT:9081}
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
+  metrics:
+    tags:
+      service: inventory-reservation-service
+  tracing:
+    sampling:
+      probability: ${OTEL_TRACING_SAMPLE_PROBABILITY:1.0}
+    propagation:
+      type: w3c
+  otlp:
+    tracing:
+      endpoint: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:http://127.0.0.1:4318/v1/traces}
+      timeout: 2s
+      export:
+        enabled: ${OTEL_TRACES_EXPORT_ENABLED:false}
+
+logging:
+  structured:
+    format:
+      console: ticketing.inventoryreservation.configuration.RedactingJsonLogFormatter
+
+ticketing:
+  runtime:
+    service-name: inventory-reservation-service
+    shutdown-grace-period: 20s
+    probe-timeout: 2s
+    max-concurrent-probes: 16
+    otel-export-timeout: 2s

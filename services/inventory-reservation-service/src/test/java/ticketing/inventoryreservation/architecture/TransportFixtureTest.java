@@ -5,14 +5,11 @@ import static ticketing.inventoryreservation.architecture.ArchitectureFixture.fe
 import static ticketing.inventoryreservation.architecture.RuleFixtureTest.expect;
 
 import java.nio.file.Path;
-import java.util.Arrays;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 final class TransportFixtureTest {
   private static final String HTTP = "booking.presentation.http.getbooking";
-  private static final String WEB = "org.springframework.web.bind.annotation";
   @TempDir Path scratch;
 
   @Test
@@ -189,12 +186,61 @@ final class TransportFixtureTest {
     expect(issues, "A5 HTTP DTO suffix", "GetBookingResponseDto");
   }
 
+  @Test
+  void acceptsResponseEntityPayloadAndRejectsZeroDispatchController() throws Exception {
+    var issues =
+        FixtureRunner.inspect(
+            scratch,
+            withAnnotations(
+                feature(HTTP, "GetBookingResponse", "public record GetBookingResponse() {}"),
+                feature(
+                    "booking.application.queries.getbooking",
+                    "GetBookingQuery",
+                    "public record GetBookingQuery() {}"),
+                feature(
+                    "booking.application.queries.getbooking",
+                    "GetBookingHandler",
+                    "public final class GetBookingHandler { public void handle(GetBookingQuery q) {} }"),
+                feature(
+                    HTTP,
+                    "GetBookingController",
+                    """
+            import fixture.service.modules.booking.application.queries.getbooking.GetBookingHandler;
+            import fixture.service.modules.booking.application.queries.getbooking.GetBookingQuery;
+            import java.net.URI;
+            import org.springframework.http.ResponseEntity;
+            import org.springframework.web.bind.annotation.GetMapping;
+            public final class GetBookingController {
+              private final GetBookingHandler handler;
+              public GetBookingController(GetBookingHandler handler) { this.handler = handler; }
+              @GetMapping public ResponseEntity<GetBookingResponse> dispatch() {
+                handler.handle(new GetBookingQuery());
+                return ResponseEntity.created(URI.create("/bookings/1")).body(new GetBookingResponse());
+              }
+            }
+            """),
+                feature(
+                    "booking.presentation.http.cancelbooking",
+                    "CancelBookingResponse",
+                    "public record CancelBookingResponse() {}"),
+                feature(
+                    "booking.presentation.http.cancelbooking",
+                    "CancelBookingController",
+                    """
+            import org.springframework.web.bind.annotation.GetMapping;
+            public final class CancelBookingController {
+              @GetMapping public CancelBookingResponse inlineOnly() {
+                return new CancelBookingResponse();
+              }
+            }
+            """)));
+    expect(issues, "A4 controller must dispatch", "CancelBookingController");
+    assertTrue(
+        issues.stream().noneMatch(issue -> issue.contains("GetBookingController")),
+        issues::toString);
+  }
+
   private static ArchitectureFixture[] withAnnotations(ArchitectureFixture... fixtures) {
-    return Stream.concat(
-            Arrays.stream(fixtures),
-            Stream.of(
-                new ArchitectureFixture(WEB, "GetMapping", "public @interface GetMapping {}"),
-                new ArchitectureFixture(WEB, "RequestBody", "public @interface RequestBody {}")))
-        .toArray(ArchitectureFixture[]::new);
+    return fixtures;
   }
 }

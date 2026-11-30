@@ -1,0 +1,46 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Platform — Payment Integration Service API
+  version: 1.0.0
+  description: >
+    Provider-agnostic Payment Integration bounded context API (ADR-001, LLD-004, LLD-005,
+    INV-008/012/013/016). Exposes provider-neutral payment session status, capability-aware
+    provider discovery, booking initiation-gate closure with tombstones, provider-parameterized
+    webhook ingress, and quarantine resolution visibility. Zero provider-specific assumptions
+    leak into public contracts or booking workflows.
+servers:
+  - url: /api/v1
+paths:
+  /payment-providers:
+    get:
+      operationId: listPaymentProviders
+      summary: List configured payment providers and their declared capabilities
+      responses:
+        '200': { description: Configured payment provider capabilities }
+  /payment-sessions/by-booking/{bookingId}:
+    get:
+      operationId: getPaymentSessionByBooking
+      summary: Get provider-neutral payment session, attempts, and safe-release status for a booking
+      responses:
+        '200': { description: Payment session detail }
+        '404': { description: Payment session not found }
+  /internal/payment-sessions/{bookingId}/close-initiation-gate:
+    post:
+      operationId: closeInitiationGate
+      summary: Idempotently close payment initiation gate for a booking (creates tombstone if absent)
+      responses:
+        '200': { description: Initiation gate closed and safe-release status evaluated }
+  /webhooks/payments/{providerCode}:
+    post:
+      operationId: receiveProviderWebhook
+      summary: Provider-parameterized webhook ingress routed to isolated anti-corruption adapter
+      responses:
+        '202': { description: Verified webhook accepted for idempotent processing }
+        '400': { description: Invalid signature or malformed provider payload }
+        '501': { description: Provider adapter is not enabled or configured }
+  /admin/payment-resolutions:
+    get:
+      operationId: listQuarantinedPayments
+      summary: List quarantined payment sessions requiring organizer/ops reconciliation (ORGANIZER_ADMIN)
+      responses:
+        '200': { description: Quarantined payment resolutions list }

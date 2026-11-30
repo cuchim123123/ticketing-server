@@ -57,20 +57,24 @@ final class LayerRules {
             || AMBIENT_TYPES.contains(targetType))) {
       return "A1";
     }
-    if (source.layer() == PackageRole.Layer.PRESENTATION && !allowedTransport(targetPackage)) {
+    if (source.layer() == PackageRole.Layer.PRESENTATION
+        && !allowedTransport(targetPackage, targetType)) {
       return "A4";
     }
     return "";
   }
 
-  private static boolean allowedTransport(String pkg) {
+  private static boolean allowedTransport(String pkg, String type) {
     return PURE_JAVA_PACKAGES.contains(pkg)
+        || pkg.equals("java.net")
         || pkg.equals("jakarta.validation")
         || pkg.startsWith("jakarta.validation.")
         || pkg.equals("org.springframework.http")
         || pkg.startsWith("org.springframework.http.")
         || pkg.equals("org.springframework.web.bind.annotation")
         || pkg.equals("org.springframework.messaging.handler.annotation")
+        || pkg.equals("org.springframework.kafka.annotation")
+        || type.equals("java.security.Principal")
         || pkg.equals("org.springframework.security.core")
         || pkg.equals("org.springframework.security.core.annotation");
   }

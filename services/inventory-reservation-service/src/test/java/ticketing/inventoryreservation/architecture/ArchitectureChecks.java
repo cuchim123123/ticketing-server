@@ -19,6 +19,11 @@ final class ArchitectureChecks {
           "java.util.random.RandomGenerator.getDefault",
           "java.util.random.RandomGenerator.of",
           "java.lang.Throwable.printStackTrace");
+  private static final Set<String> UNBOUNDED_EXECUTOR_METHODS =
+      Set.of(
+          "java.util.concurrent.Executors.newCachedThreadPool",
+          "java.util.concurrent.Executors.newFixedThreadPool",
+          "java.util.concurrent.Executors.newSingleThreadExecutor");
   private static final Set<String> CLOCK_TYPES =
       Set.of("java.time.Clock", "java.time.InstantSource");
   private final String base;
@@ -41,6 +46,7 @@ final class ArchitectureChecks {
       if (role.isCore()) {
         inspectAmbientCalls(type, violations);
       }
+      inspectUnboundedExecutors(type, violations);
       if (role.layer() == PackageRole.Layer.DOMAIN
           && Set.of("aggregates", "entities", "valueobjects").contains(role.section())) {
         inspectDomainModel(type, role.section().equals("valueobjects"), violations);
@@ -92,6 +98,16 @@ final class ArchitectureChecks {
             type.getMethodCallsFromSelf().stream(), type.getMethodReferencesFromSelf().stream())
         .filter(access -> isAmbient(access.getTarget()))
         .forEach(access -> violations.add("A6 ambient call: " + access.getDescription()));
+  }
+
+  private static void inspectUnboundedExecutors(JavaClass type, Set<String> violations) {
+    Stream.concat(
+            type.getMethodCallsFromSelf().stream(), type.getMethodReferencesFromSelf().stream())
+        .filter(
+            access ->
+                UNBOUNDED_EXECUTOR_METHODS.contains(
+                    access.getTarget().getOwner().getName() + "." + access.getTarget().getName()))
+        .forEach(access -> violations.add("A6 unbounded executor: " + access.getDescription()));
   }
 
   private static boolean isAmbient(AccessTarget.CodeUnitAccessTarget method) {

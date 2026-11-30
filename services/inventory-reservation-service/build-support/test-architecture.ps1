@@ -9,6 +9,8 @@ $origin = Split-Path -Parent $PSScriptRoot
 $project = New-Item -ItemType Directory -Path (Join-Path $Scratch 'architecture-probes')
 Get-ChildItem -LiteralPath $origin -Force | Where-Object Name -ne 'target' |
     Copy-Item -Destination $project.FullName -Recurse
+$testBaseDir = Join-Path $project.FullName 'src/test/java/ticketing/inventoryreservation'
+if (Test-Path -LiteralPath $testBaseDir) { Get-ChildItem -LiteralPath $testBaseDir -Directory | Where-Object Name -ne 'architecture' | Remove-Item -Recurse -Force }
 $settings = Join-Path $project.FullName 'build-support/maven-settings.xml'
 $mavenArgs = @('-B', '-ntp', '-o', '-s', $settings, '-gs', $settings, "-Dmaven.repo.local=$Repository",
     '-Dtest=ArchitectureTest', 'clean', 'test')
