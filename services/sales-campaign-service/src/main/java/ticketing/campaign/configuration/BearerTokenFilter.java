@@ -15,10 +15,10 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 public final class BearerTokenFilter extends OncePerRequestFilter {
-  private final HmacJwtVerifier jwtVerifier;
+  private final RsaJwtVerifier jwtVerifier;
   private final Clock clock;
 
-  public BearerTokenFilter(HmacJwtVerifier jwtVerifier, Clock clock) {
+  public BearerTokenFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
     this.jwtVerifier = Objects.requireNonNull(jwtVerifier, "jwtVerifier required");
     this.clock = Objects.requireNonNull(clock, "clock required");
   }

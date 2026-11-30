@@ -4,7 +4,6 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.stream.Collectors;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.identity.modules.account.application.ports.outbound.IdentityOutboxPort;
 import ticketing.identity.modules.account.domain.aggregates.User;
 import ticketing.identity.modules.account.domain.valueobjects.RoleCode;
@@ -17,7 +16,6 @@ public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
   }
 
   @Override
-  @Transactional
   public void recordUserAccessChanged(User user, Instant occurredAt) {
     String rolesJson =
         user.roles().stream()

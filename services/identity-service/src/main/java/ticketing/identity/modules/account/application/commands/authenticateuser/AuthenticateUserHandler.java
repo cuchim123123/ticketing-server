@@ -13,12 +13,14 @@ import ticketing.identity.modules.account.domain.aggregates.User;
 import ticketing.identity.modules.account.domain.valueobjects.Email;
 import ticketing.identity.modules.account.domain.valueobjects.PasswordHash;
 import ticketing.identity.modules.account.domain.valueobjects.RoleCode;
+import ticketing.identity.sharedkernel.transaction.TransactionRunner;
 
 public final class AuthenticateUserHandler {
   private final UserRepository users;
   private final PasswordHasher passwordHasher;
   private final AccessTokenIssuer accessTokenIssuer;
   private final RefreshSessionStore refreshSessions;
+  private final TransactionRunner transactions;
   private final Clock clock;
 
   public AuthenticateUserHandler(
@@ -26,6 +28,7 @@ public final class AuthenticateUserHandler {
       PasswordHasher passwordHasher,
       AccessTokenIssuer accessTokenIssuer,
       RefreshSessionStore refreshSessions,
+      TransactionRunner transactions,
       Clock clock) {
     this.users = Objects.requireNonNull(users, "users must not be null");
     this.passwordHasher = Objects.requireNonNull(passwordHasher, "passwordHasher must not be null");
@@ -33,6 +36,7 @@ public final class AuthenticateUserHandler {
         Objects.requireNonNull(accessTokenIssuer, "accessTokenIssuer must not be null");
     this.refreshSessions =
         Objects.requireNonNull(refreshSessions, "refreshSessions must not be null");
+    this.transactions = Objects.requireNonNull(transactions, "transactions must not be null");
     this.clock = Objects.requireNonNull(clock, "clock must not be null");
   }
 
@@ -57,8 +61,9 @@ public final class AuthenticateUserHandler {
     user.ensureActive();
 
     Instant now = clock.instant();
+    String refreshToken =
+        transactions.execute(() -> refreshSessions.issueRefreshToken(user.id(), now));
     AccessTokenIssuer.IssuedAccessToken issued = accessTokenIssuer.issue(user, now);
-    String refreshToken = refreshSessions.issueRefreshToken(user.id(), now);
 
     return new AuthenticateUserResult(
         user.id().value(),

@@ -16,16 +16,22 @@ import ticketing.campaign.modules.campaign.domain.valueobjects.PurchasePolicy;
 import ticketing.campaign.modules.campaign.domain.valueobjects.QueueOrderPolicy;
 import ticketing.campaign.modules.campaign.domain.valueobjects.SalesWindow;
 import ticketing.campaign.modules.campaign.domain.valueobjects.Visibility;
+import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
 public final class CreateCampaignHandler {
   private final SalesCampaignRepository repository;
   private final CampaignIdGenerator idGenerator;
+  private final TransactionRunner transactions;
   private final Clock clock;
 
   public CreateCampaignHandler(
-      SalesCampaignRepository repository, CampaignIdGenerator idGenerator, Clock clock) {
+      SalesCampaignRepository repository,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
+    this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
@@ -49,18 +55,21 @@ public final class CreateCampaignHandler {
             : AdmissionPolicy.DEFAULT_PERMIT_TTL_SECONDS;
     AdmissionPolicy admission = new AdmissionPolicy(mode, queuePolicy, cmd.prequeueOpensAt(), ttl);
     PurchasePolicy purchase = new PurchasePolicy(cmd.customerLimit());
-    SalesCampaign saved =
-        repository.save(
-            SalesCampaign.createDraft(
-                idGenerator.nextCampaignId(),
-                cmd.eventId(),
-                cmd.name(),
-                eligibility,
-                window,
-                admission,
-                purchase,
-                clock.instant()));
-    return new CreateCampaignResult(toAdminView(saved));
+    return transactions.execute(
+        () -> {
+          SalesCampaign saved =
+              repository.save(
+                  SalesCampaign.createDraft(
+                      idGenerator.nextCampaignId(),
+                      cmd.eventId(),
+                      cmd.name(),
+                      eligibility,
+                      window,
+                      admission,
+                      purchase,
+                      clock.instant()));
+          return new CreateCampaignResult(toAdminView(saved));
+        });
   }
 
   private static <E extends Enum<E>> E parseEnum(Class<E> type, String raw, String field) {

@@ -4,20 +4,24 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.transaction.PlatformTransactionManager;
 import ticketing.campaign.modules.campaign.application.commands.amendcampaigndraft.AmendCampaignDraftHandler;
 import ticketing.campaign.modules.campaign.application.commands.amendcampaignofferdraft.AmendCampaignOfferDraftHandler;
 import ticketing.campaign.modules.campaign.application.commands.configurecampaignoffer.ConfigureCampaignOfferHandler;
 import ticketing.campaign.modules.campaign.application.commands.createcampaign.CreateCampaignHandler;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignIdGenerator;
+import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignReadPort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampaignRepository;
 import ticketing.campaign.modules.campaign.application.queries.getcampaign.GetCampaignHandler;
 import ticketing.campaign.modules.campaign.application.queries.listcampaignoffers.ListCampaignOffersHandler;
 import ticketing.campaign.modules.campaign.application.queries.listeventcampaigns.ListEventCampaignsHandler;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.CampaignUuidGenerator;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaCampaignReadDao;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaSalesCampaignRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignOfferRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignRevisionRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataSalesCampaignRepository;
+import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
 @Configuration
 public class CampaignModuleConfiguration {
@@ -27,12 +31,18 @@ public class CampaignModuleConfiguration {
   }
 
   @Bean
-  HmacJwtVerifier hmacJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
-    return new HmacJwtVerifier(props.issuer(), props.signingSecret(), objectMapper);
+  TransactionRunner transactionRunner(PlatformTransactionManager transactionManager) {
+    return new SpringTransactionRunner(transactionManager);
   }
 
   @Bean
-  BearerTokenFilter bearerTokenFilter(HmacJwtVerifier jwtVerifier, Clock clock) {
+  RsaJwtVerifier rsaJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
+    return new RsaJwtVerifier(
+        props.issuer(), props.audience(), props.publicKeyPem(), props.jwksUri(), objectMapper);
+  }
+
+  @Bean
+  BearerTokenFilter bearerTokenFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
     return new BearerTokenFilter(jwtVerifier, clock);
   }
 
@@ -47,46 +57,59 @@ public class CampaignModuleConfiguration {
   }
 
   @Bean
+  CampaignReadPort campaignReadPort(
+      SpringDataSalesCampaignRepository campaignRepository,
+      SpringDataCampaignOfferRepository offerRepository) {
+    return new JpaCampaignReadDao(campaignRepository, offerRepository);
+  }
+
+  @Bean
   CampaignIdGenerator campaignIdGenerator() {
     return new CampaignUuidGenerator();
   }
 
   @Bean
   CreateCampaignHandler createCampaignHandler(
-      SalesCampaignRepository repository, CampaignIdGenerator idGenerator, Clock clock) {
-    return new CreateCampaignHandler(repository, idGenerator, clock);
+      SalesCampaignRepository repository,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new CreateCampaignHandler(repository, idGenerator, transactions, clock);
   }
 
   @Bean
   AmendCampaignDraftHandler amendCampaignDraftHandler(
-      SalesCampaignRepository repository, Clock clock) {
-    return new AmendCampaignDraftHandler(repository, clock);
+      SalesCampaignRepository repository, TransactionRunner transactions, Clock clock) {
+    return new AmendCampaignDraftHandler(repository, transactions, clock);
   }
 
   @Bean
   ConfigureCampaignOfferHandler configureCampaignOfferHandler(
-      SalesCampaignRepository repository, CampaignIdGenerator idGenerator, Clock clock) {
-    return new ConfigureCampaignOfferHandler(repository, idGenerator, clock);
+      SalesCampaignRepository repository,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new ConfigureCampaignOfferHandler(repository, idGenerator, transactions, clock);
   }
 
   @Bean
   AmendCampaignOfferDraftHandler amendCampaignOfferDraftHandler(
-      SalesCampaignRepository repository, Clock clock) {
-    return new AmendCampaignOfferDraftHandler(repository, clock);
+      SalesCampaignRepository repository, TransactionRunner transactions, Clock clock) {
+    return new AmendCampaignOfferDraftHandler(repository, transactions, clock);
   }
 
   @Bean
-  GetCampaignHandler getCampaignHandler(SalesCampaignRepository repository) {
-    return new GetCampaignHandler(repository);
+  GetCampaignHandler getCampaignHandler(CampaignReadPort readPort) {
+    return new GetCampaignHandler(readPort);
   }
 
   @Bean
-  ListEventCampaignsHandler listEventCampaignsHandler(SalesCampaignRepository repository) {
-    return new ListEventCampaignsHandler(repository);
+  ListEventCampaignsHandler listEventCampaignsHandler(CampaignReadPort readPort) {
+    return new ListEventCampaignsHandler(readPort);
   }
 
   @Bean
-  ListCampaignOffersHandler listCampaignOffersHandler(SalesCampaignRepository repository) {
-    return new ListCampaignOffersHandler(repository);
+  ListCampaignOffersHandler listCampaignOffersHandler(CampaignReadPort readPort) {
+    return new ListCampaignOffersHandler(readPort);
   }
 }

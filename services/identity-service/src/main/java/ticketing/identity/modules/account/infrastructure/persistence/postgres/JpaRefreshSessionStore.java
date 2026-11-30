@@ -11,7 +11,6 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.identity.modules.account.application.ports.outbound.RefreshSessionStore;
 import ticketing.identity.modules.account.domain.valueobjects.UserId;
 
@@ -29,17 +28,12 @@ public class JpaRefreshSessionStore implements RefreshSessionStore {
   }
 
   @Override
-  @Transactional
   public String issueRefreshToken(UserId userId, Instant now) {
-    String rawToken = generateOpaqueToken();
-    repository.saveAndFlush(
-        new RefreshSessionJpaEntity(
-            UUID.randomUUID(), userId.value(), sha256Hex(rawToken), now.plus(refreshTtl), now));
-    return rawToken;
+    UUID sessionId = UUID.randomUUID();
+    return issueInFamily(sessionId, userId, sessionId, now);
   }
 
   @Override
-  @Transactional
   public Optional<RotatedSession> rotate(String rawRefreshToken, Instant now) {
     Optional<RefreshSessionJpaEntity> existingOpt =
         repository.findByTokenHash(sha256Hex(rawRefreshToken));
@@ -47,29 +41,40 @@ public class JpaRefreshSessionStore implements RefreshSessionStore {
       return Optional.empty();
     }
     RefreshSessionJpaEntity existing = existingOpt.get();
-    if (existing.getRevokedAt() != null || !existing.getExpiresAt().isAfter(now)) {
+    if (existing.getRevokedAt() != null) {
+      // Reuse of a previously rotated or revoked token: revoke entire session family atomically.
+      repository.revokeFamily(existing.getSessionFamilyId(), now);
       return Optional.empty();
     }
-    existing.revoke(now);
-    repository.saveAndFlush(existing);
-
+    if (!existing.getExpiresAt().isAfter(now)) {
+      return Optional.empty();
+    }
+    UUID replacementId = UUID.randomUUID();
+    int updated = repository.rotateIfActive(existing.getId(), replacementId, now);
+    if (updated == 0) {
+      // Concurrent race or reuse detected on the same token.
+      repository.revokeFamily(existing.getSessionFamilyId(), now);
+      return Optional.empty();
+    }
     UserId userId = new UserId(existing.getUserId());
-    String replacement = issueRefreshToken(userId, now);
-    return Optional.of(new RotatedSession(userId, replacement));
+    String replacementToken =
+        issueInFamily(replacementId, userId, existing.getSessionFamilyId(), now);
+    return Optional.of(new RotatedSession(userId, replacementToken));
   }
 
   @Override
-  @Transactional
   public void revoke(String rawRefreshToken, Instant now) {
     repository
         .findByTokenHash(sha256Hex(rawRefreshToken))
-        .ifPresent(
-            session -> {
-              if (session.getRevokedAt() == null) {
-                session.revoke(now);
-                repository.saveAndFlush(session);
-              }
-            });
+        .ifPresent(session -> repository.revokeSingleIfActive(session.getId(), now));
+  }
+
+  private String issueInFamily(UUID sessionId, UserId userId, UUID familyId, Instant now) {
+    String rawToken = generateOpaqueToken();
+    repository.saveAndFlush(
+        new RefreshSessionJpaEntity(
+            sessionId, userId.value(), familyId, sha256Hex(rawToken), now.plus(refreshTtl), now));
+    return rawToken;
   }
 
   private String generateOpaqueToken() {

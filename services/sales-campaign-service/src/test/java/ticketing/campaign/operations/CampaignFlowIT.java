@@ -6,14 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
@@ -25,6 +26,8 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import ticketing.campaign.bootstrap.SalesCampaignApplication;
 
 @SpringBootTest(
@@ -42,11 +45,30 @@ import ticketing.campaign.bootstrap.SalesCampaignApplication;
       "spring.flyway.enabled=false",
       "spring.jpa.hibernate.ddl-auto=validate",
       "ticketing.security.issuer=ticketing-identity-service",
-      "ticketing.security.signing-secret=test-signing-secret-must-be-at-least-32-bytes-long"
+      "ticketing.security.audience=ticketing-api"
     })
 @AutoConfigureObservability
 final class CampaignFlowIT {
-  private static final String SIGNING_SECRET = "test-signing-secret-must-be-at-least-32-bytes-long";
+  private static final KeyPair TEST_KEY_PAIR = generateRsaKeyPair();
+
+  @DynamicPropertySource
+  static void registerPublicKey(DynamicPropertyRegistry registry) {
+    String pem =
+        "-----BEGIN PUBLIC KEY-----\n"
+            + Base64.getEncoder().encodeToString(TEST_KEY_PAIR.getPublic().getEncoded())
+            + "\n-----END PUBLIC KEY-----";
+    registry.add("ticketing.security.public-key-pem", () -> pem);
+  }
+
+  private static KeyPair generateRsaKeyPair() {
+    try {
+      KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+      gen.initialize(2048);
+      return gen.generateKeyPair();
+    } catch (Exception ex) {
+      throw new IllegalStateException(ex);
+    }
+  }
 
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
@@ -161,19 +183,24 @@ final class CampaignFlowIT {
     Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
     String header =
         encoder.encodeToString(
-            "{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+            "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"test-kid\"}"
+                .getBytes(StandardCharsets.UTF_8));
+    Instant now = Instant.now();
     Map<String, Object> claims = new LinkedHashMap<>();
     claims.put("iss", "ticketing-identity-service");
+    claims.put("aud", "ticketing-api");
     claims.put("sub", userId.toString());
     claims.put("roles", roles);
     claims.put("groups", groups);
-    claims.put("iat", Instant.now().getEpochSecond());
-    claims.put("exp", Instant.now().plusSeconds(3600).getEpochSecond());
+    claims.put("iat", now.getEpochSecond());
+    claims.put("nbf", now.getEpochSecond());
+    claims.put("exp", now.plusSeconds(3600).getEpochSecond());
     String payload = encoder.encodeToString(objectMapper.writeValueAsBytes(claims));
     String signingInput = header + "." + payload;
-    Mac mac = Mac.getInstance("HmacSHA256");
-    mac.init(new SecretKeySpec(SIGNING_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-    String sig = encoder.encodeToString(mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8)));
+    Signature signer = Signature.getInstance("SHA256withRSA");
+    signer.initSign(TEST_KEY_PAIR.getPrivate());
+    signer.update(signingInput.getBytes(StandardCharsets.UTF_8));
+    String sig = encoder.encodeToString(signer.sign());
     return signingInput + "." + sig;
   }
 }

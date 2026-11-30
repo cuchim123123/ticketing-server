@@ -51,4 +51,6 @@ management:
 ticketing:
   security:
     issuer: ${JWT_ISSUER:ticketing-identity-service}
-    signing-secret: ${JWT_SIGNING_SECRET:local-development-signing-secret-must-be-at-least-32-bytes}
+    audience: ${JWT_AUDIENCE:ticketing-api}
+    public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
+    jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}

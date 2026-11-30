@@ -4,7 +4,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.catalog.modules.performance.application.ports.outbound.CatalogReferenceReader;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceRepository;
 import ticketing.catalog.modules.performance.domain.aggregates.Performance;
@@ -30,19 +29,16 @@ public class JpaPerformanceRepository implements PerformanceRepository, CatalogR
   }
 
   @Override
-  @Transactional(readOnly = true)
   public boolean eventExists(CatalogEventId eventId) {
     return performanceRepository.countEventById(eventId.value()) > 0;
   }
 
   @Override
-  @Transactional(readOnly = true)
   public boolean venueExists(CatalogVenueId venueId) {
     return performanceRepository.countVenueById(venueId.value()) > 0;
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<Performance> findById(PerformanceId id) {
     return performanceRepository
         .findById(id.value())
@@ -53,7 +49,6 @@ public class JpaPerformanceRepository implements PerformanceRepository, CatalogR
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<Performance> findByCategoryId(CategoryId categoryId) {
     return categoryRepository
         .findById(categoryId.value())
@@ -61,7 +56,6 @@ public class JpaPerformanceRepository implements PerformanceRepository, CatalogR
   }
 
   @Override
-  @Transactional(readOnly = true)
   public List<Performance> findByEventId(CatalogEventId eventId) {
     return performanceRepository.findByEventIdOrderByStartsAtAsc(eventId.value()).stream()
         .map(
@@ -73,7 +67,6 @@ public class JpaPerformanceRepository implements PerformanceRepository, CatalogR
   }
 
   @Override
-  @Transactional(readOnly = true)
   public List<Performance> findScheduledAtVenue(CatalogVenueId venueId) {
     return performanceRepository
         .findByVenueIdAndStatusIn(venueId.value(), SCHEDULED_STATUSES)
@@ -83,7 +76,6 @@ public class JpaPerformanceRepository implements PerformanceRepository, CatalogR
   }
 
   @Override
-  @Transactional
   public Performance save(Performance performance) {
     PerformanceJpaEntity existing =
         performanceRepository.findById(performance.id().value()).orElse(null);

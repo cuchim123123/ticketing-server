@@ -18,8 +18,11 @@ CREATE TABLE payment_attempts (
     id                           UUID PRIMARY KEY,
     payment_session_id           UUID NOT NULL REFERENCES payment_sessions (id) ON DELETE RESTRICT,
     provider_code                VARCHAR(32) NOT NULL,
+    provider_account_id          VARCHAR(128),
     attempt_number               INT NOT NULL CHECK (attempt_number >= 1),
     idempotency_key              VARCHAR(128) NOT NULL UNIQUE,
+    confirm_idempotency_key      VARCHAR(128),
+    confirmation_registered_at   TIMESTAMP WITH TIME ZONE,
     provider_reference           VARCHAR(256),
     status                       VARCHAR(32) NOT NULL,
     definitively_non_collectible BOOLEAN NOT NULL DEFAULT FALSE,
@@ -56,4 +59,34 @@ CREATE TABLE payment_quarantine (
     status             VARCHAR(24) NOT NULL,
     created_at         TIMESTAMP WITH TIME ZONE NOT NULL,
     resolved_at        TIMESTAMP WITH TIME ZONE
+);
+
+CREATE TABLE outbox_events (
+    id                     UUID PRIMARY KEY,
+    aggregate_type         VARCHAR(64) NOT NULL,
+    aggregate_id           UUID NOT NULL,
+    aggregate_version      BIGINT NOT NULL DEFAULT 0,
+    event_type             VARCHAR(96) NOT NULL,
+    schema_version         INT NOT NULL DEFAULT 1,
+    destination_type       VARCHAR(16) NOT NULL DEFAULT 'KAFKA'
+        CHECK (destination_type IN ('KAFKA', 'SQS')),
+    topic_or_queue         VARCHAR(160) NOT NULL DEFAULT 'payment.events',
+    partition_or_group_key VARCHAR(160) NOT NULL DEFAULT '',
+    operation_id           UUID,
+    correlation_id         UUID,
+    payload_json           TEXT NOT NULL,
+    occurred_at            TIMESTAMP WITH TIME ZONE NOT NULL,
+    status                 VARCHAR(32) NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED')),
+    attempt_count          INT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    next_attempt_at        TIMESTAMP WITH TIME ZONE NOT NULL,
+    published_at           TIMESTAMP WITH TIME ZONE
+);
+
+CREATE TABLE inbox_events (
+    message_id   UUID PRIMARY KEY,
+    producer     VARCHAR(64) NOT NULL,
+    operation_id UUID NOT NULL,
+    message_type VARCHAR(128) NOT NULL,
+    processed_at TIMESTAMP WITH TIME ZONE NOT NULL
 );

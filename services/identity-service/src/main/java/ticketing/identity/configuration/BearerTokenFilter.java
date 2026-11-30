@@ -13,15 +13,15 @@ import org.springframework.security.authentication.UsernamePasswordAuthenticatio
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
-import ticketing.identity.modules.account.infrastructure.security.HmacJwtAccessTokenService;
+import ticketing.identity.modules.account.infrastructure.security.RsaJwtAccessTokenService;
 
 public final class BearerTokenFilter extends OncePerRequestFilter {
   private static final String BEARER_PREFIX = "Bearer ";
 
-  private final HmacJwtAccessTokenService tokenService;
+  private final RsaJwtAccessTokenService tokenService;
   private final Clock clock;
 
-  public BearerTokenFilter(HmacJwtAccessTokenService tokenService, Clock clock) {
+  public BearerTokenFilter(RsaJwtAccessTokenService tokenService, Clock clock) {
     this.tokenService = Objects.requireNonNull(tokenService, "tokenService must not be null");
     this.clock = Objects.requireNonNull(clock, "clock must not be null");
   }

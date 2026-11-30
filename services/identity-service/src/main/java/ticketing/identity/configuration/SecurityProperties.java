@@ -2,7 +2,6 @@ package ticketing.identity.configuration;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Size;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
@@ -11,9 +10,12 @@ import org.springframework.validation.annotation.Validated;
 @ConfigurationProperties(prefix = "ticketing.security")
 public record SecurityProperties(
     @NotBlank String issuer,
-    @NotBlank @Size(min = 32) String signingSecret,
+    @NotBlank String audience,
+    @NotBlank String keyId,
+    String privateKeyPem,
     @NotNull Duration accessTokenTtl,
-    @NotNull Duration refreshTokenTtl) {
+    @NotNull Duration refreshTokenTtl,
+    @NotNull Duration authorizationLeaseTtl) {
   public SecurityProperties {
     if (accessTokenTtl != null && (accessTokenTtl.isNegative() || accessTokenTtl.isZero())) {
       throw new IllegalArgumentException("accessTokenTtl must be positive");
@@ -21,16 +23,28 @@ public record SecurityProperties(
     if (refreshTokenTtl != null && (refreshTokenTtl.isNegative() || refreshTokenTtl.isZero())) {
       throw new IllegalArgumentException("refreshTokenTtl must be positive");
     }
+    if (authorizationLeaseTtl != null
+        && (authorizationLeaseTtl.isNegative()
+            || authorizationLeaseTtl.isZero()
+            || authorizationLeaseTtl.toSeconds() > 15)) {
+      throw new IllegalArgumentException("authorizationLeaseTtl must be between 1s and 15s");
+    }
   }
 
   @Override
   public String toString() {
     return "SecurityProperties[issuer="
         + issuer
+        + ", audience="
+        + audience
+        + ", keyId="
+        + keyId
         + ", accessTokenTtl="
         + accessTokenTtl
         + ", refreshTokenTtl="
         + refreshTokenTtl
+        + ", authorizationLeaseTtl="
+        + authorizationLeaseTtl
         + "]";
   }
 }

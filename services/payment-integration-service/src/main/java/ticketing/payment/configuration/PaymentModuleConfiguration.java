@@ -5,14 +5,17 @@ import java.time.Clock;
 import java.util.List;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.transaction.PlatformTransactionManager;
 import ticketing.payment.modules.payment.application.commands.closeinitiationgate.CloseInitiationGateHandler;
 import ticketing.payment.modules.payment.application.commands.receiveproviderwebhook.ReceiveProviderWebhookHandler;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderPort;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderRegistry;
+import ticketing.payment.modules.payment.application.ports.outbound.PaymentReadPort;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
 import ticketing.payment.modules.payment.application.queries.getpaymentsessionbybooking.GetPaymentSessionByBookingHandler;
 import ticketing.payment.modules.payment.application.queries.listpaymentproviders.ListPaymentProvidersHandler;
 import ticketing.payment.modules.payment.application.queries.listquarantinedpayments.ListQuarantinedPaymentsHandler;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentReadDao;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataClosureTombstoneRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentAttemptRepository;
@@ -20,6 +23,7 @@ import ticketing.payment.modules.payment.infrastructure.persistence.postgres.Spr
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataWebhookInboxRepository;
 import ticketing.payment.modules.payment.infrastructure.providers.ConfiguredPaymentProviderRegistry;
+import ticketing.payment.sharedkernel.transaction.TransactionRunner;
 
 @Configuration
 public class PaymentModuleConfiguration {
@@ -29,12 +33,18 @@ public class PaymentModuleConfiguration {
   }
 
   @Bean
-  HmacJwtVerifier hmacJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
-    return new HmacJwtVerifier(props.issuer(), props.signingSecret(), objectMapper);
+  TransactionRunner transactionRunner(PlatformTransactionManager transactionManager) {
+    return new SpringTransactionRunner(transactionManager);
   }
 
   @Bean
-  BearerTokenFilter bearerTokenFilter(HmacJwtVerifier jwtVerifier, Clock clock) {
+  RsaJwtVerifier rsaJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
+    return new RsaJwtVerifier(
+        props.issuer(), props.audience(), props.publicKeyPem(), props.jwksUri(), objectMapper);
+  }
+
+  @Bean
+  BearerTokenFilter bearerTokenFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
     return new BearerTokenFilter(jwtVerifier, clock);
   }
 
@@ -61,34 +71,42 @@ public class PaymentModuleConfiguration {
   }
 
   @Bean
+  PaymentReadPort paymentReadPort(
+      SpringDataPaymentSessionRepository sessionRepository,
+      SpringDataPaymentAttemptRepository attemptRepository,
+      SpringDataPaymentQuarantineRepository quarantineRepository) {
+    return new JpaPaymentReadDao(sessionRepository, attemptRepository, quarantineRepository);
+  }
+
+  @Bean
   ListPaymentProvidersHandler listPaymentProvidersHandler(
       PaymentProviderRegistry providerRegistry) {
     return new ListPaymentProvidersHandler(providerRegistry);
   }
 
   @Bean
-  GetPaymentSessionByBookingHandler getPaymentSessionByBookingHandler(
-      PaymentSessionRepository sessionRepository) {
-    return new GetPaymentSessionByBookingHandler(sessionRepository);
+  GetPaymentSessionByBookingHandler getPaymentSessionByBookingHandler(PaymentReadPort readPort) {
+    return new GetPaymentSessionByBookingHandler(readPort);
   }
 
   @Bean
   CloseInitiationGateHandler closeInitiationGateHandler(
-      PaymentSessionRepository sessionRepository, Clock clock) {
-    return new CloseInitiationGateHandler(sessionRepository, clock);
+      PaymentSessionRepository sessionRepository, TransactionRunner transactions, Clock clock) {
+    return new CloseInitiationGateHandler(sessionRepository, transactions, clock);
   }
 
   @Bean
   ReceiveProviderWebhookHandler receiveProviderWebhookHandler(
       PaymentProviderRegistry providerRegistry,
       PaymentSessionRepository sessionRepository,
+      TransactionRunner transactions,
       Clock clock) {
-    return new ReceiveProviderWebhookHandler(providerRegistry, sessionRepository, clock);
+    return new ReceiveProviderWebhookHandler(
+        providerRegistry, sessionRepository, transactions, clock);
   }
 
   @Bean
-  ListQuarantinedPaymentsHandler listQuarantinedPaymentsHandler(
-      PaymentSessionRepository sessionRepository) {
-    return new ListQuarantinedPaymentsHandler(sessionRepository);
+  ListQuarantinedPaymentsHandler listQuarantinedPaymentsHandler(PaymentReadPort readPort) {
+    return new ListQuarantinedPaymentsHandler(readPort);
   }
 }

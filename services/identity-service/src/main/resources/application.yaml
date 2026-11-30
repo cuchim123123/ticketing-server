@@ -51,6 +51,9 @@ management:
 ticketing:
   security:
     issuer: ${JWT_ISSUER:ticketing-identity-service}
-    signing-secret: ${JWT_SIGNING_SECRET:local-development-signing-secret-must-be-at-least-32-bytes}
+    audience: ${JWT_AUDIENCE:ticketing-api}
+    key-id: ${JWT_KEY_ID:identity-rsa-v1}
+    private-key-pem: ${JWT_PRIVATE_KEY_PEM:}
     access-token-ttl: ${JWT_ACCESS_TTL:15m}
     refresh-token-ttl: ${JWT_REFRESH_TTL:14d}
+    authorization-lease-ttl: ${JWT_AUTH_LEASE_TTL:15s}

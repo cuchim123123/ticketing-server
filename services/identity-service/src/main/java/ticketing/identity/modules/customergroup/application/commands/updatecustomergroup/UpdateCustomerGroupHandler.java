@@ -11,36 +11,42 @@ import ticketing.identity.modules.customergroup.domain.exceptions.CustomerGroupD
 import ticketing.identity.modules.customergroup.domain.valueobjects.GroupId;
 import ticketing.identity.modules.customergroup.domain.valueobjects.GroupName;
 import ticketing.identity.modules.customergroup.domain.valueobjects.GroupStatus;
+import ticketing.identity.sharedkernel.transaction.TransactionRunner;
 
 public final class UpdateCustomerGroupHandler {
   private final CustomerGroupRepository groups;
+  private final TransactionRunner transactions;
   private final Clock clock;
 
-  public UpdateCustomerGroupHandler(CustomerGroupRepository groups, Clock clock) {
+  public UpdateCustomerGroupHandler(
+      CustomerGroupRepository groups, TransactionRunner transactions, Clock clock) {
     this.groups = Objects.requireNonNull(groups, "groups must not be null");
+    this.transactions = Objects.requireNonNull(transactions, "transactions must not be null");
     this.clock = Objects.requireNonNull(clock, "clock must not be null");
   }
 
   public UpdateCustomerGroupResult handle(UpdateCustomerGroupCommand command) {
     Objects.requireNonNull(command, "command must not be null");
-    CustomerGroup group =
-        groups
-            .findById(new GroupId(command.groupId()))
-            .orElseThrow(() -> new CustomerGroupNotFoundException(command.groupId()));
-
     GroupName newName = command.name() == null ? null : new GroupName(command.name());
-    if (newName != null && !newName.equals(group.name()) && groups.existsByName(newName)) {
-      throw new DuplicateCustomerGroupNameException(newName.value());
-    }
     GroupStatus newStatus = command.status() == null ? null : parseStatus(command.status());
-    group.update(newName, command.description(), newStatus, clock.instant());
-    CustomerGroup saved = groups.save(group);
-    return new UpdateCustomerGroupResult(
-        saved.id().value(),
-        saved.name().value(),
-        saved.description(),
-        saved.status().name(),
-        saved.version());
+    return transactions.execute(
+        () -> {
+          CustomerGroup group =
+              groups
+                  .findById(new GroupId(command.groupId()))
+                  .orElseThrow(() -> new CustomerGroupNotFoundException(command.groupId()));
+          if (newName != null && !newName.equals(group.name()) && groups.existsByName(newName)) {
+            throw new DuplicateCustomerGroupNameException(newName.value());
+          }
+          group.update(newName, command.description(), newStatus, clock.instant());
+          CustomerGroup saved = groups.save(group);
+          return new UpdateCustomerGroupResult(
+              saved.id().value(),
+              saved.name().value(),
+              saved.description(),
+              saved.status().name(),
+              saved.version());
+        });
   }
 
   private static GroupStatus parseStatus(String raw) {

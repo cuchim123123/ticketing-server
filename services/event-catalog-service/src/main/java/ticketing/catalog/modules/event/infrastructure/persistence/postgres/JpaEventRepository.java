@@ -3,7 +3,6 @@ package ticketing.catalog.modules.event.infrastructure.persistence.postgres;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.catalog.modules.event.application.ports.outbound.EventRepository;
 import ticketing.catalog.modules.event.domain.aggregates.Event;
 import ticketing.catalog.modules.event.domain.valueobjects.EventId;
@@ -18,25 +17,21 @@ public class JpaEventRepository implements EventRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<Event> findById(EventId id) {
     return springRepository.findById(id.value()).map(EventPersistenceMapper::toDomain);
   }
 
   @Override
-  @Transactional(readOnly = true)
   public boolean existsBySlug(EventSlug slug) {
     return springRepository.existsBySlug(slug.value());
   }
 
   @Override
-  @Transactional(readOnly = true)
   public boolean existsBySlugAndIdNot(EventSlug slug, EventId excludedId) {
     return springRepository.existsBySlugAndIdNot(slug.value(), excludedId.value());
   }
 
   @Override
-  @Transactional(readOnly = true)
   public List<Event> findAll(EventStatus statusFilter) {
     List<EventJpaEntity> rows =
         statusFilter == null
@@ -46,7 +41,6 @@ public class JpaEventRepository implements EventRepository {
   }
 
   @Override
-  @Transactional
   public Event save(Event event) {
     EventJpaEntity existing = springRepository.findById(event.id().value()).orElse(null);
     EventJpaEntity saved;

@@ -20,71 +20,86 @@ import ticketing.campaign.modules.campaign.domain.valueobjects.PurchasePolicy;
 import ticketing.campaign.modules.campaign.domain.valueobjects.QueueOrderPolicy;
 import ticketing.campaign.modules.campaign.domain.valueobjects.SalesWindow;
 import ticketing.campaign.modules.campaign.domain.valueobjects.Visibility;
+import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
 public final class AmendCampaignDraftHandler {
   private final SalesCampaignRepository repository;
+  private final TransactionRunner transactions;
   private final Clock clock;
 
-  public AmendCampaignDraftHandler(SalesCampaignRepository repository, Clock clock) {
+  public AmendCampaignDraftHandler(
+      SalesCampaignRepository repository, TransactionRunner transactions, Clock clock) {
     this.repository = Objects.requireNonNull(repository, "repository required");
+    this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
   public AmendCampaignDraftResult handle(AmendCampaignDraftCommand cmd) {
     Objects.requireNonNull(cmd, "command required");
     CampaignId id = new CampaignId(cmd.campaignId());
-    SalesCampaign campaign =
-        repository
-            .findById(id)
-            .orElseThrow(() -> new CampaignNotFoundException("Campaign not found: " + id.value()));
-    Visibility nextVis =
-        cmd.visibility() != null
-            ? parseEnum(Visibility.class, cmd.visibility(), "visibility")
-            : campaign.eligibilityPolicy().visibility();
-    Set<UUID> nextGroups =
-        cmd.eligibleCustomerGroupIds() != null
-            ? cmd.eligibleCustomerGroupIds()
-            : (nextVis == Visibility.PUBLIC
-                ? Set.of()
-                : campaign.eligibilityPolicy().eligibleCustomerGroupIds());
-    EligibilityPolicy nextEligibility = new EligibilityPolicy(nextVis, nextGroups);
+    return transactions.execute(
+        () -> {
+          SalesCampaign campaign =
+              repository
+                  .findById(id)
+                  .orElseThrow(
+                      () -> new CampaignNotFoundException("Campaign not found: " + id.value()));
+          Visibility nextVis =
+              cmd.visibility() != null
+                  ? parseEnum(Visibility.class, cmd.visibility(), "visibility")
+                  : campaign.eligibilityPolicy().visibility();
+          Set<UUID> nextGroups =
+              cmd.eligibleCustomerGroupIds() != null
+                  ? cmd.eligibleCustomerGroupIds()
+                  : (nextVis == Visibility.PUBLIC
+                      ? Set.of()
+                      : campaign.eligibilityPolicy().eligibleCustomerGroupIds());
+          EligibilityPolicy nextEligibility = new EligibilityPolicy(nextVis, nextGroups);
 
-    SalesWindow nextWindow =
-        new SalesWindow(
-            cmd.startsAt() != null ? cmd.startsAt() : campaign.window().startsAt(),
-            cmd.endsAt() != null ? cmd.endsAt() : campaign.window().endsAt());
+          SalesWindow nextWindow =
+              new SalesWindow(
+                  cmd.startsAt() != null ? cmd.startsAt() : campaign.window().startsAt(),
+                  cmd.endsAt() != null ? cmd.endsAt() : campaign.window().endsAt());
 
-    AdmissionMode nextMode =
-        cmd.admissionMode() != null
-            ? parseEnum(AdmissionMode.class, cmd.admissionMode(), "admissionMode")
-            : campaign.admissionPolicy().mode();
-    QueueOrderPolicy nextQueue =
-        nextMode == AdmissionMode.DIRECT
-            ? null
-            : (cmd.queueOrderPolicy() != null
-                ? parseEnum(QueueOrderPolicy.class, cmd.queueOrderPolicy(), "queueOrderPolicy")
-                : campaign.admissionPolicy().queueOrderPolicy());
-    Instant nextPrequeue =
-        nextMode == AdmissionMode.DIRECT
-            ? null
-            : (cmd.prequeueOpensAt() != null
-                ? cmd.prequeueOpensAt()
-                : campaign.admissionPolicy().prequeueOpensAt());
-    int nextTtl =
-        cmd.permitTtlSeconds() != null
-            ? cmd.permitTtlSeconds()
-            : campaign.admissionPolicy().permitTtlSeconds();
-    AdmissionPolicy nextAdmission = new AdmissionPolicy(nextMode, nextQueue, nextPrequeue, nextTtl);
+          AdmissionMode nextMode =
+              cmd.admissionMode() != null
+                  ? parseEnum(AdmissionMode.class, cmd.admissionMode(), "admissionMode")
+                  : campaign.admissionPolicy().mode();
+          QueueOrderPolicy nextQueue =
+              nextMode == AdmissionMode.DIRECT
+                  ? null
+                  : (cmd.queueOrderPolicy() != null
+                      ? parseEnum(
+                          QueueOrderPolicy.class, cmd.queueOrderPolicy(), "queueOrderPolicy")
+                      : campaign.admissionPolicy().queueOrderPolicy());
+          Instant nextPrequeue =
+              nextMode == AdmissionMode.DIRECT
+                  ? null
+                  : (cmd.prequeueOpensAt() != null
+                      ? cmd.prequeueOpensAt()
+                      : campaign.admissionPolicy().prequeueOpensAt());
+          int nextTtl =
+              cmd.permitTtlSeconds() != null
+                  ? cmd.permitTtlSeconds()
+                  : campaign.admissionPolicy().permitTtlSeconds();
+          AdmissionPolicy nextAdmission =
+              new AdmissionPolicy(nextMode, nextQueue, nextPrequeue, nextTtl);
 
-    PurchasePolicy nextPurchase =
-        cmd.customerLimit() != null
-            ? new PurchasePolicy(cmd.customerLimit())
-            : campaign.purchasePolicy();
+          PurchasePolicy nextPurchase =
+              cmd.customerLimit() != null
+                  ? new PurchasePolicy(cmd.customerLimit())
+                  : campaign.purchasePolicy();
 
-    campaign.amendDraft(
-        cmd.name(), nextEligibility, nextWindow, nextAdmission, nextPurchase, clock.instant());
-    SalesCampaign saved = repository.save(campaign);
-    return new AmendCampaignDraftResult(toAdminView(saved));
+          campaign.amendDraft(
+              cmd.name(),
+              nextEligibility,
+              nextWindow,
+              nextAdmission,
+              nextPurchase,
+              clock.instant());
+          SalesCampaign saved = repository.save(campaign);
+          return new AmendCampaignDraftResult(toAdminView(saved));
+        });
   }
 
   private static <E extends Enum<E>> E parseEnum(Class<E> type, String raw, String field) {

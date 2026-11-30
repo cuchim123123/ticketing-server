@@ -3,13 +3,48 @@ info:
   title: Ticketing Platform — Identity & Access Service API
   version: 1.0.0
   description: >
-    Authoritative Identity & Access bounded context API (FR-001–004, FR-012).
-    Roles are strictly separated from Customer Groups. Eligibility changes increment
-    user eligibilityVersion and emit durable outbox facts so downstream services never
-    rely solely on stale JWT group claims.
+    Authoritative Identity & Access bounded context API (FR-001–004, FR-012, AR-012, SEC-001).
+    Identity is the sole holder of the RS256 signing private key and publishes public keys
+    via /.well-known/jwks.json. Roles are strictly separated from Customer Groups. Eligibility
+    changes increment user eligibilityVersion and emit durable outbox facts, and short-lived
+    (<= 15s) RS256 reservation-authorization leases are issued for restricted admission preflight.
 servers:
   - url: /api/v1
 paths:
+  /.well-known/jwks.json:
+    servers:
+      - url: /
+    get:
+      operationId: getJwks
+      summary: Publish active RS256 public verification keys (JWKS)
+      responses:
+        '200':
+          description: Active RSA public keys
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetJwksResponse'
+  /internal/authorization-leases:
+    post:
+      operationId: issueAuthorizationLease
+      summary: Issue short-lived (<= 15s) RS256 reservation-authorization lease (INTERNAL_SERVICE)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueAuthorizationLeaseRequest'
+      responses:
+        '200':
+          description: Signed authorization lease issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueAuthorizationLeaseResponse'
+        '403':
+          description: User account inactive or caller not authorized
   /auth/register:
     post:
       operationId: registerUser
@@ -447,3 +482,32 @@ components:
         groupId: { type: string, format: uuid }
         customerId: { type: string, format: uuid }
         removed: { type: boolean }
+    GetJwksResponse:
+      type: object
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            properties:
+              kty: { type: string, enum: [RSA] }
+              use: { type: string, enum: [sig] }
+              alg: { type: string, enum: [RS256] }
+              kid: { type: string }
+              n: { type: string }
+              e: { type: string }
+    IssueAuthorizationLeaseRequest:
+      type: object
+      required: [userId, campaignId]
+      properties:
+        userId: { type: string, format: uuid }
+        campaignId: { type: string, format: uuid }
+        scope: { type: string }
+    IssueAuthorizationLeaseResponse:
+      type: object
+      properties:
+        leaseToken: { type: string }
+        keyId: { type: string }
+        eligibilityVersion: { type: integer, format: int64 }
+        issuedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }

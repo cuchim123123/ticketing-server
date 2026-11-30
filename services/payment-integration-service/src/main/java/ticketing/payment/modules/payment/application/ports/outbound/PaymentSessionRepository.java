@@ -1,9 +1,7 @@
 package ticketing.payment.modules.payment.application.ports.outbound;
 
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import ticketing.payment.modules.payment.application.models.PaymentProviderView;
 import ticketing.payment.modules.payment.domain.aggregates.PaymentSession;
 import ticketing.payment.modules.payment.domain.valueobjects.PaymentAttemptId;
 import ticketing.payment.modules.payment.domain.valueobjects.PaymentClosureTombstone;
@@ -25,6 +23,4 @@ public interface PaymentSessionRepository {
 
   void recordQuarantine(
       UUID paymentSessionId, UUID bookingId, ProviderCode providerCode, String reason);
-
-  List<PaymentProviderView.QuarantineView> listQuarantined();
 }

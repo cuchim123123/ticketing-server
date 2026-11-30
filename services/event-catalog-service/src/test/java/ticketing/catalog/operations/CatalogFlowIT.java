@@ -6,14 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
@@ -25,6 +26,8 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import ticketing.catalog.bootstrap.EventCatalogApplication;
 
 @SpringBootTest(
@@ -41,19 +44,28 @@ import ticketing.catalog.bootstrap.EventCatalogApplication;
       "spring.flyway.enabled=false",
       "spring.jpa.hibernate.ddl-auto=validate",
       "ticketing.security.issuer=ticketing-identity-service",
-      "ticketing.security.signing-secret=test-signing-secret-must-be-at-least-32-bytes-long"
+      "ticketing.security.audience=ticketing-api"
     })
 @AutoConfigureObservability
 final class CatalogFlowIT {
-  private static final String SIGNING_SECRET = "test-signing-secret-must-be-at-least-32-bytes-long";
+  private static final KeyPair TEST_KEY_PAIR = generateRsaKeyPair();
+
+  @DynamicPropertySource
+  static void registerPublicKeyOnly(DynamicPropertyRegistry registry) {
+    String pubBase64 = Base64.getEncoder().encodeToString(TEST_KEY_PAIR.getPublic().getEncoded());
+    registry.add(
+        "ticketing.security.public-key-pem",
+        () -> "-----BEGIN PUBLIC KEY-----\n" + pubBase64 + "\n-----END PUBLIC KEY-----");
+  }
 
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
 
   @Test
-  void managesVenuesEventsPerformancesCategoriesWithOverlapAndPolicyEnforcement() throws Exception {
-    String customerToken = signToken(UUID.randomUUID(), List.of("CUSTOMER"));
-    String adminToken = signToken(UUID.randomUUID(), List.of("ORGANIZER_ADMIN"));
+  void managesVenuesEventsPerformancesCategoriesWithRs256OverlapAndPolicyEnforcement()
+      throws Exception {
+    String customerToken = signRs256Token(UUID.randomUUID(), List.of("CUSTOMER"));
+    String adminToken = signRs256Token(UUID.randomUUID(), List.of("ORGANIZER_ADMIN"));
 
     ResponseEntity<String> forbidden =
         restTemplate.exchange(
@@ -215,23 +227,36 @@ final class CatalogFlowIT {
     return new HttpEntity<>(body, headers);
   }
 
-  private String signToken(UUID userId, List<String> roles) throws Exception {
+  private String signRs256Token(UUID userId, List<String> roles) throws Exception {
     Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
     String header =
         encoder.encodeToString(
-            "{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+            "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"test-k1\"}"
+                .getBytes(StandardCharsets.UTF_8));
     Map<String, Object> claims = new LinkedHashMap<>();
     claims.put("iss", "ticketing-identity-service");
+    claims.put("aud", "ticketing-api");
     claims.put("sub", userId.toString());
     claims.put("roles", roles);
-    claims.put("ev", 0);
+    claims.put("ev", 1);
     claims.put("iat", Instant.now().getEpochSecond());
+    claims.put("nbf", Instant.now().getEpochSecond());
     claims.put("exp", Instant.now().plusSeconds(3600).getEpochSecond());
     String payload = encoder.encodeToString(objectMapper.writeValueAsBytes(claims));
     String signingInput = header + "." + payload;
-    Mac mac = Mac.getInstance("HmacSHA256");
-    mac.init(new SecretKeySpec(SIGNING_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-    String sig = encoder.encodeToString(mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8)));
-    return signingInput + "." + sig;
+    Signature sig = Signature.getInstance("SHA256withRSA");
+    sig.initSign(TEST_KEY_PAIR.getPrivate());
+    sig.update(signingInput.getBytes(StandardCharsets.UTF_8));
+    return signingInput + "." + encoder.encodeToString(sig.sign());
+  }
+
+  private static KeyPair generateRsaKeyPair() {
+    try {
+      KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+      gen.initialize(2048);
+      return gen.generateKeyPair();
+    } catch (Exception ex) {
+      throw new IllegalStateException(ex);
+    }
   }
 }

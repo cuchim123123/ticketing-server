@@ -17,6 +17,7 @@ import ticketing.identity.modules.account.domain.valueobjects.Email;
 import ticketing.identity.modules.account.domain.valueobjects.PasswordHash;
 import ticketing.identity.modules.account.domain.valueobjects.RoleCode;
 import ticketing.identity.modules.account.domain.valueobjects.UserId;
+import ticketing.identity.sharedkernel.transaction.TransactionRunner;
 
 public final class RegisterUserHandler {
   private static final int MIN_PASSWORD_LENGTH = 8;
@@ -27,6 +28,7 @@ public final class RegisterUserHandler {
   private final AccessTokenIssuer accessTokenIssuer;
   private final RefreshSessionStore refreshSessions;
   private final IdGenerator idGenerator;
+  private final TransactionRunner transactions;
   private final Clock clock;
 
   public RegisterUserHandler(
@@ -35,6 +37,7 @@ public final class RegisterUserHandler {
       AccessTokenIssuer accessTokenIssuer,
       RefreshSessionStore refreshSessions,
       IdGenerator idGenerator,
+      TransactionRunner transactions,
       Clock clock) {
     this.users = Objects.requireNonNull(users, "users must not be null");
     this.passwordHasher = Objects.requireNonNull(passwordHasher, "passwordHasher must not be null");
@@ -43,6 +46,7 @@ public final class RegisterUserHandler {
     this.refreshSessions =
         Objects.requireNonNull(refreshSessions, "refreshSessions must not be null");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator must not be null");
+    this.transactions = Objects.requireNonNull(transactions, "transactions must not be null");
     this.clock = Objects.requireNonNull(clock, "clock must not be null");
   }
 
@@ -51,28 +55,29 @@ public final class RegisterUserHandler {
     Email email = new Email(command.email());
     DisplayName displayName = new DisplayName(command.displayName());
     validateRawPassword(command.rawPassword());
-
-    if (users.existsByEmail(email)) {
-      throw new EmailAlreadyRegisteredException(email.value());
-    }
-
-    Instant now = clock.instant();
-    User user = User.register(new UserId(idGenerator.nextId()), email, displayName, now);
+    // Perform expensive BCrypt hashing outside the database transaction.
     PasswordHash passwordHash = passwordHasher.hash(command.rawPassword());
-    users.saveNewUser(user, passwordHash);
+    Instant now = clock.instant();
 
-    AccessTokenIssuer.IssuedAccessToken issued = accessTokenIssuer.issue(user, now);
-    String refreshToken = refreshSessions.issueRefreshToken(user.id(), now);
-
-    return new RegisterUserResult(
-        user.id().value(),
-        user.email().value(),
-        user.displayName().value(),
-        user.roles().stream().map(RoleCode::name).collect(Collectors.toSet()),
-        user.eligibilityVersion(),
-        issued.token(),
-        refreshToken,
-        issued.expiresAt());
+    return transactions.execute(
+        () -> {
+          if (users.existsByEmail(email)) {
+            throw new EmailAlreadyRegisteredException(email.value());
+          }
+          User user = User.register(new UserId(idGenerator.nextId()), email, displayName, now);
+          users.saveNewUser(user, passwordHash);
+          AccessTokenIssuer.IssuedAccessToken issued = accessTokenIssuer.issue(user, now);
+          String refreshToken = refreshSessions.issueRefreshToken(user.id(), now);
+          return new RegisterUserResult(
+              user.id().value(),
+              user.email().value(),
+              user.displayName().value(),
+              user.roles().stream().map(RoleCode::name).collect(Collectors.toSet()),
+              user.eligibilityVersion(),
+              issued.token(),
+              refreshToken,
+              issued.expiresAt());
+        });
   }
 
   private static void validateRawPassword(String rawPassword) {

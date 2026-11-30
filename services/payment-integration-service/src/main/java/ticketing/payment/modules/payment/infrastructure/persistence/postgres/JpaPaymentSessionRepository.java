@@ -6,8 +6,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import org.springframework.transaction.annotation.Transactional;
-import ticketing.payment.modules.payment.application.models.PaymentProviderView;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
 import ticketing.payment.modules.payment.domain.aggregates.PaymentSession;
 import ticketing.payment.modules.payment.domain.entities.PaymentAttempt;
@@ -46,13 +44,11 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<PaymentSession> findByBookingId(UUID bookingId) {
     return sessionRepository.findByBookingId(bookingId).map(this::hydrate);
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<PaymentSession> findByAttemptId(PaymentAttemptId attemptId) {
     return attemptRepository
         .findById(attemptId.value())
@@ -61,7 +57,6 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  @Transactional
   public PaymentSession save(PaymentSession session) {
     PaymentSessionJpaEntity existing =
         sessionRepository.findById(session.id().value()).orElse(null);
@@ -128,7 +123,6 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<PaymentClosureTombstone> findClosureTombstone(UUID bookingId) {
     return tombstoneRepository
         .findById(bookingId)
@@ -139,7 +133,6 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  @Transactional
   public PaymentClosureTombstone saveClosureTombstone(PaymentClosureTombstone tombstone) {
     PaymentClosureTombstoneJpaEntity saved =
         tombstoneRepository.saveAndFlush(
@@ -150,7 +143,6 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  @Transactional
   public boolean recordWebhookInboxIfAbsent(
       ProviderCode providerCode, String providerEventId, boolean verified, String payloadJson) {
     if (webhookInboxRepository.existsByProviderCodeAndProviderEventId(
@@ -171,7 +163,6 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  @Transactional
   public void recordQuarantine(
       UUID paymentSessionId, UUID bookingId, ProviderCode providerCode, String reason) {
     quarantineRepository.saveAndFlush(
@@ -184,24 +175,6 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             "OPEN",
             clock.instant(),
             null));
-  }
-
-  @Override
-  @Transactional(readOnly = true)
-  public List<PaymentProviderView.QuarantineView> listQuarantined() {
-    return quarantineRepository.findAllByOrderByCreatedAtDesc().stream()
-        .map(
-            row ->
-                new PaymentProviderView.QuarantineView(
-                    row.getId(),
-                    row.getPaymentSessionId(),
-                    row.getBookingId(),
-                    row.getProviderCode(),
-                    row.getReason(),
-                    row.getStatus(),
-                    row.getCreatedAt(),
-                    row.getResolvedAt()))
-        .toList();
   }
 
   private PaymentSession hydrate(PaymentSessionJpaEntity entity) {

@@ -5,7 +5,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.identity.modules.customergroup.application.ports.outbound.CustomerGroupRepository;
 import ticketing.identity.modules.customergroup.domain.aggregates.CustomerGroup;
 import ticketing.identity.modules.customergroup.domain.valueobjects.GroupId;
@@ -26,25 +25,21 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public boolean existsByName(GroupName name) {
     return groupRepo.existsByName(name.value());
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<CustomerGroup> findById(GroupId id) {
     return groupRepo.findById(id.value()).map(mapper::toDomain);
   }
 
   @Override
-  @Transactional(readOnly = true)
   public List<CustomerGroup> findAll() {
     return groupRepo.findAll().stream().map(mapper::toDomain).toList();
   }
 
   @Override
-  @Transactional
   public CustomerGroup save(CustomerGroup group) {
     Optional<CustomerGroupJpaEntity> existing = groupRepo.findById(group.id().value());
     CustomerGroupJpaEntity row;
@@ -61,7 +56,6 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
   }
 
   @Override
-  @Transactional
   public boolean addMembership(GroupId groupId, UUID customerId, Instant joinedAt) {
     if (membershipOps.countMembership(groupId.value(), customerId) > 0) {
       return false;
@@ -80,7 +74,6 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
   }
 
   @Override
-  @Transactional
   public boolean removeMembership(GroupId groupId, UUID customerId, Instant removedAt) {
     if (membershipOps.deleteMembership(groupId.value(), customerId) == 0) {
       return false;

@@ -1,17 +1,17 @@
 package ticketing.payment.modules.payment.application.queries.listquarantinedpayments;
 
 import java.util.Objects;
-import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
+import ticketing.payment.modules.payment.application.ports.outbound.PaymentReadPort;
 
 public final class ListQuarantinedPaymentsHandler {
-  private final PaymentSessionRepository repository;
+  private final PaymentReadPort readPort;
 
-  public ListQuarantinedPaymentsHandler(PaymentSessionRepository repository) {
-    this.repository = Objects.requireNonNull(repository, "repository required");
+  public ListQuarantinedPaymentsHandler(PaymentReadPort readPort) {
+    this.readPort = Objects.requireNonNull(readPort, "readPort required");
   }
 
   public ListQuarantinedPaymentsResult handle(ListQuarantinedPaymentsQuery query) {
     Objects.requireNonNull(query, "query required");
-    return new ListQuarantinedPaymentsResult(repository.listQuarantined());
+    return new ListQuarantinedPaymentsResult(readPort.listQuarantined());
   }
 }

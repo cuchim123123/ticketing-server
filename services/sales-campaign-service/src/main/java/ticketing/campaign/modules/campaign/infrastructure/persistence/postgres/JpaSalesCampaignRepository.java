@@ -9,7 +9,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampaignRepository;
 import ticketing.campaign.modules.campaign.domain.aggregates.SalesCampaign;
 import ticketing.campaign.modules.campaign.domain.entities.CampaignOffer;
@@ -46,13 +45,11 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<SalesCampaign> findById(CampaignId id) {
     return campaignRepository.findById(id.value()).map(this::hydrate);
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<SalesCampaign> findByOfferId(OfferId offerId) {
     return offerRepository
         .findById(offerId.value())
@@ -60,7 +57,6 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public List<SalesCampaign> findByEventId(UUID eventId) {
     return campaignRepository.findByEventIdOrderByStartsAtAsc(eventId).stream()
         .map(this::hydrate)
@@ -68,7 +64,6 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
   }
 
   @Override
-  @Transactional
   public SalesCampaign save(SalesCampaign campaign) {
     SalesCampaignJpaEntity existing =
         campaignRepository.findById(campaign.id().value()).orElse(null);

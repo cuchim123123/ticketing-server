@@ -6,7 +6,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
-import org.springframework.transaction.annotation.Transactional;
 import ticketing.identity.modules.account.application.exceptions.UserNotFoundException;
 import ticketing.identity.modules.account.application.ports.outbound.UserRepository;
 import ticketing.identity.modules.account.domain.aggregates.User;
@@ -33,37 +32,31 @@ public class JpaUserRepository implements UserRepository {
   }
 
   @Override
-  @Transactional(readOnly = true)
   public boolean existsByEmail(Email email) {
     return userRepo.existsByNormalizedEmail(email.value());
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<User> findById(UserId id) {
     return userRepo.findById(id.value()).map(mapper::toDomain);
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<User> findByEmail(Email email) {
     return userRepo.findByNormalizedEmail(email.value()).map(mapper::toDomain);
   }
 
   @Override
-  @Transactional(readOnly = true)
   public Optional<PasswordHash> findPasswordHashByUserId(UserId id) {
     return credentialRepo.findById(id.value()).map(row -> new PasswordHash(row.getPasswordHash()));
   }
 
   @Override
-  @Transactional(readOnly = true)
   public List<User> findAll() {
     return userRepo.findAll().stream().map(mapper::toDomain).toList();
   }
 
   @Override
-  @Transactional
   public void saveNewUser(User user, PasswordHash passwordHash) {
     Set<RoleJpaEntity> roleRows = resolveRoles(user.roles());
     userRepo.saveAndFlush(mapper.toNewEntity(user, roleRows));
@@ -72,7 +65,6 @@ public class JpaUserRepository implements UserRepository {
   }
 
   @Override
-  @Transactional
   public User updateUser(User user) {
     UserJpaEntity entity =
         userRepo

@@ -4,13 +4,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.transaction.PlatformTransactionManager;
 import ticketing.catalog.modules.event.application.commands.createevent.CreateEventHandler;
 import ticketing.catalog.modules.event.application.commands.updateevent.UpdateEventHandler;
 import ticketing.catalog.modules.event.application.ports.outbound.EventIdGenerator;
+import ticketing.catalog.modules.event.application.ports.outbound.EventReadPort;
 import ticketing.catalog.modules.event.application.ports.outbound.EventRepository;
 import ticketing.catalog.modules.event.application.queries.getevent.GetEventHandler;
 import ticketing.catalog.modules.event.application.queries.listevents.ListEventsHandler;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.EventUuidGenerator;
+import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEventReadDao;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEventRepository;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.SpringDataEventRepository;
 import ticketing.catalog.modules.performance.application.commands.amendticketcategorydraft.AmendTicketCategoryDraftHandler;
@@ -19,9 +22,11 @@ import ticketing.catalog.modules.performance.application.commands.createperforma
 import ticketing.catalog.modules.performance.application.commands.updateperformancedraft.UpdatePerformanceDraftHandler;
 import ticketing.catalog.modules.performance.application.ports.outbound.CatalogReferenceReader;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceIdGenerator;
+import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceReadPort;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceRepository;
 import ticketing.catalog.modules.performance.application.queries.getperformance.GetPerformanceHandler;
 import ticketing.catalog.modules.performance.application.queries.listeventperformances.ListEventPerformancesHandler;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceReadDao;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.PerformanceUuidGenerator;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataPerformanceRepository;
@@ -29,12 +34,15 @@ import ticketing.catalog.modules.performance.infrastructure.persistence.postgres
 import ticketing.catalog.modules.venue.application.commands.createvenue.CreateVenueHandler;
 import ticketing.catalog.modules.venue.application.commands.updatevenue.UpdateVenueHandler;
 import ticketing.catalog.modules.venue.application.ports.outbound.VenueIdGenerator;
+import ticketing.catalog.modules.venue.application.ports.outbound.VenueReadPort;
 import ticketing.catalog.modules.venue.application.ports.outbound.VenueRepository;
 import ticketing.catalog.modules.venue.application.queries.listvenues.ListVenuesHandler;
+import ticketing.catalog.modules.venue.infrastructure.persistence.postgres.JpaVenueReadDao;
 import ticketing.catalog.modules.venue.infrastructure.persistence.postgres.JpaVenueRepository;
 import ticketing.catalog.modules.venue.infrastructure.persistence.postgres.SpringDataVenueRepository;
 import ticketing.catalog.modules.venue.infrastructure.persistence.postgres.VenuePersistenceMapper;
 import ticketing.catalog.modules.venue.infrastructure.persistence.postgres.VenueUuidGenerator;
+import ticketing.catalog.sharedkernel.transaction.TransactionRunner;
 
 @Configuration
 public class CatalogModuleConfiguration {
@@ -44,12 +52,18 @@ public class CatalogModuleConfiguration {
   }
 
   @Bean
-  HmacJwtVerifier hmacJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
-    return new HmacJwtVerifier(props.issuer(), props.signingSecret(), objectMapper);
+  TransactionRunner transactionRunner(PlatformTransactionManager transactionManager) {
+    return new SpringTransactionRunner(transactionManager);
   }
 
   @Bean
-  BearerTokenFilter bearerTokenFilter(HmacJwtVerifier jwtVerifier, Clock clock) {
+  RsaJwtVerifier rsaJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
+    return new RsaJwtVerifier(
+        props.issuer(), props.audience(), props.publicKeyPem(), props.jwksUri(), objectMapper);
+  }
+
+  @Bean
+  BearerTokenFilter bearerTokenFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
     return new BearerTokenFilter(jwtVerifier, clock);
   }
 
@@ -59,29 +73,43 @@ public class CatalogModuleConfiguration {
   }
 
   @Bean
+  VenueReadPort venueReadPort(SpringDataVenueRepository springRepository) {
+    return new JpaVenueReadDao(springRepository);
+  }
+
+  @Bean
   VenueIdGenerator venueIdGenerator() {
     return new VenueUuidGenerator();
   }
 
   @Bean
   CreateVenueHandler createVenueHandler(
-      VenueRepository venueRepository, VenueIdGenerator idGenerator, Clock clock) {
-    return new CreateVenueHandler(venueRepository, idGenerator, clock);
+      VenueRepository venueRepository,
+      VenueIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new CreateVenueHandler(venueRepository, idGenerator, transactions, clock);
   }
 
   @Bean
-  UpdateVenueHandler updateVenueHandler(VenueRepository venueRepository, Clock clock) {
-    return new UpdateVenueHandler(venueRepository, clock);
+  UpdateVenueHandler updateVenueHandler(
+      VenueRepository venueRepository, TransactionRunner transactions, Clock clock) {
+    return new UpdateVenueHandler(venueRepository, transactions, clock);
   }
 
   @Bean
-  ListVenuesHandler listVenuesHandler(VenueRepository venueRepository) {
-    return new ListVenuesHandler(venueRepository);
+  ListVenuesHandler listVenuesHandler(VenueReadPort venueReadPort) {
+    return new ListVenuesHandler(venueReadPort);
   }
 
   @Bean
   EventRepository eventRepository(SpringDataEventRepository springRepository) {
     return new JpaEventRepository(springRepository);
+  }
+
+  @Bean
+  EventReadPort eventReadPort(SpringDataEventRepository springRepository) {
+    return new JpaEventReadDao(springRepository);
   }
 
   @Bean
@@ -91,23 +119,27 @@ public class CatalogModuleConfiguration {
 
   @Bean
   CreateEventHandler createEventHandler(
-      EventRepository eventRepository, EventIdGenerator idGenerator, Clock clock) {
-    return new CreateEventHandler(eventRepository, idGenerator, clock);
+      EventRepository eventRepository,
+      EventIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new CreateEventHandler(eventRepository, idGenerator, transactions, clock);
   }
 
   @Bean
-  UpdateEventHandler updateEventHandler(EventRepository eventRepository, Clock clock) {
-    return new UpdateEventHandler(eventRepository, clock);
+  UpdateEventHandler updateEventHandler(
+      EventRepository eventRepository, TransactionRunner transactions, Clock clock) {
+    return new UpdateEventHandler(eventRepository, transactions, clock);
   }
 
   @Bean
-  GetEventHandler getEventHandler(EventRepository eventRepository) {
-    return new GetEventHandler(eventRepository);
+  GetEventHandler getEventHandler(EventReadPort eventReadPort) {
+    return new GetEventHandler(eventReadPort);
   }
 
   @Bean
-  ListEventsHandler listEventsHandler(EventRepository eventRepository) {
-    return new ListEventsHandler(eventRepository);
+  ListEventsHandler listEventsHandler(EventReadPort eventReadPort) {
+    return new ListEventsHandler(eventReadPort);
   }
 
   @Bean
@@ -115,6 +147,13 @@ public class CatalogModuleConfiguration {
       SpringDataPerformanceRepository performanceRepository,
       SpringDataTicketCategoryRepository categoryRepository) {
     return new JpaPerformanceRepository(performanceRepository, categoryRepository);
+  }
+
+  @Bean
+  PerformanceReadPort performanceReadPort(
+      SpringDataPerformanceRepository performanceRepository,
+      SpringDataTicketCategoryRepository categoryRepository) {
+    return new JpaPerformanceReadDao(performanceRepository, categoryRepository);
   }
 
   @Bean
@@ -127,40 +166,46 @@ public class CatalogModuleConfiguration {
       PerformanceRepository performanceRepository,
       CatalogReferenceReader referenceReader,
       PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
       Clock clock) {
-    return new CreatePerformanceHandler(performanceRepository, referenceReader, idGenerator, clock);
+    return new CreatePerformanceHandler(
+        performanceRepository, referenceReader, idGenerator, transactions, clock);
   }
 
   @Bean
   UpdatePerformanceDraftHandler updatePerformanceDraftHandler(
       PerformanceRepository performanceRepository,
       CatalogReferenceReader referenceReader,
+      TransactionRunner transactions,
       Clock clock) {
-    return new UpdatePerformanceDraftHandler(performanceRepository, referenceReader, clock);
+    return new UpdatePerformanceDraftHandler(
+        performanceRepository, referenceReader, transactions, clock);
   }
 
   @Bean
   ConfigureTicketCategoryHandler configureTicketCategoryHandler(
       PerformanceRepository performanceRepository,
       PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
       Clock clock) {
-    return new ConfigureTicketCategoryHandler(performanceRepository, idGenerator, clock);
+    return new ConfigureTicketCategoryHandler(
+        performanceRepository, idGenerator, transactions, clock);
   }
 
   @Bean
   AmendTicketCategoryDraftHandler amendTicketCategoryDraftHandler(
-      PerformanceRepository performanceRepository, Clock clock) {
-    return new AmendTicketCategoryDraftHandler(performanceRepository, clock);
+      PerformanceRepository performanceRepository, TransactionRunner transactions, Clock clock) {
+    return new AmendTicketCategoryDraftHandler(performanceRepository, transactions, clock);
   }
 
   @Bean
-  GetPerformanceHandler getPerformanceHandler(PerformanceRepository performanceRepository) {
-    return new GetPerformanceHandler(performanceRepository);
+  GetPerformanceHandler getPerformanceHandler(PerformanceReadPort performanceReadPort) {
+    return new GetPerformanceHandler(performanceReadPort);
   }
 
   @Bean
   ListEventPerformancesHandler listEventPerformancesHandler(
-      PerformanceRepository performanceRepository) {
-    return new ListEventPerformancesHandler(performanceRepository);
+      PerformanceReadPort performanceReadPort) {
+    return new ListEventPerformancesHandler(performanceReadPort);
   }
 }

@@ -6,6 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -46,11 +50,23 @@ final class IdentityFlowIT {
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private AssignRoleHandler assignRoleHandler;
   @Autowired private JdbcTemplate jdbcTemplate;
+  @Autowired private ObjectMapper objectMapper;
 
   @Test
-  void executesRegistrationAuthRotationRbacAndGroupMembershipFlows() {
-    String base = "http://127.0.0.1:" + port + "/api/v1";
+  void executesRs256AuthJwksFamilyReuseRevocationLeasesRbacAndGroupDaoFlows() throws Exception {
+    String root = "http://127.0.0.1:" + port;
+    String base = root + "/api/v1";
 
+    // 1. Public JWKS exposes RS256 public key
+    var jwksResp = restTemplate.getForEntity(root + "/.well-known/jwks.json", JsonNode.class);
+    assertEquals(HttpStatus.OK, jwksResp.getStatusCode());
+    assertNotNull(jwksResp.getBody());
+    JsonNode jwk = jwksResp.getBody().get("keys").get(0);
+    assertEquals("RSA", jwk.get("kty").asText());
+    assertEquals("RS256", jwk.get("alg").asText());
+    assertEquals("identity-rsa-v1", jwk.get("kid").asText());
+
+    // 2. Register and verify RS256 JWT header
     var regResponse =
         restTemplate.postForEntity(
             base + "/auth/register",
@@ -67,6 +83,14 @@ final class IdentityFlowIT {
     String accessToken = regBody.get("accessToken").asText();
     String refreshToken = regBody.get("refreshToken").asText();
 
+    JsonNode header =
+        objectMapper.readTree(
+            new String(
+                Base64.getUrlDecoder().decode(accessToken.split("\\.")[0]),
+                StandardCharsets.UTF_8));
+    assertEquals("RS256", header.get("alg").asText());
+    assertEquals("identity-rsa-v1", header.get("kid").asText());
+
     var dupResponse =
         restTemplate.postForEntity(
             base + "/auth/register",
@@ -77,6 +101,7 @@ final class IdentityFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.CONFLICT, dupResponse.getStatusCode());
 
+    // 3. Profile read via AccountReadPort DAO
     var meResp =
         restTemplate.exchange(
             base + "/users/me",
@@ -97,6 +122,7 @@ final class IdentityFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.FORBIDDEN, deniedAdmin.getStatusCode());
 
+    // 4. Refresh rotation + reuse detection revokes entire session family atomically
     var refreshed =
         restTemplate.postForEntity(
             base + "/auth/refresh", Map.of("refreshToken", refreshToken), JsonNode.class);
@@ -104,11 +130,21 @@ final class IdentityFlowIT {
     assertNotNull(refreshed.getBody());
     String rotatedRefresh = refreshed.getBody().get("refreshToken").asText();
     assertNotEquals(refreshToken, rotatedRefresh);
+
+    // Replay of already-rotated token triggers family revocation
     var replayOld =
         restTemplate.postForEntity(
             base + "/auth/refresh", Map.of("refreshToken", refreshToken), JsonNode.class);
     assertEquals(HttpStatus.UNAUTHORIZED, replayOld.getStatusCode());
 
+    // Because the family was revoked on reuse, even the descendant rotatedRefresh MUST now fail!
+    var revokedDescendant =
+        restTemplate.postForEntity(
+            base + "/auth/refresh", Map.of("refreshToken", rotatedRefresh), JsonNode.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, revokedDescendant.getStatusCode());
+
+    // 5. Assign admin role atomically with outbox via TransactionRunner, add group member, issue
+    // lease
     assignRoleHandler.handle(new AssignRoleCommand(userId, "ORGANIZER_ADMIN"));
     var adminLogin =
         restTemplate.postForEntity(
@@ -138,6 +174,45 @@ final class IdentityFlowIT {
             new HttpEntity<>(bearer(adminToken)),
             JsonNode.class);
     assertEquals(HttpStatus.OK, addMemberResp.getStatusCode());
+
+    // 6. Query read DAOs for users & customer groups
+    var usersList =
+        restTemplate.exchange(
+            base + "/admin/users",
+            HttpMethod.GET,
+            new HttpEntity<>(bearer(adminToken)),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, usersList.getStatusCode());
+    assertEquals(1, usersList.getBody().get("users").size());
+
+    var groupsList =
+        restTemplate.exchange(
+            base + "/admin/customer-groups",
+            HttpMethod.GET,
+            new HttpEntity<>(bearer(adminToken)),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, groupsList.getStatusCode());
+    assertEquals(1, groupsList.getBody().get("groups").size());
+
+    // 7. Short RS256 Reservation Authorization Lease (<= 15s) carries current eligibility & groups
+    var leaseResp =
+        restTemplate.exchange(
+            base + "/internal/authorization-leases",
+            HttpMethod.POST,
+            new HttpEntity<>(
+                Map.of(
+                    "userId", userId.toString(),
+                    "campaignId", UUID.randomUUID().toString(),
+                    "scope", "RESERVE"),
+                bearerJson(adminToken)),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, leaseResp.getStatusCode());
+    assertNotNull(leaseResp.getBody());
+    Instant issuedAt = Instant.parse(leaseResp.getBody().get("issuedAt").asText());
+    Instant expiresAt = Instant.parse(leaseResp.getBody().get("expiresAt").asText());
+    assertTrue(expiresAt.getEpochSecond() - issuedAt.getEpochSecond() <= 15L);
+    assertEquals(1, leaseResp.getBody().get("groupIds").size());
+    assertEquals(groupId, leaseResp.getBody().get("groupIds").get(0).asText());
 
     Long eligibilityVersion =
         jdbcTemplate.queryForObject(

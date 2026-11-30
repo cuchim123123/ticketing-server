@@ -46,26 +46,41 @@ CREATE TABLE customer_group_memberships (
 );
 
 CREATE TABLE refresh_sessions (
-    id         UUID PRIMARY KEY,
-    user_id    UUID NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
-    token_hash VARCHAR(128) NOT NULL UNIQUE,
-    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
-    revoked_at TIMESTAMP WITH TIME ZONE,
-    created_at TIMESTAMP WITH TIME ZONE NOT NULL
+    id                     UUID PRIMARY KEY,
+    user_id                UUID NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+    session_family_id      UUID NOT NULL,
+    replaced_by_session_id UUID,
+    token_hash             VARCHAR(128) NOT NULL UNIQUE,
+    expires_at             TIMESTAMP WITH TIME ZONE NOT NULL,
+    revoked_at             TIMESTAMP WITH TIME ZONE,
+    created_at             TIMESTAMP WITH TIME ZONE NOT NULL
 );
 
 CREATE TABLE outbox_events (
-    id                UUID PRIMARY KEY,
-    aggregate_id      UUID NOT NULL,
-    aggregate_version BIGINT NOT NULL,
-    event_type        VARCHAR(128) NOT NULL,
-    schema_version    INT NOT NULL,
-    payload           TEXT NOT NULL,
-    occurred_at       TIMESTAMP WITH TIME ZONE NOT NULL,
-    status            VARCHAR(32) NOT NULL CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED')),
-    attempt_count     INT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
-    next_attempt_at   TIMESTAMP WITH TIME ZONE NOT NULL,
-    published_at      TIMESTAMP WITH TIME ZONE
+    id                     UUID PRIMARY KEY,
+    aggregate_id           UUID NOT NULL,
+    aggregate_version      BIGINT NOT NULL,
+    event_type             VARCHAR(128) NOT NULL,
+    schema_version         INT NOT NULL,
+    payload                TEXT NOT NULL,
+    occurred_at            TIMESTAMP WITH TIME ZONE NOT NULL,
+    status                 VARCHAR(32) NOT NULL CHECK (status IN ('PENDING', 'PUBLISHED', 'FAILED')),
+    attempt_count          INT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    next_attempt_at        TIMESTAMP WITH TIME ZONE NOT NULL,
+    published_at           TIMESTAMP WITH TIME ZONE,
+    destination_type       VARCHAR(16) NOT NULL DEFAULT 'KAFKA',
+    topic_or_queue         VARCHAR(160) NOT NULL DEFAULT 'ticketing.identity.events.v1',
+    partition_or_group_key VARCHAR(160),
+    operation_id           UUID,
+    correlation_id         UUID
+);
+
+CREATE TABLE inbox_events (
+    message_id   UUID PRIMARY KEY,
+    producer     VARCHAR(64) NOT NULL,
+    operation_id UUID NOT NULL,
+    message_type VARCHAR(128) NOT NULL,
+    processed_at TIMESTAMP WITH TIME ZONE NOT NULL
 );
 
 INSERT INTO roles (id, code, name) VALUES
