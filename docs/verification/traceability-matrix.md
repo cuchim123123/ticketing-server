@@ -111,3 +111,22 @@ Every one of the 11 services under `services/` enforces automated build gates vi
   - Explicit service-local `TransactionRunner` (`SpringTransactionRunner`) in every relational service; zero `@Transactional` annotations in domain/application/JPA repositories.
   - Dedicated `*ReadPort` + `*ReadDao` queries without loading domain aggregates.
   - Strict acyclic module graph and role-based package/class naming.
+
+### Executed Final Multi-Service Verification Summary (JDK `21.0.13.1+2-LTS`)
+
+| Service | `clean verify` | Surefire | Failsafe | Spotless / Checkstyle / SpotBugs / ArchUnit |
+|---|---:|---:|---:|---|
+| `admission-service` | PASS (`0`) | 18 | 1 | 0 violations / 0 bugs / PASS |
+| `api-gateway` | PASS (`0`) | 16 | 1 | 0 violations / 0 bugs / PASS |
+| `booking-service` | PASS (`0`) | 16 | 1 | 0 violations / 0 bugs / PASS |
+| `event-catalog-service` | PASS (`0`) | 20 | 2 | 0 violations / 0 bugs / PASS |
+| `identity-service` | PASS (`0`) | 19 | 1 | 0 violations / 0 bugs / PASS |
+| `inventory-reservation-service` | PASS (`0`) | 25 | 3 | 0 violations / 0 bugs / PASS |
+| `payment-egress-gateway` | PASS (`0`) | 16 | 1 | 0 violations / 0 bugs / PASS |
+| `payment-integration-service` | PASS (`0`) | 20 | 2 | 0 violations / 0 bugs / PASS |
+| `read-projection-service` | PASS (`0`) | 17 | 1 | 0 violations / 0 bugs / PASS |
+| `sales-campaign-service` | PASS (`0`) | 18 | 2 | 0 violations / 0 bugs / PASS |
+| `ticketing-service` | PASS (`0`) | 16 | 1 | 0 violations / 0 bugs / PASS |
+| **Backend Total (11 Services)** | **11/11 PASS** | **201** | **16** | **217/217 PASS** |
+| **`ticketing-web` (React/TS)** | **PASS (`0`)** | **23 Vitest** | — | **ESLint 0 / `tsc --noEmit` 0 / `vite build` PASS** |
+| **Infra `V05` Compose Config** | **PASS (`0`)** | — | — | **All 7 local profiles valid** |
