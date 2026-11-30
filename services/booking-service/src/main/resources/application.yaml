@@ -1,0 +1,36 @@
+server:
+  port: ${SERVER_PORT:8087}
+  shutdown: graceful
+
+management:
+  server:
+    port: ${MANAGEMENT_PORT:9087}
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+spring:
+  application:
+    name: booking-service
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/booking_db}
+    username: ${SPRING_DATASOURCE_USERNAME:booking_app}
+    password: ${SPRING_DATASOURCE_PASSWORD:booking_local_pw}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+
+ticketing:
+  security:
+    issuer: ${TICKETING_JWT_ISSUER:ticketing-identity-service}
+    audience: ${TICKETING_JWT_AUDIENCE:ticketing-api}
+    public-key-pem: ${TICKETING_JWT_PUBLIC_KEY_PEM:}
+    jwks-uri: ${TICKETING_JWT_JWKS_URI:}

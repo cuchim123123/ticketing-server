@@ -1,0 +1,418 @@
+package ticketing.payment.modules.payment.infrastructure.providers;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import ticketing.payment.modules.payment.application.exceptions.WebhookVerificationException;
+import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderPort;
+import ticketing.payment.modules.payment.domain.valueobjects.PaymentProviderCapabilities;
+import ticketing.payment.modules.payment.domain.valueobjects.ProviderCode;
+import ticketing.payment.modules.payment.domain.valueobjects.ProviderOutcomeClassification;
+
+/**
+ * ADR-05 real Stripe card-only PaymentIntent adapter with two-step manual confirmation
+ * (confirm=false create -> durable bind -> server-side confirm), Payment Egress Gateway support,
+ * and raw-body Stripe-Signature HMAC-SHA256 verification. Strictly disabled unless
+ * STRIPE_SECRET_KEY is explicitly configured.
+ */
+public final class StripePaymentProviderAdapter implements PaymentProviderPort {
+  private static final ProviderCode CODE = ProviderCode.of("STRIPE");
+  private static final Duration TIMEOUT = Duration.ofSeconds(10);
+
+  private final String secretKey;
+  private final String webhookSigningSecret;
+  private final String apiBaseUrl;
+  private final String egressGatewayUrl;
+  private final long webhookToleranceSeconds;
+  private final boolean enabled;
+  private final HttpClient httpClient;
+  private final ObjectMapper objectMapper;
+
+  public StripePaymentProviderAdapter(
+      String secretKey,
+      String webhookSigningSecret,
+      String apiBaseUrl,
+      String egressGatewayUrl,
+      long webhookToleranceSeconds,
+      ObjectMapper objectMapper) {
+    this.secretKey = secretKey == null ? "" : secretKey.trim();
+    this.webhookSigningSecret = webhookSigningSecret == null ? "" : webhookSigningSecret.trim();
+    this.apiBaseUrl =
+        apiBaseUrl == null || apiBaseUrl.isBlank()
+            ? "https://api.stripe.com"
+            : stripTrailingSlash(apiBaseUrl.trim());
+    this.egressGatewayUrl =
+        egressGatewayUrl == null || egressGatewayUrl.isBlank()
+            ? ""
+            : stripTrailingSlash(egressGatewayUrl.trim());
+    this.webhookToleranceSeconds = webhookToleranceSeconds > 0 ? webhookToleranceSeconds : 300L;
+    this.enabled = !this.secretKey.isBlank();
+    this.httpClient =
+        HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
+    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+  }
+
+  @Override
+  public PaymentProviderCapabilities capabilities() {
+    return new PaymentProviderCapabilities(
+        CODE,
+        "Stripe (Card PaymentIntents)",
+        enabled,
+        Set.of("USD", "VND", "EUR", "GBP", "SGD"),
+        true,
+        true,
+        true,
+        true,
+        true);
+  }
+
+  @Override
+  public ProviderInitiationOutcome initiateCharge(ProviderInitiationRequest request) {
+    ensureEnabled();
+    String form =
+        "amount="
+            + request.amount().amountMinorUnits()
+            + "&currency="
+            + encode(request.amount().currency().toLowerCase(Locale.ROOT))
+            + "&confirm=false"
+            + "&payment_method_types[]="
+            + encode("card")
+            + "&metadata[booking_id]="
+            + encode(request.bookingId().toString())
+            + "&metadata[attempt_id]="
+            + encode(request.attemptId().toString());
+    try {
+      HttpResponse<String> resp =
+          sendStripePost("/v1/payment_intents", form, request.idempotencyKey());
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode json = objectMapper.readTree(resp.body());
+        String intentId = json.path("id").asText(null);
+        String status = json.path("status").asText("");
+        return new ProviderInitiationOutcome(
+            classifyPaymentIntentStatus(status), intentId, null, status);
+      }
+      if (resp.statusCode() == 400 || resp.statusCode() == 402) {
+        return new ProviderInitiationOutcome(
+            ProviderOutcomeClassification.DEFINITIVELY_FAILED,
+            null,
+            null,
+            "STRIPE_HTTP_" + resp.statusCode());
+      }
+      return new ProviderInitiationOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          null,
+          null,
+          "STRIPE_HTTP_" + resp.statusCode());
+    } catch (IOException | InterruptedException ex) {
+      if (ex instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return new ProviderInitiationOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, null, "STRIPE_TRANSPORT_ERROR");
+    }
+  }
+
+  @Override
+  public ProviderStatusOutcome confirmCharge(
+      String providerReference, String confirmIdempotencyKey) {
+    ensureEnabled();
+    if (providerReference == null || providerReference.isBlank()) {
+      return new ProviderStatusOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
+    }
+    try {
+      HttpResponse<String> resp =
+          sendStripePost(
+              "/v1/payment_intents/" + encode(providerReference) + "/confirm",
+              "payment_method=pm_card_visa",
+              confirmIdempotencyKey);
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode json = objectMapper.readTree(resp.body());
+        String status = json.path("status").asText("");
+        return new ProviderStatusOutcome(
+            classifyPaymentIntentStatus(status), json.path("id").asText(providerReference), status);
+      }
+      if (resp.statusCode() == 402) {
+        return new ProviderStatusOutcome(
+            ProviderOutcomeClassification.DEFINITIVELY_FAILED,
+            providerReference,
+            "STRIPE_CARD_DECLINED");
+      }
+      return new ProviderStatusOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          providerReference,
+          "STRIPE_HTTP_" + resp.statusCode());
+    } catch (IOException | InterruptedException ex) {
+      if (ex instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return new ProviderStatusOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          providerReference,
+          "STRIPE_TRANSPORT_ERROR");
+    }
+  }
+
+  @Override
+  public ProviderStatusOutcome queryStatus(String providerReference, String idempotencyKey) {
+    ensureEnabled();
+    if (providerReference == null || providerReference.isBlank()) {
+      return new ProviderStatusOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
+    }
+    try {
+      HttpResponse<String> resp = sendStripeGet("/v1/payment_intents/" + encode(providerReference));
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode json = objectMapper.readTree(resp.body());
+        String status = json.path("status").asText("");
+        return new ProviderStatusOutcome(
+            classifyPaymentIntentStatus(status), json.path("id").asText(providerReference), status);
+      }
+      // CV-08/18/19: 404 or 5xx MUST classify as UNKNOWN_OR_NOT_FOUND, NEVER definitively failed!
+      return new ProviderStatusOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          providerReference,
+          "STRIPE_HTTP_" + resp.statusCode());
+    } catch (IOException | InterruptedException ex) {
+      if (ex instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return new ProviderStatusOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          providerReference,
+          "STRIPE_TRANSPORT_ERROR");
+    }
+  }
+
+  @Override
+  public ProviderCancelOutcome cancelCharge(String providerReference, String idempotencyKey) {
+    ensureEnabled();
+    if (providerReference == null || providerReference.isBlank()) {
+      return new ProviderCancelOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
+    }
+    try {
+      HttpResponse<String> resp =
+          sendStripePost(
+              "/v1/payment_intents/" + encode(providerReference) + "/cancel", "", idempotencyKey);
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode json = objectMapper.readTree(resp.body());
+        String status = json.path("status").asText("");
+        return new ProviderCancelOutcome(
+            classifyPaymentIntentStatus(status), json.path("id").asText(providerReference), status);
+      }
+      return new ProviderCancelOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          providerReference,
+          "STRIPE_HTTP_" + resp.statusCode());
+    } catch (IOException | InterruptedException ex) {
+      if (ex instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return new ProviderCancelOutcome(
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          providerReference,
+          "STRIPE_TRANSPORT_ERROR");
+    }
+  }
+
+  @Override
+  public ProviderRefundOutcome refundCharge(ProviderRefundRequest request) {
+    ensureEnabled();
+    String form =
+        "payment_intent="
+            + encode(request.providerReference())
+            + "&amount="
+            + request.amount().amountMinorUnits();
+    try {
+      HttpResponse<String> resp = sendStripePost("/v1/refunds", form, request.idempotencyKey());
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode json = objectMapper.readTree(resp.body());
+        String status = json.path("status").asText("");
+        String refundRef = json.path("id").asText(null);
+        boolean confirmed = "succeeded".equalsIgnoreCase(status);
+        boolean pending = "pending".equalsIgnoreCase(status);
+        return new ProviderRefundOutcome(confirmed, pending, refundRef, status);
+      }
+      return new ProviderRefundOutcome(false, true, null, "STRIPE_HTTP_" + resp.statusCode());
+    } catch (IOException | InterruptedException ex) {
+      if (ex instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return new ProviderRefundOutcome(false, true, null, "STRIPE_TRANSPORT_ERROR");
+    }
+  }
+
+  @Override
+  public VerifiedWebhookEvent verifyAndParseWebhook(
+      String rawBody, Map<String, String> headers, Instant receivedAt) {
+    if (webhookSigningSecret.isBlank()) {
+      throw new WebhookVerificationException("Stripe webhook signing secret is not configured");
+    }
+    String sigHeader = findHeaderIgnoreCase(headers, "Stripe-Signature");
+    if (sigHeader == null || sigHeader.isBlank()) {
+      throw new WebhookVerificationException("Missing Stripe-Signature header");
+    }
+    long timestamp = -1L;
+    String v1Hex = null;
+    for (String part : sigHeader.split(",")) {
+      String trimmed = part.trim();
+      if (trimmed.startsWith("t=")) {
+        try {
+          timestamp = Long.parseLong(trimmed.substring(2));
+        } catch (NumberFormatException ex) {
+          throw new WebhookVerificationException("Invalid Stripe-Signature timestamp");
+        }
+      } else if (trimmed.startsWith("v1=")) {
+        v1Hex = trimmed.substring(3);
+      }
+    }
+    if (timestamp <= 0 || v1Hex == null || v1Hex.isBlank()) {
+      throw new WebhookVerificationException("Malformed Stripe-Signature header");
+    }
+    long skew = Math.abs(receivedAt.getEpochSecond() - timestamp);
+    if (skew > webhookToleranceSeconds) {
+      throw new WebhookVerificationException("Stripe webhook timestamp outside replay tolerance");
+    }
+    String signedPayload = timestamp + "." + rawBody;
+    String expectedHex = computeHmacSha256Hex(webhookSigningSecret, signedPayload);
+    if (!MessageDigest.isEqual(
+        expectedHex.getBytes(StandardCharsets.UTF_8),
+        v1Hex.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8))) {
+      throw new WebhookVerificationException("Invalid Stripe webhook HMAC signature");
+    }
+    try {
+      JsonNode root = objectMapper.readTree(rawBody);
+      String eventId = root.path("id").asText("");
+      String type = root.path("type").asText("");
+      JsonNode obj = root.path("data").path("object");
+      String intentId = obj.path("id").asText(null);
+      String attemptRaw = obj.path("metadata").path("attempt_id").asText("");
+      if (eventId.isBlank() || attemptRaw.isBlank()) {
+        throw new WebhookVerificationException("Webhook missing event id or metadata.attempt_id");
+      }
+      ProviderOutcomeClassification classification =
+          switch (type) {
+            case "payment_intent.succeeded" -> ProviderOutcomeClassification.CONFIRMED_COLLECTED;
+            case "payment_intent.canceled" -> ProviderOutcomeClassification.DEFINITIVELY_CANCELLED;
+            case "payment_intent.payment_failed" ->
+                ProviderOutcomeClassification.DEFINITIVELY_FAILED;
+            default -> ProviderOutcomeClassification.PENDING;
+          };
+      return new VerifiedWebhookEvent(
+          eventId, UUID.fromString(attemptRaw), intentId, classification, type);
+    } catch (WebhookVerificationException ex) {
+      throw ex;
+    } catch (JsonProcessingException | IllegalArgumentException ex) {
+      throw new WebhookVerificationException("Failed to parse Stripe webhook payload");
+    }
+  }
+
+  private HttpResponse<String> sendStripePost(String path, String formBody, String idempotencyKey)
+      throws IOException, InterruptedException {
+    HttpRequest.Builder req =
+        HttpRequest.newBuilder(resolveUri(path))
+            .timeout(TIMEOUT)
+            .header("Authorization", "Bearer " + secretKey)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .POST(HttpRequest.BodyPublishers.ofString(formBody, StandardCharsets.UTF_8));
+    if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+      req.header("Idempotency-Key", idempotencyKey);
+    }
+    if (!egressGatewayUrl.isBlank()) {
+      req.header("X-Egress-Target-Host", URI.create(apiBaseUrl).getHost());
+    }
+    return httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+  }
+
+  private HttpResponse<String> sendStripeGet(String path) throws IOException, InterruptedException {
+    HttpRequest.Builder req =
+        HttpRequest.newBuilder(resolveUri(path))
+            .timeout(TIMEOUT)
+            .header("Authorization", "Bearer " + secretKey)
+            .GET();
+    if (!egressGatewayUrl.isBlank()) {
+      req.header("X-Egress-Target-Host", URI.create(apiBaseUrl).getHost());
+    }
+    return httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+  }
+
+  private URI resolveUri(String path) {
+    if (!egressGatewayUrl.isBlank()) {
+      return URI.create(egressGatewayUrl + "/egress/forward" + path);
+    }
+    return URI.create(apiBaseUrl + path);
+  }
+
+  private void ensureEnabled() {
+    if (!enabled) {
+      throw new IllegalStateException(
+          "Stripe provider is disabled because STRIPE_SECRET_KEY is not configured");
+    }
+  }
+
+  private static ProviderOutcomeClassification classifyPaymentIntentStatus(String status) {
+    if (status == null) {
+      return ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND;
+    }
+    return switch (status.toLowerCase(Locale.ROOT)) {
+      case "succeeded" -> ProviderOutcomeClassification.CONFIRMED_COLLECTED;
+      case "canceled" -> ProviderOutcomeClassification.DEFINITIVELY_CANCELLED;
+      case "requires_payment_method", "requires_confirmation", "requires_action", "processing" ->
+          ProviderOutcomeClassification.PENDING;
+      default -> ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND;
+    };
+  }
+
+  private static String findHeaderIgnoreCase(Map<String, String> headers, String name) {
+    if (headers == null) {
+      return null;
+    }
+    for (Map.Entry<String, String> entry : headers.entrySet()) {
+      if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name)) {
+        return entry.getValue();
+      }
+    }
+    return null;
+  }
+
+  public static String computeHmacSha256Hex(String secret, String message) {
+    try {
+      Mac mac = Mac.getInstance("HmacSHA256");
+      mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+      return HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+    } catch (GeneralSecurityException ex) {
+      throw new IllegalStateException("HMAC-SHA256 failure", ex);
+    }
+  }
+
+  private static String encode(String value) {
+    return URLEncoder.encode(value, StandardCharsets.UTF_8);
+  }
+
+  private static String stripTrailingSlash(String raw) {
+    return raw.endsWith("/") ? raw.substring(0, raw.length() - 1) : raw;
+  }
+}

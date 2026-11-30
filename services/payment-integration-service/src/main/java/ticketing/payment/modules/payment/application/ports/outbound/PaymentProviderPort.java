@@ -12,6 +12,11 @@ public interface PaymentProviderPort {
 
   ProviderInitiationOutcome initiateCharge(ProviderInitiationRequest request);
 
+  default ProviderStatusOutcome confirmCharge(
+      String providerReference, String confirmIdempotencyKey) {
+    return queryStatus(providerReference, confirmIdempotencyKey);
+  }
+
   ProviderStatusOutcome queryStatus(String providerReference, String idempotencyKey);
 
   ProviderCancelOutcome cancelCharge(String providerReference, String idempotencyKey);

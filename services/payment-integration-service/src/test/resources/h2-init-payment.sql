@@ -90,3 +90,26 @@ CREATE TABLE inbox_events (
     message_type VARCHAR(128) NOT NULL,
     processed_at TIMESTAMP WITH TIME ZONE NOT NULL
 );
+
+CREATE TABLE refund_operations (
+    id                        UUID PRIMARY KEY,
+    payment_session_id        UUID NOT NULL REFERENCES payment_sessions (id) ON DELETE RESTRICT,
+    booking_id                UUID NOT NULL,
+    provider_code             VARCHAR(32) NOT NULL,
+    amount_minor_units        BIGINT NOT NULL CHECK (amount_minor_units > 0),
+    currency                  VARCHAR(3) NOT NULL,
+    idempotency_key           VARCHAR(128) NOT NULL UNIQUE,
+    provider_refund_reference VARCHAR(256),
+    status                    VARCHAR(24) NOT NULL CHECK (status IN ('REQUESTED', 'PENDING', 'CONFIRMED', 'FAILED')),
+    reason                    VARCHAR(256) NOT NULL,
+    created_at                TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at                TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE TABLE release_authorizations (
+    id                 UUID PRIMARY KEY,
+    booking_id         UUID NOT NULL UNIQUE,
+    payment_session_id UUID,
+    reason             VARCHAR(160) NOT NULL,
+    authorized_at      TIMESTAMP WITH TIME ZONE NOT NULL
+);

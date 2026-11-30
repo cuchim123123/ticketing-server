@@ -54,3 +54,10 @@ ticketing:
     audience: ${JWT_AUDIENCE:ticketing-api}
     public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
     jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}
+  payment:
+    stripe:
+      secret-key: ${STRIPE_SECRET_KEY:}
+      webhook-signing-secret: ${STRIPE_WEBHOOK_SECRET:}
+      api-base-url: ${STRIPE_API_BASE_URL:https://api.stripe.com}
+      egress-gateway-url: ${PAYMENT_EGRESS_URL:}
+      webhook-tolerance-seconds: ${STRIPE_WEBHOOK_TOLERANCE_SECONDS:300}

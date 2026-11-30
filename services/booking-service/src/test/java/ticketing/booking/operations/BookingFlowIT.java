@@ -1,0 +1,318 @@
+package ticketing.booking.operations;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import ticketing.booking.bootstrap.BookingApplication;
+import ticketing.booking.modules.booking.application.models.BookingOutboxSummary;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+
+@SpringBootTest(
+    classes = BookingApplication.class,
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {
+      "server.address=127.0.0.1",
+      "management.server.address=127.0.0.1",
+      "management.server.port=0",
+      "spring.datasource.url=jdbc:h2:mem:booking_it;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;INIT=RUNSCRIPT FROM 'classpath:h2-init-booking.sql'",
+      "spring.datasource.driver-class-name=org.h2.Driver",
+      "spring.datasource.username=sa",
+      "spring.datasource.password=",
+      "spring.flyway.enabled=false",
+      "spring.jpa.hibernate.ddl-auto=validate",
+      "ticketing.security.issuer=ticketing-identity-service",
+      "ticketing.security.audience=ticketing-api"
+    })
+@AutoConfigureObservability
+final class BookingFlowIT {
+  private static final KeyPair TEST_KEY_PAIR = generateRsaKeyPair();
+
+  @DynamicPropertySource
+  static void registerPublicKey(DynamicPropertyRegistry registry) {
+    String pem =
+        "-----BEGIN PUBLIC KEY-----\n"
+            + Base64.getEncoder().encodeToString(TEST_KEY_PAIR.getPublic().getEncoded())
+            + "\n-----END PUBLIC KEY-----";
+    registry.add("ticketing.security.public-key-pem", () -> pem);
+  }
+
+  @Autowired private TestRestTemplate restTemplate;
+  @Autowired private ObjectMapper objectMapper;
+  @Autowired private BookingMessagingPort messagingPort;
+
+  @Test
+  void enforcesBookingSagaSafeReleaseLateCollectionWithdrawalCv25AndNoShowPolicyCv21Cv22()
+      throws Exception {
+    UUID customerId = UUID.randomUUID();
+    UUID otherCustomer = UUID.randomUUID();
+    UUID perfId = UUID.randomUUID();
+    String customerToken = signToken(customerId, List.of("CUSTOMER"));
+    String otherToken = signToken(otherCustomer, List.of("CUSTOMER"));
+    String serviceToken = signToken(UUID.randomUUID(), List.of("INTERNAL_SERVICE"));
+
+    // 1. Happy Path + CV-22 No-Show Non-Refundable!
+    UUID b1 = materializeBooking(customerId, perfId, serviceToken);
+    ResponseEntity<JsonNode> checkout =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + b1 + "/checkout",
+            HttpMethod.POST,
+            jsonEntity(Map.of("paymentSessionId", UUID.randomUUID().toString()), customerToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, checkout.getStatusCode());
+    assertEquals("CHECKOUT_OPEN", checkout.getBody().get("bookingStatus").asText());
+
+    // Other customer cannot view booking
+    ResponseEntity<String> forbidden =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + b1, HttpMethod.GET, authHeaders(otherToken), String.class);
+    assertEquals(HttpStatus.FORBIDDEN, forbidden.getStatusCode());
+
+    // Verified payment COLLECTED -> CONFIRMED + CommitReservation + IssueTickets + FinalizeGuard
+    ResponseEntity<JsonNode> collected =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b1 + "/payment-outcome",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of("messageId", UUID.randomUUID(), "outcomeType", "COLLECTED"), serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, collected.getStatusCode());
+    assertEquals("CONFIRMED", collected.getBody().get("bookingStatus").asText());
+
+    // Ticketing verifies AVAILABLE before check-in close K
+    ResponseEntity<JsonNode> avail =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b1 + "/entitlement-result",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "messageId", UUID.randomUUID(),
+                    "resultType", "AVAILABLE",
+                    "availableVerifiedAt", Instant.now().toString()),
+                serviceToken),
+            JsonNode.class);
+    assertEquals("AVAILABLE", avail.getBody().get("fulfillmentStatus").asText());
+
+    // CV-22: No-show refund MUST be rejected once tickets were verified AVAILABLE before K!
+    ResponseEntity<JsonNode> noShowDenied =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b1 + "/entitlement-result",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "messageId", UUID.randomUUID(), "resultType", "UNAVAILABLE_AT_CHECKIN_CLOSE"),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.CONFLICT, noShowDenied.getStatusCode());
+    assertEquals("NO_SHOW_NON_REFUNDABLE", noShowDenied.getBody().get("errorCode").asText());
+
+    // 2. CV-21: Confirmed booking WITHOUT usable entitlement before K gets exceptional full refund!
+    UUID b2 = materializeBooking(customerId, perfId, serviceToken);
+    restTemplate.exchange(
+        "/api/v1/internal/bookings/" + b2 + "/payment-outcome",
+        HttpMethod.POST,
+        jsonEntity(
+            Map.of("messageId", UUID.randomUUID(), "outcomeType", "COLLECTED"), serviceToken),
+        JsonNode.class);
+    ResponseEntity<JsonNode> cv21 =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b2 + "/entitlement-result",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "messageId", UUID.randomUUID(), "resultType", "UNAVAILABLE_AT_CHECKIN_CLOSE"),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, cv21.getStatusCode());
+    assertEquals("REFUND_PENDING", cv21.getBody().get("bookingStatus").asText());
+    assertTrue(
+        messagingPort.listOutboxEventsForBooking(b2).stream()
+            .anyMatch(e -> "RequestFullRefund".equals(e.eventType())));
+
+    // 3. CV-25: Unpaid withdrawal precedes late verified payment collection -> honors cancellation!
+    UUID b3 = materializeBooking(customerId, perfId, serviceToken);
+    ResponseEntity<JsonNode> withdraw =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + b3 + "/withdraw",
+            HttpMethod.POST,
+            jsonEntity(Map.of("reason", "CHANGED_MIND"), customerToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.ACCEPTED, withdraw.getStatusCode());
+    assertTrue(withdraw.getBody().get("waitingForReleaseAuthorization").asBoolean());
+
+    // Late verified collection wins during withdrawal -> MUST honor eligible withdrawal as
+    // cancellation!
+    ResponseEntity<JsonNode> lateCollect =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b3 + "/payment-outcome",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of("messageId", UUID.randomUUID(), "outcomeType", "COLLECTED"), serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, lateCollect.getStatusCode());
+    assertEquals("CANCELLATION_PENDING", lateCollect.getBody().get("bookingStatus").asText());
+    assertTrue(lateCollect.getBody().get("honoredPriorWithdrawalIntent").asBoolean());
+    List<BookingOutboxSummary> b3Outbox = messagingPort.listOutboxEventsForBooking(b3);
+    assertTrue(b3Outbox.stream().anyMatch(e -> "BlockBookingEntitlement".equals(e.eventType())));
+
+    // Ticketing confirms BLOCKED -> triggers RequestFullRefund -> RefundSettled -> REFUNDED
+    restTemplate.exchange(
+        "/api/v1/internal/bookings/" + b3 + "/entitlement-result",
+        HttpMethod.POST,
+        jsonEntity(Map.of("messageId", UUID.randomUUID(), "resultType", "BLOCKED"), serviceToken),
+        JsonNode.class);
+    ResponseEntity<JsonNode> settled =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b3 + "/refund-settled",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of("messageId", UUID.randomUUID(), "providerRefundReference", "re_test_123"),
+                serviceToken),
+            JsonNode.class);
+    assertEquals("REFUNDED", settled.getBody().get("bookingStatus").asText());
+
+    // 4. CV-07/23: Release WITHOUT ReleaseAuthorizationId MUST fail; WITH ReleaseAuthorizationId
+    // succeeds!
+    UUID b4 = materializeBooking(customerId, perfId, serviceToken);
+    ResponseEntity<JsonNode> unsafeRelease =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b4 + "/payment-outcome",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of("messageId", UUID.randomUUID(), "outcomeType", "RELEASE_AUTHORIZED"),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.BAD_REQUEST, unsafeRelease.getStatusCode());
+    assertEquals(
+        "RELEASE_AUTHORIZATION_REQUIRED", unsafeRelease.getBody().get("errorCode").asText());
+
+    ResponseEntity<JsonNode> safeRelease =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b4 + "/payment-outcome",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "messageId", UUID.randomUUID(),
+                    "outcomeType", "RELEASE_AUTHORIZED",
+                    "releaseAuthorizationId", UUID.randomUUID().toString()),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, safeRelease.getStatusCode());
+    assertEquals("UNPAID_CLOSED", safeRelease.getBody().get("bookingStatus").asText());
+
+    // 5. CV-08/18/19: Quarantined outcome preserves hold without releasing!
+    UUID b5 = materializeBooking(customerId, perfId, serviceToken);
+    ResponseEntity<JsonNode> quarantined =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + b5 + "/payment-outcome",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of("messageId", UUID.randomUUID(), "outcomeType", "QUARANTINED"), serviceToken),
+            JsonNode.class);
+    assertEquals("QUARANTINED", quarantined.getBody().get("bookingStatus").asText());
+    assertFalse(
+        messagingPort.listOutboxEventsForBooking(b5).stream()
+            .anyMatch(e -> "ReleaseReservation".equals(e.eventType())));
+
+    // 6. Customer booking list DAO returns all 5 bookings
+    ResponseEntity<JsonNode> listResp =
+        restTemplate.exchange(
+            "/api/v1/bookings", HttpMethod.GET, authHeaders(customerToken), JsonNode.class);
+    assertEquals(HttpStatus.OK, listResp.getStatusCode());
+    assertEquals(5, listResp.getBody().get("bookings").size());
+  }
+
+  private UUID materializeBooking(UUID customerId, UUID perfId, String serviceToken) {
+    Instant now = Instant.now();
+    ResponseEntity<JsonNode> resp =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/materialize",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.ofEntries(
+                    Map.entry("messageId", UUID.randomUUID().toString()),
+                    Map.entry("reservationId", UUID.randomUUID().toString()),
+                    Map.entry("customerId", customerId.toString()),
+                    Map.entry("eventId", UUID.randomUUID().toString()),
+                    Map.entry("performanceId", perfId.toString()),
+                    Map.entry("campaignId", UUID.randomUUID().toString()),
+                    Map.entry("offerId", UUID.randomUUID().toString()),
+                    Map.entry("categoryId", UUID.randomUUID().toString()),
+                    Map.entry("quantity", 2),
+                    Map.entry("unitPriceMinor", 750_000L),
+                    Map.entry("currency", "VND"),
+                    Map.entry("checkoutDeadline", now.plusSeconds(600L).toString()),
+                    Map.entry("cancellationEnabled", true),
+                    Map.entry("cancellationDeadline", now.plusSeconds(3600L).toString()),
+                    Map.entry("checkInClosesAt", now.plusSeconds(7200L).toString())),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.CREATED, resp.getStatusCode());
+    return UUID.fromString(resp.getBody().get("bookingId").asText());
+  }
+
+  private HttpEntity<Void> authHeaders(String token) {
+    HttpHeaders h = new HttpHeaders();
+    h.setBearerAuth(token);
+    return new HttpEntity<>(h);
+  }
+
+  private HttpEntity<Map<String, Object>> jsonEntity(Map<String, Object> body, String token) {
+    HttpHeaders h = new HttpHeaders();
+    h.setContentType(MediaType.APPLICATION_JSON);
+    h.setBearerAuth(token);
+    return new HttpEntity<>(body, h);
+  }
+
+  private String signToken(UUID userId, List<String> roles) throws Exception {
+    Base64.Encoder enc = Base64.getUrlEncoder().withoutPadding();
+    String header =
+        enc.encodeToString("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+    Map<String, Object> claims = new LinkedHashMap<>();
+    claims.put("iss", "ticketing-identity-service");
+    claims.put("aud", "ticketing-api");
+    claims.put("sub", userId.toString());
+    claims.put("roles", roles);
+    claims.put("exp", Instant.now().plusSeconds(600).getEpochSecond());
+    String payload = enc.encodeToString(objectMapper.writeValueAsBytes(claims));
+    Signature sig = Signature.getInstance("SHA256withRSA");
+    sig.initSign(TEST_KEY_PAIR.getPrivate());
+    sig.update((header + "." + payload).getBytes(StandardCharsets.US_ASCII));
+    return header + "." + payload + "." + enc.encodeToString(sig.sign());
+  }
+
+  private static KeyPair generateRsaKeyPair() {
+    try {
+      KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+      gen.initialize(2048);
+      return gen.generateKeyPair();
+    } catch (Exception ex) {
+      throw new IllegalStateException(ex);
+    }
+  }
+}

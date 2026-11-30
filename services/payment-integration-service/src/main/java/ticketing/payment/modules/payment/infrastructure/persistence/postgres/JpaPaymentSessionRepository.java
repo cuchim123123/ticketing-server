@@ -9,6 +9,7 @@ import java.util.UUID;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
 import ticketing.payment.modules.payment.domain.aggregates.PaymentSession;
 import ticketing.payment.modules.payment.domain.entities.PaymentAttempt;
+import ticketing.payment.modules.payment.domain.entities.RefundOperation;
 import ticketing.payment.modules.payment.domain.valueobjects.AttemptStatus;
 import ticketing.payment.modules.payment.domain.valueobjects.CollectionStatus;
 import ticketing.payment.modules.payment.domain.valueobjects.InitiationGateStatus;
@@ -17,6 +18,9 @@ import ticketing.payment.modules.payment.domain.valueobjects.PaymentClosureTombs
 import ticketing.payment.modules.payment.domain.valueobjects.PaymentMoney;
 import ticketing.payment.modules.payment.domain.valueobjects.PaymentSessionId;
 import ticketing.payment.modules.payment.domain.valueobjects.ProviderCode;
+import ticketing.payment.modules.payment.domain.valueobjects.RefundOperationId;
+import ticketing.payment.modules.payment.domain.valueobjects.RefundStatus;
+import ticketing.payment.modules.payment.domain.valueobjects.ReleaseAuthorization;
 
 public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   private final SpringDataPaymentSessionRepository sessionRepository;
@@ -24,6 +28,8 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   private final SpringDataClosureTombstoneRepository tombstoneRepository;
   private final SpringDataWebhookInboxRepository webhookInboxRepository;
   private final SpringDataPaymentQuarantineRepository quarantineRepository;
+  private final SpringDataRefundOperationRepository refundRepository;
+  private final SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository;
   private final Clock clock;
 
   public JpaPaymentSessionRepository(
@@ -32,6 +38,8 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
       SpringDataClosureTombstoneRepository tombstoneRepository,
       SpringDataWebhookInboxRepository webhookInboxRepository,
       SpringDataPaymentQuarantineRepository quarantineRepository,
+      SpringDataRefundOperationRepository refundRepository,
+      SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository,
       Clock clock) {
     this.sessionRepository = Objects.requireNonNull(sessionRepository, "sessionRepository");
     this.attemptRepository = Objects.requireNonNull(attemptRepository, "attemptRepository");
@@ -40,6 +48,9 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
         Objects.requireNonNull(webhookInboxRepository, "webhookInboxRepository");
     this.quarantineRepository =
         Objects.requireNonNull(quarantineRepository, "quarantineRepository");
+    this.refundRepository = Objects.requireNonNull(refundRepository, "refundRepository");
+    this.releaseAuthorizationRepository =
+        Objects.requireNonNull(releaseAuthorizationRepository, "releaseAuthorizationRepository");
     this.clock = Objects.requireNonNull(clock, "clock");
   }
 
@@ -175,6 +186,92 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             "OPEN",
             clock.instant(),
             null));
+  }
+
+  @Override
+  public Optional<RefundOperation> findRefundByIdempotencyKey(String idempotencyKey) {
+    return refundRepository.findByIdempotencyKey(idempotencyKey).map(this::toRefundDomain);
+  }
+
+  @Override
+  public List<RefundOperation> findRefundsBySessionId(UUID paymentSessionId) {
+    return refundRepository.findByPaymentSessionId(paymentSessionId).stream()
+        .map(this::toRefundDomain)
+        .toList();
+  }
+
+  @Override
+  public RefundOperation saveRefund(UUID paymentSessionId, UUID bookingId, RefundOperation refund) {
+    RefundOperationJpaEntity existing = refundRepository.findById(refund.id().value()).orElse(null);
+    RefundOperationJpaEntity saved;
+    if (existing == null) {
+      saved =
+          refundRepository.saveAndFlush(
+              new RefundOperationJpaEntity(
+                  refund.id().value(),
+                  paymentSessionId,
+                  bookingId,
+                  refund.providerCode().value(),
+                  refund.amount().amountMinorUnits(),
+                  refund.amount().currency(),
+                  refund.idempotencyKey(),
+                  refund.providerRefundReference(),
+                  refund.status().name(),
+                  refund.reason(),
+                  refund.createdAt(),
+                  refund.updatedAt()));
+    } else {
+      existing.setProviderRefundReference(refund.providerRefundReference());
+      existing.setStatus(refund.status().name());
+      existing.setUpdatedAt(refund.updatedAt());
+      saved = refundRepository.saveAndFlush(existing);
+    }
+    return toRefundDomain(saved);
+  }
+
+  @Override
+  public Optional<ReleaseAuthorization> findReleaseAuthorizationByBookingId(UUID bookingId) {
+    return releaseAuthorizationRepository
+        .findByBookingId(bookingId)
+        .map(
+            row ->
+                new ReleaseAuthorization(
+                    row.getId(),
+                    row.getBookingId(),
+                    row.getPaymentSessionId(),
+                    row.getReason(),
+                    row.getAuthorizedAt()));
+  }
+
+  @Override
+  public ReleaseAuthorization saveReleaseAuthorization(ReleaseAuthorization authorization) {
+    ReleaseAuthorizationJpaEntity saved =
+        releaseAuthorizationRepository.saveAndFlush(
+            new ReleaseAuthorizationJpaEntity(
+                authorization.id(),
+                authorization.bookingId(),
+                authorization.paymentSessionId(),
+                authorization.reason(),
+                authorization.authorizedAt()));
+    return new ReleaseAuthorization(
+        saved.getId(),
+        saved.getBookingId(),
+        saved.getPaymentSessionId(),
+        saved.getReason(),
+        saved.getAuthorizedAt());
+  }
+
+  private RefundOperation toRefundDomain(RefundOperationJpaEntity row) {
+    return RefundOperation.reconstitute(
+        new RefundOperationId(row.getId()),
+        ProviderCode.of(row.getProviderCode()),
+        new PaymentMoney(row.getAmountMinorUnits(), row.getCurrency()),
+        row.getReason(),
+        RefundStatus.valueOf(row.getStatus()),
+        row.getProviderRefundReference(),
+        row.getIdempotencyKey(),
+        row.getCreatedAt(),
+        row.getUpdatedAt());
   }
 
   private PaymentSession hydrate(PaymentSessionJpaEntity entity) {

@@ -1,0 +1,58 @@
+openapi: 3.1.0
+info:
+  title: Ticketing Booking & Checkout Saga Service API
+  version: 1.0.0
+  description: Authoritative Booking lifecycle, frozen commercial terms, checkout, unpaid withdrawal, cancellation, and refund orchestration.
+paths:
+  /api/v1/bookings:
+    get:
+      summary: List authenticated customer bookings
+      responses:
+        '200': { description: Customer booking summaries }
+  /api/v1/bookings/{bookingId}:
+    get:
+      summary: Get booking detail, frozen terms, cancellation intent, and timeline
+      responses:
+        '200': { description: Booking detail }
+        '403': { description: Forbidden }
+        '404': { description: Not found }
+  /api/v1/bookings/{bookingId}/checkout:
+    post:
+      summary: Start checkout for a prepared booking before checkout deadline
+      responses:
+        '200': { description: Checkout opened }
+  /api/v1/bookings/{bookingId}/withdraw:
+    post:
+      summary: Withdraw an unpaid booking and request payment gate closure before safe release
+      responses:
+        '202': { description: Withdrawal intent recorded; awaiting ReleaseAuthorization }
+  /api/v1/bookings/{bookingId}/cancel:
+    post:
+      summary: Request ordinary cancellation of a confirmed booking before cancellation deadline
+      responses:
+        '202': { description: BlockBookingEntitlement dispatched to Ticketing }
+  /api/v1/internal/bookings/materialize:
+    post:
+      summary: Internal inbox-deduplicated booking materialization from ReservationHeld
+      responses:
+        '201': { description: Booking materialized }
+  /api/v1/internal/bookings/{bookingId}/payment-outcome:
+    post:
+      summary: Internal authoritative payment outcome handler (COLLECTED, RELEASE_AUTHORIZED, QUARANTINED)
+      responses:
+        '200': { description: Outcome applied }
+  /api/v1/internal/bookings/{bookingId}/entitlement-result:
+    post:
+      summary: Internal Ticketing entitlement result handler (AVAILABLE, BLOCKED, UNAVAILABLE_AT_CHECKIN_CLOSE)
+      responses:
+        '200': { description: Entitlement result applied }
+  /api/v1/internal/bookings/organizer-cancellation:
+    post:
+      summary: Internal organizer performance cancellation bulk handler (CV-15)
+      responses:
+        '200': { description: Affected bookings updated }
+  /api/v1/internal/bookings/{bookingId}/refund-settled:
+    post:
+      summary: Internal refund settlement confirmation handler
+      responses:
+        '200': { description: Refund settled }

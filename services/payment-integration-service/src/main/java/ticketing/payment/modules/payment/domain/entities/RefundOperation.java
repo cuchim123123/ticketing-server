@@ -14,10 +14,11 @@ public final class RefundOperation {
   private final ProviderCode providerCode;
   private final PaymentMoney amount;
   private final String reason;
-  private final RefundStatus status;
+  private RefundStatus status;
+  private String providerRefundReference;
   private final String idempotencyKey;
   private final Instant createdAt;
-  private final Instant updatedAt;
+  private Instant updatedAt;
 
   private RefundOperation(
       RefundOperationId id,
@@ -25,6 +26,7 @@ public final class RefundOperation {
       PaymentMoney amount,
       String reason,
       RefundStatus status,
+      String providerRefundReference,
       String idempotencyKey,
       Instant createdAt,
       Instant updatedAt) {
@@ -36,12 +38,35 @@ public final class RefundOperation {
     }
     this.reason = reason;
     this.status = Objects.requireNonNull(status, "status required");
+    this.providerRefundReference = providerRefundReference;
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
       throw new PaymentDomainException("Refund idempotencyKey is required");
     }
     this.idempotencyKey = idempotencyKey;
     this.createdAt = Objects.requireNonNull(createdAt, "createdAt required");
     this.updatedAt = Objects.requireNonNull(updatedAt, "updatedAt required");
+  }
+
+  public static RefundOperation reconstitute(
+      RefundOperationId id,
+      ProviderCode providerCode,
+      PaymentMoney amount,
+      String reason,
+      RefundStatus status,
+      String providerRefundReference,
+      String idempotencyKey,
+      Instant createdAt,
+      Instant updatedAt) {
+    return new RefundOperation(
+        id,
+        providerCode,
+        amount,
+        reason,
+        status,
+        providerRefundReference,
+        idempotencyKey,
+        createdAt,
+        updatedAt);
   }
 
   public static RefundOperation request(
@@ -79,9 +104,29 @@ public final class RefundOperation {
         refundAmount,
         reason,
         RefundStatus.REQUESTED,
+        null,
         idempotencyKey,
         now,
         now);
+  }
+
+  public void recordProviderResult(
+      boolean confirmed, boolean pending, String providerRef, Instant now) {
+    if (providerRef != null && !providerRef.isBlank()) {
+      this.providerRefundReference = providerRef;
+    }
+    if (confirmed) {
+      this.status = RefundStatus.CONFIRMED;
+    } else if (pending) {
+      this.status = RefundStatus.PENDING;
+    } else {
+      this.status = RefundStatus.FAILED;
+    }
+    this.updatedAt = Objects.requireNonNull(now, "now required");
+  }
+
+  public String providerRefundReference() {
+    return providerRefundReference;
   }
 
   public RefundOperationId id() {
