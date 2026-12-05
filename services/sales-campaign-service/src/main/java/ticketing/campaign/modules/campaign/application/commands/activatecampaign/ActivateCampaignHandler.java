@@ -13,6 +13,7 @@ import ticketing.campaign.modules.campaign.domain.aggregates.SalesCampaign;
 import ticketing.campaign.modules.campaign.domain.valueobjects.AdmissionMode;
 import ticketing.campaign.modules.campaign.domain.valueobjects.CampaignId;
 import ticketing.campaign.modules.campaign.domain.valueobjects.CampaignStatus;
+import ticketing.campaign.modules.campaign.domain.valueobjects.OfferStatus;
 import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
 public final class ActivateCampaignHandler {
@@ -43,7 +44,7 @@ public final class ActivateCampaignHandler {
         () -> {
           SalesCampaign campaign =
               repository
-                  .findById(new CampaignId(command.campaignId()))
+                  .findByIdForUpdate(new CampaignId(command.campaignId()))
                   .orElseThrow(
                       () ->
                           new CampaignNotFoundException(
@@ -57,7 +58,12 @@ public final class ActivateCampaignHandler {
           if (wasDraft) {
             StringBuilder offersJson = new StringBuilder("[");
             boolean firstOffer = true;
+            int activeOfferCount = 0;
             for (var offer : saved.offers()) {
+              if (offer.status() != OfferStatus.ACTIVE) {
+                continue;
+              }
+              activeOfferCount++;
               if (!firstOffer) {
                 offersJson.append(',');
               }
@@ -74,7 +80,7 @@ public final class ActivateCampaignHandler {
                   .append(",\"priceMinorUnits\":")
                   .append(offer.price().amountMinorUnits())
                   .append(",\"currency\":\"")
-                  .append(offer.price().currency())
+                  .append(escapeJson(offer.price().currency()))
                   .append("\",\"sourceType\":\"")
                   .append(offer.inventorySource().type().name())
                   .append("\"");
@@ -100,12 +106,28 @@ public final class ActivateCampaignHandler {
                   .append('}');
             }
             offersJson.append(']');
+            StringBuilder groupsJson = new StringBuilder("[");
+            boolean firstGroup = true;
+            for (UUID groupId : saved.eligibilityPolicy().eligibleCustomerGroupIds()) {
+              if (!firstGroup) {
+                groupsJson.append(',');
+              }
+              firstGroup = false;
+              groupsJson.append('"').append(groupId).append('"');
+            }
+            groupsJson.append(']');
             String payload =
                 "{\"campaignId\":\""
                     + saved.id().value()
                     + "\",\"eventId\":\""
                     + saved.eventId()
-                    + "\",\"revision\":"
+                    + "\",\"name\":\""
+                    + escapeJson(saved.name())
+                    + "\",\"visibility\":\""
+                    + saved.eligibilityPolicy().visibility().name()
+                    + "\",\"eligibleCustomerGroupIds\":"
+                    + groupsJson
+                    + ",\"revision\":"
                     + saved.revision()
                     + ",\"admissionMode\":\""
                     + saved.admissionPolicy().mode().name()
@@ -129,7 +151,7 @@ public final class ActivateCampaignHandler {
                     + ",\"customerLimit\":"
                     + saved.purchasePolicy().customerLimit()
                     + ",\"offerCount\":"
-                    + saved.offers().size()
+                    + activeOfferCount
                     + ",\"offers\":"
                     + offersJson
                     + "}";
@@ -170,5 +192,28 @@ public final class ActivateCampaignHandler {
               required,
               saved.updatedAt());
         });
+  }
+
+  private static String escapeJson(String raw) {
+    if (raw == null) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(raw.length() + 8);
+    for (int i = 0; i < raw.length(); i++) {
+      char c = raw.charAt(i);
+      switch (c) {
+        case '\\' -> out.append("\\\\");
+        case '"' -> out.append("\\\"");
+        case '\n' -> out.append("\\n");
+        case '\r' -> out.append("\\r");
+        case '\t' -> out.append("\\t");
+        default -> {
+          if (c >= 0x20) {
+            out.append(c);
+          }
+        }
+      }
+    }
+    return out.toString();
   }
 }

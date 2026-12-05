@@ -12,9 +12,14 @@ public record CatalogInfrastructureProperties(
     String repliesQueueName,
     String kafkaBootstrapServers,
     String eventsTopic,
-    boolean workersEnabled) {
+    boolean workersEnabled,
+    Boolean kafkaRelayEnabled) {
 
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9183;
+  }
+
+  public boolean effectiveKafkaRelayEnabled() {
+    return kafkaRelayEnabled == null || kafkaRelayEnabled;
   }
 }

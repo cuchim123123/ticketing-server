@@ -50,6 +50,11 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
   }
 
   @Override
+  public Optional<SalesCampaign> findByIdForUpdate(CampaignId id) {
+    return campaignRepository.findByIdForUpdate(id.value()).map(this::hydrate);
+  }
+
+  @Override
   public Optional<SalesCampaign> findByOfferId(OfferId offerId) {
     return offerRepository
         .findById(offerId.value())
@@ -91,6 +96,10 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
                   campaign.createdAt(),
                   campaign.updatedAt()));
     } else {
+      if (existing.getVersion() != campaign.version()) {
+        throw new org.springframework.orm.ObjectOptimisticLockingFailureException(
+            SalesCampaignJpaEntity.class, campaign.id().value());
+      }
       existing.setName(campaign.name());
       existing.setVisibility(campaign.eligibilityPolicy().visibility().name());
       existing.setStartsAt(campaign.window().startsAt());

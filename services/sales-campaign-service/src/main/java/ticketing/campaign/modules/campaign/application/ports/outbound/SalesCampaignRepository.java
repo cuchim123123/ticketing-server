@@ -10,6 +10,8 @@ import ticketing.campaign.modules.campaign.domain.valueobjects.OfferId;
 public interface SalesCampaignRepository {
   Optional<SalesCampaign> findById(CampaignId id);
 
+  Optional<SalesCampaign> findByIdForUpdate(CampaignId id);
+
   Optional<SalesCampaign> findByOfferId(OfferId offerId);
 
   List<SalesCampaign> findByEventId(UUID eventId);

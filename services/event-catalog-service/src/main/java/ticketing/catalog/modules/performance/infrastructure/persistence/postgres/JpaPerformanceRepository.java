@@ -49,6 +49,16 @@ public class JpaPerformanceRepository implements PerformanceRepository, CatalogR
   }
 
   @Override
+  public Optional<Performance> findByIdForUpdate(PerformanceId id) {
+    return performanceRepository
+        .findByIdForUpdate(id.value())
+        .map(
+            entity ->
+                PerformancePersistenceMapper.toDomain(
+                    entity, categoryRepository.findByPerformanceIdOrderByCreatedAtAsc(id.value())));
+  }
+
+  @Override
   public Optional<Performance> findByCategoryId(CategoryId categoryId) {
     return categoryRepository
         .findById(categoryId.value())

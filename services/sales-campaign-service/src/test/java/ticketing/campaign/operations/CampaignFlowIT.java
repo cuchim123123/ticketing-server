@@ -84,6 +84,7 @@ final class CampaignFlowIT {
     UUID catId = UUID.randomUUID();
 
     String adminToken = signToken(UUID.randomUUID(), List.of("ORGANIZER_ADMIN"), List.of());
+    String serviceToken = signToken(UUID.randomUUID(), List.of("INTERNAL_SERVICE"), List.of());
     String eligibleCustomer =
         signToken(UUID.randomUUID(), List.of("CUSTOMER"), List.of(vipGroup.toString()));
     String outsiderCustomer = signToken(UUID.randomUUID(), List.of("CUSTOMER"), List.of());
@@ -135,7 +136,78 @@ final class CampaignFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.CREATED, offerResp.getStatusCode());
 
-    // Outsider cannot see restricted campaign (returns 404)
+    // DRAFT campaign MUST NOT be visible to any customer (even eligible VIP customer)
+    ResponseEntity<String> outsiderDraftGet =
+        restTemplate.exchange(
+            "/api/v1/campaigns/" + campaignId,
+            HttpMethod.GET,
+            authOnly(outsiderCustomer),
+            String.class);
+    assertEquals(HttpStatus.NOT_FOUND, outsiderDraftGet.getStatusCode());
+
+    ResponseEntity<String> eligibleDraftGet =
+        restTemplate.exchange(
+            "/api/v1/campaigns/" + campaignId,
+            HttpMethod.GET,
+            authOnly(eligibleCustomer),
+            String.class);
+    assertEquals(HttpStatus.NOT_FOUND, eligibleDraftGet.getStatusCode());
+
+    // Admin sees full DRAFT campaign including eligibleCustomerGroupIds
+    ResponseEntity<JsonNode> adminDraftGet =
+        restTemplate.exchange(
+            "/api/v1/campaigns/" + campaignId,
+            HttpMethod.GET,
+            authOnly(adminToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, adminDraftGet.getStatusCode());
+    assertEquals(1, adminDraftGet.getBody().get("campaign").get("eligibleCustomerGroupIds").size());
+
+    // Activate campaign (DRAFT -> ACTIVATING -> ACTIVE)
+    ResponseEntity<JsonNode> actResp =
+        restTemplate.exchange(
+            "/api/v1/admin/campaigns/" + campaignId + "/activate",
+            HttpMethod.POST,
+            jsonEntity(Map.of(), adminToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.ACCEPTED, actResp.getStatusCode());
+    long rev = actResp.getBody().get("revision").asLong();
+    assertEquals(
+        HttpStatus.OK,
+        restTemplate
+            .exchange(
+                "/api/v1/internal/campaigns/" + campaignId + "/activation-ack",
+                HttpMethod.POST,
+                jsonEntity(
+                    Map.of(
+                        "revision",
+                        rev,
+                        "participant",
+                        "INVENTORY",
+                        "messageId",
+                        UUID.randomUUID()),
+                    serviceToken),
+                JsonNode.class)
+            .getStatusCode());
+    assertEquals(
+        HttpStatus.OK,
+        restTemplate
+            .exchange(
+                "/api/v1/internal/campaigns/" + campaignId + "/activation-ack",
+                HttpMethod.POST,
+                jsonEntity(
+                    Map.of(
+                        "revision",
+                        rev,
+                        "participant",
+                        "ADMISSION",
+                        "messageId",
+                        UUID.randomUUID()),
+                    serviceToken),
+                JsonNode.class)
+            .getStatusCode());
+
+    // Outsider STILL cannot see ACTIVE restricted campaign (returns 404)
     ResponseEntity<String> outsiderGet =
         restTemplate.exchange(
             "/api/v1/campaigns/" + campaignId,
@@ -144,7 +216,7 @@ final class CampaignFlowIT {
             String.class);
     assertEquals(HttpStatus.NOT_FOUND, outsiderGet.getStatusCode());
 
-    // Eligible customer sees campaign, but private group IDs are redacted (null)
+    // Eligible customer sees ACTIVE campaign, but private group IDs are redacted (null)
     ResponseEntity<JsonNode> eligibleGet =
         restTemplate.exchange(
             "/api/v1/campaigns/" + campaignId,
@@ -155,7 +227,7 @@ final class CampaignFlowIT {
     assertTrue(eligibleGet.getBody().get("campaign").get("eligibleCustomerGroupIds").isNull());
     assertEquals(1, eligibleGet.getBody().get("campaign").get("offers").size());
 
-    // Admin sees full campaign including eligibleCustomerGroupIds
+    // Admin sees full ACTIVE campaign including eligibleCustomerGroupIds
     ResponseEntity<JsonNode> adminGet =
         restTemplate.exchange(
             "/api/v1/campaigns/" + campaignId,
@@ -164,6 +236,18 @@ final class CampaignFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.OK, adminGet.getStatusCode());
     assertEquals(1, adminGet.getBody().get("campaign").get("eligibleCustomerGroupIds").size());
+
+    // Duplicate Authorization headers rejected with 401
+    HttpHeaders dupHeaders = new HttpHeaders();
+    dupHeaders.add("Authorization", "Bearer " + eligibleCustomer);
+    dupHeaders.add("Authorization", "Bearer " + adminToken);
+    ResponseEntity<String> dupResp =
+        restTemplate.exchange(
+            "/api/v1/campaigns/" + campaignId,
+            HttpMethod.GET,
+            new HttpEntity<>(dupHeaders),
+            String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupResp.getStatusCode());
   }
 
   private HttpEntity<Map<String, Object>> jsonEntity(Map<String, Object> body, String token) {

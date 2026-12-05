@@ -46,16 +46,19 @@ public final class JpaCampaignReadDao implements CampaignReadPort {
     return campaignRepository
         .findById(campaignId)
         .filter(entity -> isVisible(entity, isOrganizerAdmin, callerGroupIds))
-        .map(entity -> loadOffers(entity.getId()));
+        .map(entity -> loadOffers(entity.getId(), isOrganizerAdmin));
   }
 
   private Optional<SalesCampaignView> toVisibleView(
       SalesCampaignJpaEntity entity, boolean isOrganizerAdmin, Set<UUID> callerGroupIds) {
+    if (!isOrganizerAdmin && !isPubliclyVisibleStatus(entity.getStatus())) {
+      return Optional.empty();
+    }
     Set<UUID> groups = loadGroupIds(entity.getId());
     if (!isVisible(entity.getVisibility(), groups, isOrganizerAdmin, callerGroupIds)) {
       return Optional.empty();
     }
-    List<CampaignOfferView> offers = loadOffers(entity.getId());
+    List<CampaignOfferView> offers = loadOffers(entity.getId(), isOrganizerAdmin);
     return Optional.of(
         new SalesCampaignView(
             entity.getId(),
@@ -80,10 +83,20 @@ public final class JpaCampaignReadDao implements CampaignReadPort {
 
   private boolean isVisible(
       SalesCampaignJpaEntity entity, boolean isOrganizerAdmin, Set<UUID> callerGroupIds) {
-    if (isOrganizerAdmin || VISIBILITY_PUBLIC.equals(entity.getVisibility())) {
+    if (isOrganizerAdmin) {
+      return true;
+    }
+    if (!isPubliclyVisibleStatus(entity.getStatus())) {
+      return false;
+    }
+    if (VISIBILITY_PUBLIC.equals(entity.getVisibility())) {
       return true;
     }
     return isVisible(entity.getVisibility(), loadGroupIds(entity.getId()), false, callerGroupIds);
+  }
+
+  private static boolean isPubliclyVisibleStatus(String status) {
+    return "ACTIVE".equals(status) || "CLOSED".equals(status);
   }
 
   private static boolean isVisible(
@@ -111,8 +124,9 @@ public final class JpaCampaignReadDao implements CampaignReadPort {
         .collect(Collectors.toUnmodifiableSet());
   }
 
-  private List<CampaignOfferView> loadOffers(UUID campaignId) {
+  private List<CampaignOfferView> loadOffers(UUID campaignId, boolean includeInactive) {
     return offerRepository.findByCampaignIdOrderByCreatedAtAsc(campaignId).stream()
+        .filter(row -> includeInactive || "ACTIVE".equals(row.getStatus()))
         .map(
             row ->
                 new CampaignOfferView(

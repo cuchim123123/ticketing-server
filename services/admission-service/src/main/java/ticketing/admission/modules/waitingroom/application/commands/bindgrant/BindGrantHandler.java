@@ -16,9 +16,10 @@ import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
 /**
  * ADR-03 CAS Grant Binding & Safe Rebind Protocol: - Single active binding per grant; rebind
- * transitions old binding to REVOKING first. - Remote Inventory RevokeBinding & InstallBinding
- * ALWAYS run OUTSIDE PostgreSQL transactions. - Rebind succeeds ONLY when old lane proves
- * UNUSED_REVOKED (blocks on ALREADY_CONSUMED / UNKNOWN).
+ * transitions old binding to REVOKING first under grant row lock. - Remote Inventory RevokeBinding
+ * & InstallBinding ALWAYS run OUTSIDE PostgreSQL transactions. - Rebind succeeds ONLY when old lane
+ * proves UNUSED_REVOKED (blocks on ALREADY_CONSUMED / UNKNOWN). - Failed installs clean up
+ * PREPARING bindings so grants never wedge.
  */
 public final class BindGrantHandler {
   private final WaitingRoomRepository repository;
@@ -47,14 +48,14 @@ public final class BindGrantHandler {
     Objects.requireNonNull(command, "command required");
     Instant now = clock.instant();
 
-    // Step 1 (Tx): Check existing grant & binding; if same target active, return idempotently;
+    // Step 1 (Tx): Lock grant FOR UPDATE; if same target active, return idempotently;
     // if different target, transition old binding to REVOKING before remote revoke call!
     Step1State step1 =
         transactions.execute(
             () -> {
               AdmissionGrant grant =
                   repository
-                      .findGrant(command.grantId())
+                      .findGrantForUpdate(command.grantId())
                       .orElseThrow(
                           () ->
                               new AdmissionDomainException(
@@ -102,11 +103,20 @@ public final class BindGrantHandler {
       if ("ALREADY_CONSUMED".equals(revokeOutcome)) {
         transactions.executeVoid(
             () -> {
-              oldBinding.markConsumed(clock.instant());
-              repository.saveBinding(oldBinding);
-              AdmissionGrant g = step1.grant();
-              g.markConsumed();
-              repository.saveGrant(g);
+              AdmissionGrant lockedGrant =
+                  repository
+                      .findGrantForUpdate(step1.grant().id())
+                      .orElseThrow(
+                          () -> new AdmissionDomainException("GRANT_NOT_FOUND", "Grant missing"));
+              repository
+                  .findActiveOrRevokingBinding(lockedGrant.id())
+                  .ifPresent(
+                      b -> {
+                        b.markConsumed(clock.instant());
+                        repository.saveBinding(b);
+                      });
+              lockedGrant.markConsumed();
+              repository.saveGrant(lockedGrant);
             });
         throw new AdmissionDomainException(
             "GRANT_ALREADY_CONSUMED", "Grant was already consumed on prior lane");
@@ -123,16 +133,26 @@ public final class BindGrantHandler {
         transactions.execute(
             () -> {
               Instant t = clock.instant();
+              AdmissionGrant lockedGrant =
+                  repository
+                      .findGrantForUpdate(step1.grant().id())
+                      .orElseThrow(
+                          () -> new AdmissionDomainException("GRANT_NOT_FOUND", "Grant missing"));
+              lockedGrant.assertBindable(command.customerId(), t);
               if (step1.bindingToRevoke() != null) {
-                GrantBinding oldB = step1.bindingToRevoke();
-                oldB.markRevoked(t);
-                repository.saveBinding(oldB);
+                repository
+                    .findActiveOrRevokingBinding(lockedGrant.id())
+                    .ifPresent(
+                        b -> {
+                          b.markRevoked(t);
+                          repository.saveBinding(b);
+                        });
               }
-              long nextGen = repository.findMaxBindingGeneration(step1.grant().id()) + 1L;
+              long nextGen = repository.findMaxBindingGeneration(lockedGrant.id()) + 1L;
               return repository.saveBinding(
                   new GrantBinding(
                       idGenerator.nextId(),
-                      step1.grant().id(),
+                      lockedGrant.id(),
                       command.performanceId(),
                       command.laneId(),
                       nextGen,
@@ -144,12 +164,19 @@ public final class BindGrantHandler {
             });
 
     // Step 4 (OUTSIDE DB tx): Install binding on Inventory lane & sign binding evidence
-    boolean installed =
-        inventoryGateway.installBinding(
-            prepared.performanceId(),
-            prepared.laneId(),
-            prepared.laneBindingKey(),
-            "INST-" + prepared.id());
+    boolean installed = false;
+    try {
+      installed =
+          inventoryGateway.installBinding(
+              prepared.performanceId(),
+              prepared.laneId(),
+              prepared.laneBindingKey(),
+              "INST-" + prepared.id());
+    } finally {
+      if (!installed) {
+        cleanupPreparingBinding(prepared.grantId());
+      }
+    }
     if (!installed) {
       throw new AdmissionDomainException(
           "BINDING_INSTALL_FAILED", "Inventory lane rejected binding installation");
@@ -181,6 +208,19 @@ public final class BindGrantHandler {
         active.status().name(),
         active.signedEvidence(),
         step1.grant().expiresAt());
+  }
+
+  private void cleanupPreparingBinding(java.util.UUID grantId) {
+    transactions.executeVoid(
+        () ->
+            repository
+                .findActiveOrRevokingBinding(grantId)
+                .filter(b -> b.status() == BindingStatus.PREPARING)
+                .ifPresent(
+                    b -> {
+                      b.markRevoked(clock.instant());
+                      repository.saveBinding(b);
+                    }));
   }
 
   private record Step1State(

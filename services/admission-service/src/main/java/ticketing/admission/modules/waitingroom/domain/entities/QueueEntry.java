@@ -54,6 +54,16 @@ public final class QueueEntry {
     this.updatedAt = now;
   }
 
+  public void markExpired(Instant now) {
+    this.status = EntryStatus.EXPIRED;
+    this.updatedAt = now;
+  }
+
+  public void markRevoked(Instant now) {
+    this.status = EntryStatus.REVOKED;
+    this.updatedAt = now;
+  }
+
   public UUID id() {
     return id;
   }

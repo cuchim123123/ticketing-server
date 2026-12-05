@@ -73,14 +73,43 @@ public final class JpaPerformanceLifecycleAdapter implements PerformanceLifecycl
       UUID operationId,
       int sealedReservationCount,
       Instant now) {
+    recordBarrierAck(
+        performanceId,
+        barrierType,
+        participant,
+        operationId,
+        sealedReservationCount,
+        List.of(),
+        now);
+  }
+
+  @Override
+  public void recordBarrierAck(
+      UUID performanceId,
+      String barrierType,
+      String participant,
+      UUID operationId,
+      int sealedReservationCount,
+      List<UUID> sealedReservationIds,
+      Instant now) {
     PerformanceBarrierJpaEntity.BarrierKey key =
         new PerformanceBarrierJpaEntity.BarrierKey(performanceId, barrierType, participant);
     if (barrierRepository.existsById(key)) {
       return;
     }
+    String idsJson =
+        (sealedReservationIds == null || sealedReservationIds.isEmpty())
+            ? null
+            : sealedReservationIds.stream().map(UUID::toString).collect(Collectors.joining(","));
     barrierRepository.saveAndFlush(
         new PerformanceBarrierJpaEntity(
-            performanceId, barrierType, participant, operationId, sealedReservationCount, now));
+            performanceId,
+            barrierType,
+            participant,
+            operationId,
+            sealedReservationCount,
+            idsJson,
+            now));
   }
 
   @Override
@@ -95,6 +124,24 @@ public final class JpaPerformanceLifecycleAdapter implements PerformanceLifecycl
     return barrierRepository.findByPerformanceIdAndBarrierType(performanceId, barrierType).stream()
         .mapToInt(PerformanceBarrierJpaEntity::getSealedReservationCount)
         .sum();
+  }
+
+  @Override
+  public List<UUID> collectSealedReservationIds(UUID performanceId, String barrierType) {
+    java.util.LinkedHashSet<UUID> all = new java.util.LinkedHashSet<>();
+    for (PerformanceBarrierJpaEntity row :
+        barrierRepository.findByPerformanceIdAndBarrierType(performanceId, barrierType)) {
+      String raw = row.getSealedReservationIdsJson();
+      if (raw != null && !raw.isBlank()) {
+        for (String token : raw.split(",")) {
+          String clean = token.trim();
+          if (!clean.isEmpty()) {
+            all.add(UUID.fromString(clean));
+          }
+        }
+      }
+    }
+    return List.copyOf(all);
   }
 
   @Override

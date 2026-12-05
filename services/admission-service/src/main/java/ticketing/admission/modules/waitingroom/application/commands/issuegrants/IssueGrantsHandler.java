@@ -45,10 +45,15 @@ public final class IssueGrantsHandler {
         () -> {
           WaitingRoom room =
               repository
-                  .findRoom(command.campaignId())
+                  .findRoomForUpdate(command.campaignId())
                   .orElseThrow(
                       () -> new AdmissionDomainException("ROOM_NOT_FOUND", "Room missing"));
           if (room.status() == RoomStatus.CLOSED) {
+            return new IssueGrantsResult(command.campaignId(), 0, List.of(), room.status().name());
+          }
+          if (!now.isBefore(room.salesEndsAt())) {
+            room.closeTerminally(now);
+            repository.saveRoom(room);
             return new IssueGrantsResult(command.campaignId(), 0, List.of(), room.status().name());
           }
           // Freeze barrier: never issue randomized-prequeue grants before cohort is frozen!
@@ -65,14 +70,15 @@ public final class IssueGrantsHandler {
               && command.signals().availableStockEstimate() > 0) {
             room.resume(now);
           }
-          int permitted = capacityPolicy.computePermittedGrants(command.signals(), now);
+          int permitted =
+              capacityPolicy.computePermittedGrants(command.campaignId(), command.signals(), now);
           if (permitted <= 0) {
             repository.saveRoom(room);
             return new IssueGrantsResult(command.campaignId(), 0, List.of(), room.status().name());
           }
           List<QueueEntry> nextBatch =
               repository.findWaitingEntriesOrdered(command.campaignId(), permitted);
-          List<UUID> issuedIds = new ArrayList<>();
+          List<UUID> issuedIds = new ArrayList<>(nextBatch.size());
           Instant expiresAt = room.computePermitExpiry(now);
           for (QueueEntry entry : nextBatch) {
             entry.markGranted(now);

@@ -21,11 +21,13 @@ import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.catalog.modules.event.application.commands.createevent.CreateEventHandler;
 import ticketing.catalog.modules.event.application.commands.updateevent.UpdateEventHandler;
 import ticketing.catalog.modules.event.application.ports.outbound.EventIdGenerator;
+import ticketing.catalog.modules.event.application.ports.outbound.EventOutboxPort;
 import ticketing.catalog.modules.event.application.ports.outbound.EventReadPort;
 import ticketing.catalog.modules.event.application.ports.outbound.EventRepository;
 import ticketing.catalog.modules.event.application.queries.getevent.GetEventHandler;
 import ticketing.catalog.modules.event.application.queries.listevents.ListEventsHandler;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.EventUuidGenerator;
+import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEventOutboxAdapter;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEventReadDao;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.JpaEventRepository;
 import ticketing.catalog.modules.event.infrastructure.persistence.postgres.SpringDataEventRepository;
@@ -144,18 +146,28 @@ public class CatalogModuleConfiguration {
   }
 
   @Bean
+  EventOutboxPort eventOutboxPort(SpringDataEventRepository springRepository) {
+    return new JpaEventOutboxAdapter(springRepository);
+  }
+
+  @Bean
   CreateEventHandler createEventHandler(
       EventRepository eventRepository,
+      EventOutboxPort eventOutboxPort,
       EventIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
-    return new CreateEventHandler(eventRepository, idGenerator, transactions, clock);
+    return new CreateEventHandler(
+        eventRepository, eventOutboxPort, idGenerator, transactions, clock);
   }
 
   @Bean
   UpdateEventHandler updateEventHandler(
-      EventRepository eventRepository, TransactionRunner transactions, Clock clock) {
-    return new UpdateEventHandler(eventRepository, transactions, clock);
+      EventRepository eventRepository,
+      EventOutboxPort eventOutboxPort,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new UpdateEventHandler(eventRepository, eventOutboxPort, transactions, clock);
   }
 
   @Bean
@@ -328,6 +340,10 @@ public class CatalogModuleConfiguration {
     config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     config.put(ProducerConfig.ACKS_CONFIG, "all");
+    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+    config.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
     return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
   }
 
@@ -352,9 +368,11 @@ public class CatalogModuleConfiguration {
       RecordCancellationBarrierAckHandler recordBarrierAckHandler,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
-      ObjectMapper objectMapper) {
+      ObjectMapper objectMapper,
+      Clock clock) {
     return new CatalogMessagingRuntimeWorker(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
         outboxRepository,
         transactions,
         completePublicationHandler,
@@ -362,6 +380,7 @@ public class CatalogModuleConfiguration {
         sqsClient,
         kafkaTemplate,
         objectMapper,
+        clock,
         props.repliesQueueName(),
         props.eventsTopic());
   }

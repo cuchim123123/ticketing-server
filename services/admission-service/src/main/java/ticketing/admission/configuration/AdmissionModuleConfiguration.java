@@ -10,6 +10,8 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -19,6 +21,8 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.admission.modules.waitingroom.application.commands.bindgrant.BindGrantHandler;
+import ticketing.admission.modules.waitingroom.application.commands.closewaitingroom.CloseWaitingRoomHandler;
+import ticketing.admission.modules.waitingroom.application.commands.expiregrants.ExpireGrantsHandler;
 import ticketing.admission.modules.waitingroom.application.commands.freezecohort.FreezeCohortHandler;
 import ticketing.admission.modules.waitingroom.application.commands.issuegrants.IssueGrantsHandler;
 import ticketing.admission.modules.waitingroom.application.commands.joinqueue.JoinQueueHandler;
@@ -41,8 +45,10 @@ import ticketing.admission.modules.waitingroom.infrastructure.grpc.AdmissionGrpc
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomReadDao;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionGrantRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataGrantBindingRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataQueueEntryRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataSchedulerLeaseRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataWaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.redis.RedisAdmissionAcceleratedReadPort;
 import ticketing.admission.modules.waitingroom.infrastructure.workers.AdmissionRuntimeWorkers;
@@ -82,8 +88,16 @@ public class AdmissionModuleConfiguration {
   }
 
   @Bean
-  GrantEvidenceSignerPort grantEvidenceSignerPort() {
-    return new EcdsaGrantEvidenceSigner();
+  GrantEvidenceSignerPort grantEvidenceSignerPort(
+      AdmissionInfrastructureProperties props, Environment environment) {
+    boolean allowEphemeral =
+        props.allowEphemeralSigningKey() || environment.acceptsProfiles(Profiles.of("test"));
+    return new EcdsaGrantEvidenceSigner(
+        props.signingKeyId(),
+        props.signingPrivateKeyPem(),
+        props.signingPublicKeyPem(),
+        props.effectiveVerificationPublicKeysPem(),
+        allowEphemeral);
   }
 
   @Bean
@@ -132,17 +146,21 @@ public class AdmissionModuleConfiguration {
         objectMapper);
   }
 
-  @Bean
+  @Bean(destroyMethod = "close")
   @Profile("!test")
   SqsClient admissionSqsClient(AdmissionInfrastructureProperties props) {
-    SqsClientBuilder builder =
-        SqsClient.builder()
-            .region(Region.of(props.awsRegion()))
-            .credentialsProvider(
-                StaticCredentialsProvider.create(
-                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())));
+    SqsClientBuilder builder = SqsClient.builder().region(Region.of(props.effectiveAwsRegion()));
     if (props.sqsEndpoint() != null && !props.sqsEndpoint().isBlank()) {
-      builder.endpointOverride(URI.create(props.sqsEndpoint()));
+      builder.endpointOverride(URI.create(props.sqsEndpoint().trim()));
+    }
+    if (props.awsAccessKey() != null
+        && !props.awsAccessKey().isBlank()
+        && props.awsSecretKey() != null
+        && !props.awsSecretKey().isBlank()) {
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  props.awsAccessKey().trim(), props.awsSecretKey().trim())));
     }
     return builder.build();
   }
@@ -155,6 +173,10 @@ public class AdmissionModuleConfiguration {
     config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     config.put(ProducerConfig.ACKS_CONFIG, "all");
+    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+    config.put(ProducerConfig.RETRIES_CONFIG, 5);
+    config.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
     return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
   }
 
@@ -173,6 +195,14 @@ public class AdmissionModuleConfiguration {
   AdmissionRuntimeWorkers admissionRuntimeWorkers(
       AdmissionInfrastructureProperties props,
       OpenWaitingRoomHandler openWaitingRoomHandler,
+      FreezeCohortHandler freezeCohortHandler,
+      IssueGrantsHandler issueGrantsHandler,
+      CloseWaitingRoomHandler closeWaitingRoomHandler,
+      ExpireGrantsHandler expireGrantsHandler,
+      WaitingRoomRepository waitingRoomRepository,
+      SpringDataSchedulerLeaseRepository leaseRepository,
+      SpringDataAdmissionInboxRepository inboxRepository,
+      TransactionRunner transactions,
       RedisAdmissionAcceleratedReadPort redisReadPort,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
@@ -180,7 +210,17 @@ public class AdmissionModuleConfiguration {
       Clock clock) {
     return new AdmissionRuntimeWorkers(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
+        props.instanceId(),
         openWaitingRoomHandler,
+        freezeCohortHandler,
+        issueGrantsHandler,
+        closeWaitingRoomHandler,
+        expireGrantsHandler,
+        waitingRoomRepository,
+        leaseRepository,
+        inboxRepository,
+        transactions,
         redisReadPort,
         sqsClient,
         kafkaTemplate,
@@ -245,6 +285,18 @@ public class AdmissionModuleConfiguration {
       TransactionRunner transactions,
       Clock clock) {
     return new IssueGrantsHandler(repository, idGenerator, capacityPolicy, transactions, clock);
+  }
+
+  @Bean
+  CloseWaitingRoomHandler closeWaitingRoomHandler(
+      WaitingRoomRepository repository, TransactionRunner transactions, Clock clock) {
+    return new CloseWaitingRoomHandler(repository, transactions, clock);
+  }
+
+  @Bean
+  ExpireGrantsHandler expireGrantsHandler(
+      WaitingRoomRepository repository, TransactionRunner transactions, Clock clock) {
+    return new ExpireGrantsHandler(repository, transactions, clock);
   }
 
   @Bean

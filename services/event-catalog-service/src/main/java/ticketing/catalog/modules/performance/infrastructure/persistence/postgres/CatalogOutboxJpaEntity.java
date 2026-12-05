@@ -59,6 +59,9 @@ public class CatalogOutboxJpaEntity {
   @Column(name = "next_attempt_at", nullable = false)
   private Instant nextAttemptAt;
 
+  @Column(name = "published_at")
+  private Instant publishedAt;
+
   protected CatalogOutboxJpaEntity() {}
 
   public CatalogOutboxJpaEntity(
@@ -134,5 +137,21 @@ public class CatalogOutboxJpaEntity {
 
   public void markPublished() {
     this.status = "PUBLISHED";
+  }
+
+  public void markPublished(Instant now) {
+    this.status = "PUBLISHED";
+    this.publishedAt = now;
+  }
+
+  public void recordFailure(Instant now) {
+    this.attemptCount++;
+    if (this.attemptCount >= 10) {
+      this.status = "FAILED";
+      this.nextAttemptAt = now;
+      return;
+    }
+    long backoffSec = Math.min(300L, 1L << Math.min(8, this.attemptCount));
+    this.nextAttemptAt = now.plusSeconds(backoffSec);
   }
 }

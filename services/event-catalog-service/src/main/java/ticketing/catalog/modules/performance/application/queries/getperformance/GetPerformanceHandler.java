@@ -18,6 +18,12 @@ public final class GetPerformanceHandler {
     PerformanceView view =
         performanceReadPort
             .findViewById(query.performanceId())
+            .filter(
+                p ->
+                    query.includeUnpublished()
+                        || "PUBLISHED".equals(p.status())
+                        || "COMPLETED".equals(p.status())
+                        || "CANCELLED".equals(p.status()))
             .orElseThrow(
                 () ->
                     new PerformanceNotFoundException(

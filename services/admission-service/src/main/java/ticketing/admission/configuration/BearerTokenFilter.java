@@ -29,8 +29,13 @@ public final class BearerTokenFilter extends OncePerRequestFilter {
       throws ServletException, IOException {
     List<String> authHeaders = Collections.list(request.getHeaders("Authorization"));
     if (authHeaders.size() > 1) {
-      response.sendError(
-          HttpServletResponse.SC_UNAUTHORIZED, "Multiple Authorization headers are forbidden");
+      response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+      response.setContentType("application/problem+json");
+      response
+          .getWriter()
+          .write(
+              "{\"title\":\"Unauthorized\",\"status\":401,\"detail\":\"Multiple Authorization"
+                  + " headers are forbidden\"}");
       return;
     }
     String header = authHeaders.isEmpty() ? null : authHeaders.getFirst();

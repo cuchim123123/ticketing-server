@@ -187,8 +187,7 @@ final class CatalogLifecycleIT {
     assertEquals(HttpStatus.OK, preAckValidate.getStatusCode());
     assertFalse(preAckValidate.getBody().get("valid").asBoolean());
 
-    // 2. Durable Inventory publication ACK completes transition -> PUBLISHED (and deduplicates
-    // replay!)
+    // 2. Publication requires BOTH Inventory AND Ticketing ACKs before transitioning -> PUBLISHED!
     UUID pubMsgId = UUID.randomUUID();
     ResponseEntity<JsonNode> ack1 =
         restTemplate.exchange(
@@ -202,7 +201,7 @@ final class CatalogLifecycleIT {
                 serviceToken),
             JsonNode.class);
     assertEquals(HttpStatus.OK, ack1.getStatusCode());
-    assertEquals("PUBLISHED", ack1.getBody().get("status").asText());
+    assertEquals("PUBLISHING", ack1.getBody().get("status").asText());
     assertFalse(ack1.getBody().get("duplicateDelivery").asBoolean());
 
     ResponseEntity<JsonNode> ackReplay =
@@ -217,6 +216,22 @@ final class CatalogLifecycleIT {
                 serviceToken),
             JsonNode.class);
     assertTrue(ackReplay.getBody().get("duplicateDelivery").asBoolean());
+
+    UUID tickPubMsgId = UUID.randomUUID();
+    ResponseEntity<JsonNode> ack2 =
+        restTemplate.exchange(
+            "/api/v1/internal/performances/" + performanceId + "/publication-ack",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "messageId", tickPubMsgId,
+                    "operationId", pubMsgId,
+                    "producer", "ticketing-service"),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, ack2.getStatusCode());
+    assertEquals("PUBLISHED", ack2.getBody().get("status").asText());
+    assertFalse(ack2.getBody().get("duplicateDelivery").asBoolean());
 
     // 3. Reschedule before check-in opens succeeds and emits policy revision SQS + Kafka outbox
     Instant newStarts = startsAt.plusSeconds(86_400L);

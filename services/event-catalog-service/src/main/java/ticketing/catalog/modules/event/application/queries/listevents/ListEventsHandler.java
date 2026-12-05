@@ -16,6 +16,12 @@ public final class ListEventsHandler {
   public ListEventsResult handle(ListEventsQuery query) {
     Objects.requireNonNull(query, "query required");
     EventStatus status = parseStatus(query.statusFilter());
+    if (!query.includeUnpublished()) {
+      if (status != null && status != EventStatus.PUBLISHED) {
+        return new ListEventsResult(java.util.List.of());
+      }
+      return new ListEventsResult(eventReadPort.listSummaries(EventStatus.PUBLISHED.name()));
+    }
     return new ListEventsResult(eventReadPort.listSummaries(status == null ? null : status.name()));
   }
 

@@ -212,10 +212,22 @@ final class CatalogFlowIT {
     assertEquals(HttpStatus.OK, amendedCat.getStatusCode());
     assertEquals(6000, amendedCat.getBody().get("configuredCapacity").asInt());
 
-    ResponseEntity<JsonNode> publicPerf =
-        restTemplate.getForEntity("/api/v1/performances/" + perfId, JsonNode.class);
-    assertEquals(HttpStatus.OK, publicPerf.getStatusCode());
-    JsonNode categories = publicPerf.getBody().get("performance").get("categories");
+    // Public unauthenticated caller MUST NOT see DRAFT performance (ISS-014)
+    ResponseEntity<String> publicDraftPerf =
+        restTemplate.getForEntity("/api/v1/performances/" + perfId, String.class);
+    assertEquals(HttpStatus.NOT_FOUND, publicDraftPerf.getStatusCode());
+
+    // Organizer admin CAN inspect DRAFT performance & its categories
+    HttpHeaders adminReadHeaders = new HttpHeaders();
+    adminReadHeaders.setBearerAuth(adminToken);
+    ResponseEntity<JsonNode> adminPerf =
+        restTemplate.exchange(
+            "/api/v1/performances/" + perfId,
+            HttpMethod.GET,
+            new HttpEntity<>(adminReadHeaders),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, adminPerf.getStatusCode());
+    JsonNode categories = adminPerf.getBody().get("performance").get("categories");
     assertEquals(1, categories.size());
     assertEquals("GA-FLOOR", categories.get(0).get("code").asText());
   }

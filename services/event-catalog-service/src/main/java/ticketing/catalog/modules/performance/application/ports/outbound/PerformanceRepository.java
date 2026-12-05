@@ -11,6 +11,10 @@ import ticketing.catalog.modules.performance.domain.valueobjects.PerformanceId;
 public interface PerformanceRepository {
   Optional<Performance> findById(PerformanceId id);
 
+  default Optional<Performance> findByIdForUpdate(PerformanceId id) {
+    return findById(id);
+  }
+
   Optional<Performance> findByCategoryId(CategoryId categoryId);
 
   List<Performance> findByEventId(CatalogEventId eventId);

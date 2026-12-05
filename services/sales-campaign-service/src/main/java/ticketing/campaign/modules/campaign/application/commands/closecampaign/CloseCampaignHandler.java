@@ -41,12 +41,12 @@ public final class CloseCampaignHandler {
     String reason =
         command.reason() == null || command.reason().isBlank()
             ? "EARLY_ORGANIZER_CLOSE"
-            : command.reason().trim().replace("\"", "");
+            : escapeJson(command.reason().trim());
     return transactions.execute(
         () -> {
           SalesCampaign campaign =
               repository
-                  .findById(new CampaignId(command.campaignId()))
+                  .findByIdForUpdate(new CampaignId(command.campaignId()))
                   .orElseThrow(
                       () ->
                           new CampaignNotFoundException(
@@ -72,6 +72,10 @@ public final class CloseCampaignHandler {
             String payload =
                 "{\"campaignId\":\""
                     + saved.id().value()
+                    + "\",\"eventId\":\""
+                    + saved.eventId()
+                    + "\",\"visibility\":\""
+                    + saved.eligibilityPolicy().visibility().name()
                     + "\",\"revision\":"
                     + saved.revision()
                     + ",\"reason\":\""
@@ -124,5 +128,28 @@ public final class CloseCampaignHandler {
           return new CloseCampaignResult(
               saved.id().value(), saved.status().name(), saved.revision(), true, saved.updatedAt());
         });
+  }
+
+  private static String escapeJson(String raw) {
+    if (raw == null) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(raw.length() + 8);
+    for (int i = 0; i < raw.length(); i++) {
+      char c = raw.charAt(i);
+      switch (c) {
+        case '\\' -> out.append("\\\\");
+        case '"' -> out.append("\\\"");
+        case '\n' -> out.append("\\n");
+        case '\r' -> out.append("\\r");
+        case '\t' -> out.append("\\t");
+        default -> {
+          if (c >= 0x20) {
+            out.append(c);
+          }
+        }
+      }
+    }
+    return out.toString();
   }
 }

@@ -1,5 +1,6 @@
 package ticketing.admission.configuration;
 
+import java.util.Map;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "ticketing.admission")
@@ -20,7 +21,19 @@ public record AdmissionInfrastructureProperties(
     String campaignRepliesQueueName,
     String kafkaBootstrapServers,
     String eventsTopic,
-    boolean workersEnabled) {
+    boolean workersEnabled,
+    Boolean kafkaRelayEnabled,
+    String instanceId,
+    String signingKeyId,
+    String signingPrivateKeyPem,
+    String signingPublicKeyPem,
+    Map<String, String> verificationPublicKeysPem,
+    boolean allowEphemeralSigningKey) {
+
+  public AdmissionInfrastructureProperties {
+    verificationPublicKeysPem =
+        verificationPublicKeysPem == null ? Map.of() : Map.copyOf(verificationPublicKeysPem);
+  }
 
   public int effectiveRedisPort() {
     return redisPort > 0 ? redisPort : 6389;
@@ -32,5 +45,17 @@ public record AdmissionInfrastructureProperties(
 
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9186;
+  }
+
+  public boolean effectiveKafkaRelayEnabled() {
+    return kafkaRelayEnabled == null || kafkaRelayEnabled;
+  }
+
+  public String effectiveAwsRegion() {
+    return awsRegion != null && !awsRegion.isBlank() ? awsRegion.trim() : "ap-southeast-1";
+  }
+
+  public Map<String, String> effectiveVerificationPublicKeysPem() {
+    return verificationPublicKeysPem == null ? Map.of() : Map.copyOf(verificationPublicKeysPem);
   }
 }

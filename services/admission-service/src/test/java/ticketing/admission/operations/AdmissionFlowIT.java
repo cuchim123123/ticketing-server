@@ -31,12 +31,18 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import ticketing.admission.bootstrap.AdmissionApplication;
+import ticketing.admission.modules.waitingroom.application.commands.closewaitingroom.CloseWaitingRoomCommand;
+import ticketing.admission.modules.waitingroom.application.commands.closewaitingroom.CloseWaitingRoomHandler;
+import ticketing.admission.modules.waitingroom.application.commands.expiregrants.ExpireGrantsCommand;
+import ticketing.admission.modules.waitingroom.application.commands.expiregrants.ExpireGrantsHandler;
 import ticketing.admission.modules.waitingroom.application.commands.freezecohort.FreezeCohortCommand;
 import ticketing.admission.modules.waitingroom.application.commands.freezecohort.FreezeCohortHandler;
 import ticketing.admission.modules.waitingroom.application.commands.issuegrants.IssueGrantsCommand;
 import ticketing.admission.modules.waitingroom.application.commands.issuegrants.IssueGrantsHandler;
+import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySignals;
 import ticketing.admission.modules.waitingroom.infrastructure.gateway.LocalInventoryBindingGateway;
+import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
 @ActiveProfiles("test")
 @SpringBootTest(
@@ -64,6 +70,10 @@ final class AdmissionFlowIT {
   @Autowired private ObjectMapper objectMapper;
   @Autowired private FreezeCohortHandler freezeCohortHandler;
   @Autowired private IssueGrantsHandler issueGrantsHandler;
+  @Autowired private CloseWaitingRoomHandler closeWaitingRoomHandler;
+  @Autowired private ExpireGrantsHandler expireGrantsHandler;
+  @Autowired private WaitingRoomRepository waitingRoomRepository;
+  @Autowired private TransactionRunner transactions;
   @Autowired private LocalInventoryBindingGateway inventoryGateway;
 
   @DynamicPropertySource
@@ -213,6 +223,41 @@ final class AdmissionFlowIT {
             "/api/v1/waiting-rooms/" + campaignId + "/snapshot", JsonNode.class);
     assertEquals(HttpStatus.OK, pubSnap.getStatusCode());
     assertTrue(pubSnap.getBody().get("cohortFrozen").asBoolean());
+
+    // 11. Performance linking + real CloseWaitingRoom revokes remaining grants/entries & blocks new
+    // joins
+    transactions.executeVoid(
+        () -> waitingRoomRepository.linkRoomPerformances(campaignId, List.of(perfA, perfB)));
+    assertTrue(waitingRoomRepository.findCampaignIdsByPerformanceId(perfA).contains(campaignId));
+    var closed =
+        closeWaitingRoomHandler.handle(new CloseWaitingRoomCommand(campaignId, "PERF_CANCELLED"));
+    assertEquals("CLOSED", closed.status());
+    assertTrue(closed.revokedEntries() >= 1);
+    assertTrue(closed.revokedGrants() >= 1);
+
+    String cust3Token = signToken(UUID.randomUUID(), List.of("CUSTOMER"));
+    ResponseEntity<String> joinAfterClose =
+        restTemplate.exchange(
+            "/api/v1/waiting-rooms/" + campaignId + "/entries",
+            HttpMethod.POST,
+            entity(null, cust3Token),
+            String.class);
+    assertEquals(HttpStatus.CONFLICT, joinAfterClose.getStatusCode());
+
+    // 12. ExpireGrants sweeper executes cleanly
+    assertTrue(expireGrantsHandler.handle(new ExpireGrantsCommand(100)).expiredGrants() >= 0);
+
+    // 13. Duplicate Authorization headers rejected with 401
+    HttpHeaders dupHeaders = new HttpHeaders();
+    dupHeaders.add("Authorization", "Bearer " + cust1Token);
+    dupHeaders.add("Authorization", "Bearer " + cust2Token);
+    ResponseEntity<String> dupResp =
+        restTemplate.exchange(
+            "/api/v1/waiting-rooms/" + campaignId + "/status",
+            HttpMethod.GET,
+            new HttpEntity<>(dupHeaders),
+            String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupResp.getStatusCode());
   }
 
   private HttpEntity<Object> entity(Object body, String token) {

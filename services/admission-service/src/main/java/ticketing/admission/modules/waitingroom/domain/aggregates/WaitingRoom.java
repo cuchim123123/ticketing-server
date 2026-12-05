@@ -19,6 +19,7 @@ public final class WaitingRoom {
   private String freezeSeedHex;
   private Instant frozenAt;
   private long servedPosition;
+  private long nextRank;
   private long effectiveRevision;
   private final long version;
   private final Instant createdAt;
@@ -36,6 +37,7 @@ public final class WaitingRoom {
       String freezeSeedHex,
       Instant frozenAt,
       long servedPosition,
+      long nextRank,
       long effectiveRevision,
       long version,
       Instant createdAt,
@@ -51,6 +53,7 @@ public final class WaitingRoom {
     this.freezeSeedHex = freezeSeedHex;
     this.frozenAt = frozenAt;
     this.servedPosition = servedPosition;
+    this.nextRank = Math.max(0L, nextRank);
     this.effectiveRevision = effectiveRevision;
     this.version = version;
     this.createdAt = Objects.requireNonNull(createdAt, "createdAt required");
@@ -81,6 +84,7 @@ public final class WaitingRoom {
         null,
         null,
         0L,
+        0L,
         1L,
         0L,
         now,
@@ -109,6 +113,23 @@ public final class WaitingRoom {
   public void advanceServedPosition(long count, Instant now) {
     this.servedPosition += count;
     this.updatedAt = now;
+  }
+
+  public long allocateNextRank(Instant now) {
+    this.nextRank = this.nextRank + 1L;
+    this.updatedAt = now;
+    return this.nextRank;
+  }
+
+  public void syncNextRankAtLeast(long rank, Instant now) {
+    if (rank > this.nextRank) {
+      this.nextRank = rank;
+      this.updatedAt = now;
+    }
+  }
+
+  public long nextRank() {
+    return nextRank;
   }
 
   public void pause(Instant now) {

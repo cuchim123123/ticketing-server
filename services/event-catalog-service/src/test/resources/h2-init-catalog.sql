@@ -92,7 +92,8 @@ CREATE TABLE performance_barriers (
     barrier_type             VARCHAR(32) NOT NULL CHECK (barrier_type IN ('PUBLISH', 'RESCHEDULE', 'CANCEL')),
     participant              VARCHAR(64) NOT NULL,
     operation_id             UUID NOT NULL,
-    sealed_reservation_count INT NOT NULL DEFAULT 0 CHECK (sealed_reservation_count >= 0),
-    acknowledged_at          TIMESTAMP WITH TIME ZONE NOT NULL,
+    sealed_reservation_count    INT NOT NULL DEFAULT 0 CHECK (sealed_reservation_count >= 0),
+    sealed_reservation_ids_json TEXT,
+    acknowledged_at             TIMESTAMP WITH TIME ZONE NOT NULL,
     PRIMARY KEY (performance_id, barrier_type, participant)
 );

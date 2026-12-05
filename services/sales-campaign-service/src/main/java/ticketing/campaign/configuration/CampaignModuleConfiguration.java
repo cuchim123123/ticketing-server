@@ -189,14 +189,21 @@ public class CampaignModuleConfiguration {
   @Bean(destroyMethod = "close")
   @Profile("!test")
   SqsClient campaignSqsClient(CampaignInfrastructureProperties props) {
-    return SqsClient.builder()
-        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
-        .region(Region.of(props.effectiveAwsRegion()))
-        .credentialsProvider(
-            StaticCredentialsProvider.create(
-                AwsBasicCredentials.create(
-                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
-        .build();
+    var builder = SqsClient.builder().region(Region.of(props.effectiveAwsRegion()));
+    String endpoint = props.effectiveSqsEndpoint();
+    if (endpoint != null) {
+      builder.endpointOverride(URI.create(endpoint));
+    }
+    if (props.awsAccessKey() != null
+        && !props.awsAccessKey().isBlank()
+        && props.awsSecretKey() != null
+        && !props.awsSecretKey().isBlank()) {
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  props.awsAccessKey().trim(), props.awsSecretKey().trim())));
+    }
+    return builder.build();
   }
 
   @Bean
@@ -212,7 +219,15 @@ public class CampaignModuleConfiguration {
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 StringSerializer.class,
                 ProducerConfig.ACKS_CONFIG,
-                "all")));
+                "all",
+                ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                true,
+                ProducerConfig.RETRIES_CONFIG,
+                5,
+                ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG,
+                5_000,
+                ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
+                10_000)));
   }
 
   @Bean
@@ -246,9 +261,11 @@ public class CampaignModuleConfiguration {
       CloseCampaignHandler closeCampaignHandler,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
-      ObjectMapper objectMapper) {
+      ObjectMapper objectMapper,
+      Clock clock) {
     return new CampaignMessagingRuntimeWorker(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
         outboxRepository,
         campaignRepository,
         offerRepository,
@@ -258,6 +275,7 @@ public class CampaignModuleConfiguration {
         sqsClient,
         kafkaTemplate,
         objectMapper,
+        clock,
         props.effectiveCommandsQueueName(),
         props.effectiveRepliesQueueName(),
         props.effectiveCatalogRepliesQueueName(),

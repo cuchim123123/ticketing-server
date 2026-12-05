@@ -42,7 +42,8 @@ public final class JoinQueueHandler {
                       () ->
                           new AdmissionDomainException(
                               "ROOM_NOT_FOUND", "Waiting room not found: " + command.campaignId()));
-          if (room.status() == RoomStatus.CLOSED) {
+          Instant now = clock.instant();
+          if (room.status() == RoomStatus.CLOSED || !now.isBefore(room.salesEndsAt())) {
             throw new AdmissionDomainException("ROOM_CLOSED", "Waiting room is closed");
           }
           // Idempotent reconnect: return existing active entry without reranking!
@@ -59,12 +60,42 @@ public final class JoinQueueHandler {
                 true,
                 e.joinedAt());
           }
-          Instant now = clock.instant();
+          if (room.prequeueOpensAt() != null
+              && now.isBefore(room.prequeueOpensAt())
+              && now.isBefore(room.salesStartsAt())) {
+            throw new AdmissionDomainException("ROOM_NOT_OPEN", "Waiting room has not opened yet");
+          }
           boolean isPrequeue =
               room.queueOrderPolicy() == QueueOrderPolicy.RANDOMIZED_PREQUEUE_THEN_FIFO
                   && !room.cohortFrozen()
                   && now.isBefore(room.salesStartsAt());
-          Long rank = isPrequeue ? null : repository.findMaxAssignedRank(command.campaignId()) + 1L;
+          Long rank;
+          if (isPrequeue) {
+            rank = null;
+          } else {
+            WaitingRoom lockedRoom =
+                repository
+                    .findRoomForUpdate(command.campaignId())
+                    .orElseThrow(
+                        () ->
+                            new AdmissionDomainException(
+                                "ROOM_NOT_FOUND",
+                                "Waiting room not found: " + command.campaignId()));
+            if (lockedRoom.status() == RoomStatus.CLOSED
+                || !now.isBefore(lockedRoom.salesEndsAt())) {
+              throw new AdmissionDomainException("ROOM_CLOSED", "Waiting room is closed");
+            }
+            if (lockedRoom.queueOrderPolicy() == QueueOrderPolicy.RANDOMIZED_PREQUEUE_THEN_FIFO
+                && !lockedRoom.cohortFrozen()) {
+              throw new AdmissionDomainException(
+                  "COHORT_FREEZE_PENDING",
+                  "Prequeue cohort freeze is in progress; retry join shortly");
+            }
+            long currentMax = repository.findMaxAssignedRank(command.campaignId());
+            lockedRoom.syncNextRankAtLeast(currentMax, now);
+            rank = lockedRoom.allocateNextRank(now);
+            repository.saveRoom(lockedRoom);
+          }
           QueueEntry created =
               repository.saveEntry(
                   new QueueEntry(

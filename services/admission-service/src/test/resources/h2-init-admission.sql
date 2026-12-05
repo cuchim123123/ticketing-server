@@ -10,10 +10,17 @@ CREATE TABLE waiting_rooms (
     freeze_seed_hex    VARCHAR(128),
     frozen_at          TIMESTAMP WITH TIME ZONE,
     served_position    BIGINT NOT NULL DEFAULT 0,
+    next_rank          BIGINT NOT NULL DEFAULT 0,
     effective_revision BIGINT NOT NULL DEFAULT 1,
     version            BIGINT NOT NULL DEFAULT 0,
     created_at         TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at         TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE TABLE waiting_room_performances (
+    campaign_id    UUID NOT NULL REFERENCES waiting_rooms (campaign_id) ON DELETE CASCADE,
+    performance_id UUID NOT NULL,
+    PRIMARY KEY (campaign_id, performance_id)
 );
 
 CREATE TABLE queue_entries (

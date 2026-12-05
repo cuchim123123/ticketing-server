@@ -2,10 +2,12 @@ package ticketing.catalog.modules.performance.application.commands.recordcancell
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import ticketing.catalog.modules.performance.application.exceptions.PerformanceNotFoundException;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceIdGenerator;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceLifecyclePort;
@@ -56,7 +58,7 @@ public final class RecordCancellationBarrierAckHandler {
         () -> {
           Performance performance =
               repository
-                  .findById(new PerformanceId(command.performanceId()))
+                  .findByIdForUpdate(new PerformanceId(command.performanceId()))
                   .orElseThrow(
                       () ->
                           new PerformanceNotFoundException(
@@ -85,6 +87,7 @@ public final class RecordCancellationBarrierAckHandler {
               participant,
               opId,
               command.sealedReservationCount(),
+              command.sealedReservationIds(),
               now);
           Set<String> acked =
               lifecyclePort.findAcknowledgedParticipants(performance.id().value(), "CANCEL");
@@ -95,6 +98,12 @@ public final class RecordCancellationBarrierAckHandler {
               && acked.containsAll(REQUIRED_PARTICIPANTS)) {
             performance.completeCancellation(now);
             saved = repository.save(performance);
+            List<UUID> sealedIds =
+                lifecyclePort.collectSealedReservationIds(saved.id().value(), "CANCEL");
+            String sealedIdsArray =
+                sealedIds.stream()
+                    .map(id -> "\"" + id + "\"")
+                    .collect(Collectors.joining(",", "[", "]"));
             String payload =
                 "{\"performanceId\":\""
                     + saved.id().value()
@@ -102,6 +111,8 @@ public final class RecordCancellationBarrierAckHandler {
                     + saved.eventId().value()
                     + "\",\"sealedReservationCount\":"
                     + totalSealed
+                    + ",\"sealedReservationIds\":"
+                    + sealedIdsArray
                     + ",\"cancellationEffective\":true,\"financialResolutionComplete\":false}";
             lifecyclePort.enqueueOutbox(
                 idGenerator.nextMessageId(),

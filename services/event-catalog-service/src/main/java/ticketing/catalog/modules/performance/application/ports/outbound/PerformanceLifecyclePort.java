@@ -32,9 +32,25 @@ public interface PerformanceLifecyclePort {
       int sealedReservationCount,
       Instant now);
 
+  default void recordBarrierAck(
+      UUID performanceId,
+      String barrierType,
+      String participant,
+      UUID operationId,
+      int sealedReservationCount,
+      List<UUID> sealedReservationIds,
+      Instant now) {
+    recordBarrierAck(
+        performanceId, barrierType, participant, operationId, sealedReservationCount, now);
+  }
+
   Set<String> findAcknowledgedParticipants(UUID performanceId, String barrierType);
 
   int sumSealedReservationCount(UUID performanceId, String barrierType);
+
+  default List<UUID> collectSealedReservationIds(UUID performanceId, String barrierType) {
+    return List.of();
+  }
 
   List<OutboxEntrySummary> listOutboxEventsForAggregate(UUID aggregateId);
 }

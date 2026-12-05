@@ -26,7 +26,8 @@ public final class ListEventCampaignsController {
         auth != null
             && auth.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
-                .anyMatch("ROLE_ORGANIZER_ADMIN"::equals);
+                .anyMatch(
+                    a -> "ROLE_ORGANIZER_ADMIN".equals(a) || "ROLE_INTERNAL_SERVICE".equals(a));
     Set<UUID> groups =
         auth == null
             ? Set.of()

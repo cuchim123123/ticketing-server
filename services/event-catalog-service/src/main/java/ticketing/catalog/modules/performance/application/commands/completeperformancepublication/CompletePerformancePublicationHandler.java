@@ -2,7 +2,9 @@ package ticketing.catalog.modules.performance.application.commands.completeperfo
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import ticketing.catalog.modules.performance.application.exceptions.PerformanceNotFoundException;
 import ticketing.catalog.modules.performance.application.ports.outbound.PerformanceIdGenerator;
@@ -14,6 +16,8 @@ import ticketing.catalog.modules.performance.domain.valueobjects.PerformanceStat
 import ticketing.catalog.sharedkernel.transaction.TransactionRunner;
 
 public final class CompletePerformancePublicationHandler {
+  private static final Set<String> REQUIRED_PARTICIPANTS = Set.of("INVENTORY", "TICKETING");
+
   private final PerformanceRepository repository;
   private final PerformanceLifecyclePort lifecyclePort;
   private final PerformanceIdGenerator idGenerator;
@@ -43,18 +47,19 @@ public final class CompletePerformancePublicationHandler {
         command.producer() == null || command.producer().isBlank()
             ? "inventory-reservation-service"
             : command.producer();
+    String participant = normalizeParticipant(producer);
     return transactions.execute(
         () -> {
           Performance performance =
               repository
-                  .findById(new PerformanceId(command.performanceId()))
+                  .findByIdForUpdate(new PerformanceId(command.performanceId()))
                   .orElseThrow(
                       () ->
                           new PerformanceNotFoundException(
                               "Performance not found: " + command.performanceId()));
           boolean firstDelivery =
               lifecyclePort.recordInboxOnce(
-                  msgId, producer, opId, "InventoryInitializedReply", now);
+                  msgId, producer, opId, "PublicationAck:" + participant, now);
           if (!firstDelivery) {
             return new CompletePerformancePublicationResult(
                 performance.id().value(),
@@ -63,11 +68,14 @@ public final class CompletePerformancePublicationHandler {
                 performance.updatedAt());
           }
           lifecyclePort.recordBarrierAck(
-              performance.id().value(), "PUBLISH", "INVENTORY", opId, 0, now);
-          boolean transitioning = performance.status() == PerformanceStatus.PUBLISHING;
-          performance.completePublication(now);
-          Performance saved = repository.save(performance);
-          if (transitioning) {
+              performance.id().value(), "PUBLISH", participant, opId, 0, now);
+          Set<String> acked =
+              lifecyclePort.findAcknowledgedParticipants(performance.id().value(), "PUBLISH");
+          Performance saved = performance;
+          if (performance.status() == PerformanceStatus.PUBLISHING
+              && acked.containsAll(REQUIRED_PARTICIPANTS)) {
+            performance.completePublication(now);
+            saved = repository.save(performance);
             lifecyclePort.enqueueOutbox(
                 idGenerator.nextMessageId(),
                 "Performance",
@@ -89,5 +97,13 @@ public final class CompletePerformancePublicationHandler {
           return new CompletePerformancePublicationResult(
               saved.id().value(), saved.status().name(), false, saved.updatedAt());
         });
+  }
+
+  private static String normalizeParticipant(String raw) {
+    String upper = raw.trim().toUpperCase(Locale.ROOT);
+    if (upper.contains("TICKETING")) {
+      return "TICKETING";
+    }
+    return "INVENTORY";
   }
 }

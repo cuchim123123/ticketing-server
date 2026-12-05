@@ -10,6 +10,7 @@ import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignLi
 import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampaignRepository;
 import ticketing.campaign.modules.campaign.domain.aggregates.SalesCampaign;
 import ticketing.campaign.modules.campaign.domain.entities.CampaignOffer;
+import ticketing.campaign.modules.campaign.domain.valueobjects.AdmissionMode;
 import ticketing.campaign.modules.campaign.domain.valueobjects.CampaignId;
 import ticketing.campaign.modules.campaign.domain.valueobjects.CampaignStatus;
 import ticketing.campaign.modules.campaign.domain.valueobjects.OfferId;
@@ -43,7 +44,7 @@ public final class AdjustOfferAllocationHandler {
         () -> {
           SalesCampaign campaign =
               repository
-                  .findById(new CampaignId(command.campaignId()))
+                  .findByIdForUpdate(new CampaignId(command.campaignId()))
                   .orElseThrow(
                       () ->
                           new CampaignNotFoundException(
@@ -57,18 +58,64 @@ public final class AdjustOfferAllocationHandler {
                   now);
           SalesCampaign saved = repository.save(campaign);
           if (saved.status() == CampaignStatus.ACTIVE) {
+            boolean controlled = saved.admissionPolicy().mode() == AdmissionMode.CONTROLLED;
+            StringBuilder offerJson = new StringBuilder();
+            offerJson
+                .append("{\"offerId\":\"")
+                .append(updated.id().value())
+                .append("\",\"performanceId\":\"")
+                .append(updated.performanceId())
+                .append("\",\"categoryId\":\"")
+                .append(updated.categoryId())
+                .append("\",\"offerVersion\":")
+                .append(saved.revision())
+                .append(",\"priceMinorUnits\":")
+                .append(updated.price().amountMinorUnits())
+                .append(",\"currency\":\"")
+                .append(updated.price().currency())
+                .append("\",\"sourceType\":\"")
+                .append(updated.inventorySource().type().name())
+                .append("\"");
+            if (updated.inventorySource().requestedAllocationQuantity() != null) {
+              offerJson
+                  .append(",\"requestedAllocationQuantity\":")
+                  .append(updated.inventorySource().requestedAllocationQuantity());
+            }
+            if (updated.inventorySource().quantityCap() != null) {
+              offerJson.append(",\"quantityCap\":").append(updated.inventorySource().quantityCap());
+            }
+            offerJson
+                .append(",\"startsAt\":\"")
+                .append(saved.window().startsAt())
+                .append("\",\"endsAt\":\"")
+                .append(saved.window().endsAt())
+                .append("\",\"customerLimit\":")
+                .append(saved.purchasePolicy().customerLimit())
+                .append(",\"requiresPermit\":")
+                .append(controlled)
+                .append('}');
             String payload =
                 "{\"campaignId\":\""
                     + saved.id().value()
+                    + "\",\"eventId\":\""
+                    + saved.eventId()
                     + "\",\"offerId\":\""
                     + updated.id().value()
+                    + "\",\"performanceId\":\""
+                    + updated.performanceId()
+                    + "\",\"categoryId\":\""
+                    + updated.categoryId()
+                    + "\",\"visibility\":\""
+                    + saved.eligibilityPolicy().visibility().name()
                     + "\",\"revision\":"
                     + saved.revision()
                     + ",\"requestedAllocationQuantity\":"
                     + updated.inventorySource().requestedAllocationQuantity()
                     + ",\"quantityCap\":"
                     + updated.inventorySource().quantityCap()
-                    + "}";
+                    + ",\"offers\":["
+                    + offerJson
+                    + "]}";
             lifecyclePort.enqueueOutbox(
                 idGenerator.nextMessageId(),
                 "SalesCampaign",

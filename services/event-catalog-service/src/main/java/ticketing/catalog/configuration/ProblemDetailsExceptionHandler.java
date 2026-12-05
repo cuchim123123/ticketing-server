@@ -1,5 +1,6 @@
 package ticketing.catalog.configuration;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -49,9 +50,17 @@ public class ProblemDetailsExceptionHandler {
     return pd;
   }
 
-  @ExceptionHandler({EventConflictException.class, PerformanceConflictException.class})
+  @ExceptionHandler({
+    EventConflictException.class,
+    PerformanceConflictException.class,
+    DataIntegrityViolationException.class
+  })
   ProblemDetail handleConflict(RuntimeException ex) {
-    ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+    String detail =
+        ex instanceof DataIntegrityViolationException
+            ? "Schedule overlap or uniqueness constraint violated"
+            : ex.getMessage();
+    ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, detail);
     pd.setTitle("Conflict");
     return pd;
   }

@@ -13,6 +13,17 @@ public final class ListEventPerformancesHandler {
 
   public ListEventPerformancesResult handle(ListEventPerformancesQuery query) {
     Objects.requireNonNull(query, "query required");
-    return new ListEventPerformancesResult(performanceReadPort.listViewsByEventId(query.eventId()));
+    var all = performanceReadPort.listViewsByEventId(query.eventId());
+    if (query.includeUnpublished()) {
+      return new ListEventPerformancesResult(all);
+    }
+    return new ListEventPerformancesResult(
+        all.stream()
+            .filter(
+                p ->
+                    "PUBLISHED".equals(p.status())
+                        || "COMPLETED".equals(p.status())
+                        || "CANCELLED".equals(p.status()))
+            .toList());
   }
 }

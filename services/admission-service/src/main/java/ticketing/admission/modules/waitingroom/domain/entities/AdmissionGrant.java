@@ -51,6 +51,14 @@ public final class AdmissionGrant {
     this.status = GrantStatus.CONSUMED;
   }
 
+  public void markExpired() {
+    this.status = GrantStatus.EXPIRED;
+  }
+
+  public void markRevoked() {
+    this.status = GrantStatus.REVOKED;
+  }
+
   public UUID id() {
     return id;
   }

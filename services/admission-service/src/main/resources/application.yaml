@@ -39,6 +39,9 @@ management:
   metrics:
     tags:
       service: admission-service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   tracing:
     propagation:
       type: w3c
@@ -72,3 +75,9 @@ ticketing:
     kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
     events-topic: ${ADMISSION_EVENTS_TOPIC:ticketing.admission.events.v1}
     workers-enabled: ${ADMISSION_WORKERS_ENABLED:true}
+    kafka-relay-enabled: ${ADMISSION_KAFKA_RELAY_ENABLED:true}
+    instance-id: ${ADMISSION_INSTANCE_ID:}
+    signing-key-id: ${ADMISSION_SIGNING_KEY_ID:admission-es256-v1}
+    signing-private-key-pem: ${ADMISSION_SIGNING_PRIVATE_KEY_PEM:}
+    signing-public-key-pem: ${ADMISSION_SIGNING_PUBLIC_KEY_PEM:}
+    allow-ephemeral-signing-key: ${ADMISSION_ALLOW_EPHEMERAL_SIGNING_KEY:false}

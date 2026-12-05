@@ -32,6 +32,9 @@ public class PerformanceBarrierJpaEntity {
   @Column(name = "sealed_reservation_count", nullable = false)
   private int sealedReservationCount;
 
+  @Column(name = "sealed_reservation_ids_json", columnDefinition = "TEXT")
+  private String sealedReservationIdsJson;
+
   @Column(name = "acknowledged_at", nullable = false)
   private Instant acknowledgedAt;
 
@@ -43,12 +46,14 @@ public class PerformanceBarrierJpaEntity {
       String participant,
       UUID operationId,
       int sealedReservationCount,
+      String sealedReservationIdsJson,
       Instant acknowledgedAt) {
     this.performanceId = performanceId;
     this.barrierType = barrierType;
     this.participant = participant;
     this.operationId = operationId;
     this.sealedReservationCount = sealedReservationCount;
+    this.sealedReservationIdsJson = sealedReservationIdsJson;
     this.acknowledgedAt = acknowledgedAt;
   }
 
@@ -58,6 +63,10 @@ public class PerformanceBarrierJpaEntity {
 
   public int getSealedReservationCount() {
     return sealedReservationCount;
+  }
+
+  public String getSealedReservationIdsJson() {
+    return sealedReservationIdsJson;
   }
 
   public static final class BarrierKey implements Serializable {

@@ -2,4 +2,8 @@ package ticketing.catalog.modules.performance.application.queries.listeventperfo
 
 import java.util.UUID;
 
-public record ListEventPerformancesQuery(UUID eventId) {}
+public record ListEventPerformancesQuery(UUID eventId, boolean includeUnpublished) {
+  public ListEventPerformancesQuery(UUID eventId) {
+    this(eventId, true);
+  }
+}

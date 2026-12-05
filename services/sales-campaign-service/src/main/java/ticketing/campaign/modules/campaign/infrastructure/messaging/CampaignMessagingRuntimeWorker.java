@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -12,9 +15,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -38,15 +44,17 @@ import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.S
 import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
 /**
- * Production outbox relay (SQS FIFO + Kafka) and SQS FIFO consumers for {@code
- * campaign-replies.fifo} (activation barrier ACKs) and {@code campaign-commands.fifo} (performance
- * cancellation barrier {@code CancelPerformanceCampaigns}).
+ * Reliable outbox relay ({@code FOR UPDATE SKIP LOCKED}, awaited Kafka/SQS ACKs, exponential
+ * backoff, optional Kafka relay toggle for Debezium coexistence) and SQS FIFO consumers for {@code
+ * campaign-replies.fifo} and {@code campaign-commands.fifo}.
  */
 public final class CampaignMessagingRuntimeWorker {
   private static final Logger LOGGER =
       LoggerFactory.getLogger(CampaignMessagingRuntimeWorker.class);
+  private static final long KAFKA_ACK_TIMEOUT_SECONDS = 5L;
 
   private final boolean enabled;
+  private final boolean kafkaRelayEnabled;
   private final SpringDataCampaignOutboxRepository outboxRepository;
   private final SpringDataSalesCampaignRepository campaignRepository;
   private final SpringDataCampaignOfferRepository offerRepository;
@@ -56,14 +64,17 @@ public final class CampaignMessagingRuntimeWorker {
   private final SqsClient sqsClient;
   private final KafkaTemplate<String, String> kafkaTemplate;
   private final ObjectMapper objectMapper;
+  private final Clock clock;
   private final String commandsQueueName;
   private final String repliesQueueName;
   private final String catalogRepliesQueueName;
   private final String eventsTopic;
+  private final ConcurrentHashMap<String, String> queueUrlCache = new ConcurrentHashMap<>();
   private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(3);
 
   public CampaignMessagingRuntimeWorker(
       boolean enabled,
+      boolean kafkaRelayEnabled,
       SpringDataCampaignOutboxRepository outboxRepository,
       SpringDataSalesCampaignRepository campaignRepository,
       SpringDataCampaignOfferRepository offerRepository,
@@ -73,11 +84,13 @@ public final class CampaignMessagingRuntimeWorker {
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
+      Clock clock,
       String commandsQueueName,
       String repliesQueueName,
       String catalogRepliesQueueName,
       String eventsTopic) {
     this.enabled = enabled;
+    this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
     this.campaignRepository =
         Objects.requireNonNull(campaignRepository, "campaignRepository required");
@@ -90,6 +103,7 @@ public final class CampaignMessagingRuntimeWorker {
     this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient required");
     this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "kafkaTemplate required");
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.clock = Objects.requireNonNull(clock, "clock required");
     this.commandsQueueName =
         Objects.requireNonNull(commandsQueueName, "commandsQueueName required");
     this.repliesQueueName = Objects.requireNonNull(repliesQueueName, "repliesQueueName required");
@@ -103,9 +117,9 @@ public final class CampaignMessagingRuntimeWorker {
     if (!enabled) {
       return;
     }
-    executor.scheduleWithFixedDelay(this::relayOutbox, 300, 300, TimeUnit.MILLISECONDS);
-    executor.scheduleWithFixedDelay(this::pollReplies, 400, 400, TimeUnit.MILLISECONDS);
-    executor.scheduleWithFixedDelay(this::pollCommands, 450, 450, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(this::relayOutboxSafe, 300, 300, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(this::pollRepliesSafe, 400, 400, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(this::pollCommandsSafe, 450, 450, TimeUnit.MILLISECONDS);
     LOGGER.info(
         "CampaignMessagingRuntimeWorker started (outbox + {} + {})",
         repliesQueueName,
@@ -117,47 +131,86 @@ public final class CampaignMessagingRuntimeWorker {
     executor.shutdownNow();
   }
 
-  public void relayOutbox() {
-    List<CampaignOutboxJpaEntity> pending =
-        transactions.execute(
-            () -> outboxRepository.findTop25ByStatusOrderByOccurredAtAsc("PENDING"));
-    for (CampaignOutboxJpaEntity row : pending) {
-      try {
-        Map<String, Object> env = new LinkedHashMap<>();
-        env.put("eventId", row.getId().toString());
-        env.put("commandType", row.getEventType());
-        env.put("eventType", row.getEventType());
-        env.put("aggregateId", row.getAggregateId().toString());
-        env.put(
-            "operationId",
-            row.getOperationId() != null
-                ? row.getOperationId().toString()
-                : row.getId().toString());
-        env.put("payload", objectMapper.readTree(row.getPayloadJson()));
-        String body = objectMapper.writeValueAsString(env);
+  private void relayOutboxSafe() {
+    try {
+      relayOutbox();
+    } catch (Throwable ex) {
+      LOGGER.warn("Campaign outbox relay cycle error: {}", ex.getMessage());
+    }
+  }
 
-        if ("SQS".equalsIgnoreCase(row.getDestinationType())) {
-          String queue = normalizeFifoQueue(row.getTopicOrQueue());
-          sqsClient.sendMessage(
-              SendMessageRequest.builder()
-                  .queueUrl(queueUrl(queue))
-                  .messageGroupId(row.getPartitionOrGroupKey())
-                  .messageDeduplicationId(row.getId().toString())
-                  .messageBody(body)
-                  .build());
-        } else {
-          kafkaTemplate.send(eventsTopic, row.getPartitionOrGroupKey(), body);
-        }
-        transactions.execute(
-            () -> {
-              row.markPublished();
+  private void pollRepliesSafe() {
+    try {
+      pollReplies();
+    } catch (Throwable ex) {
+      LOGGER.warn("Campaign reply poll cycle error: {}", ex.getMessage());
+    }
+  }
+
+  private void pollCommandsSafe() {
+    try {
+      pollCommands();
+    } catch (Throwable ex) {
+      LOGGER.warn("Campaign command poll cycle error: {}", ex.getMessage());
+    }
+  }
+
+  public void relayOutbox() {
+    transactions.execute(
+        () -> {
+          Instant now = clock.instant();
+          List<CampaignOutboxJpaEntity> pending = outboxRepository.findClaimableBatch(now);
+          for (CampaignOutboxJpaEntity row : pending) {
+            boolean isSqs = "SQS".equalsIgnoreCase(row.getDestinationType());
+            if (!isSqs && !kafkaRelayEnabled) {
+              continue;
+            }
+            try {
+              Map<String, Object> env = new LinkedHashMap<>();
+              env.put("eventId", row.getId().toString());
+              env.put("commandType", row.getEventType());
+              env.put("eventType", row.getEventType());
+              env.put("aggregateId", row.getAggregateId().toString());
+              env.put(
+                  "operationId",
+                  row.getOperationId() != null
+                      ? row.getOperationId().toString()
+                      : row.getId().toString());
+              env.put("payload", objectMapper.readTree(row.getPayloadJson()));
+              String body = objectMapper.writeValueAsString(env);
+
+              if (isSqs) {
+                String queue = normalizeFifoQueue(row.getTopicOrQueue());
+                sqsClient.sendMessage(
+                    SendMessageRequest.builder()
+                        .queueUrl(queueUrl(queue))
+                        .messageGroupId(row.getPartitionOrGroupKey())
+                        .messageDeduplicationId(row.getId().toString())
+                        .messageBody(body)
+                        .build());
+              } else {
+                kafkaTemplate
+                    .send(eventsTopic, row.getPartitionOrGroupKey(), body)
+                    .get(KAFKA_ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+              }
+              row.markPublished(clock.instant());
+              outboxRepository.save(row);
+            } catch (InterruptedException ex) {
+              Thread.currentThread().interrupt();
+              row.recordFailure(clock.instant());
               outboxRepository.save(row);
               return null;
-            });
-      } catch (JsonProcessingException | RuntimeException ex) {
-        LOGGER.warn("Campaign outbox relay error id={}: {}", row.getId(), ex.getMessage());
-      }
-    }
+            } catch (JsonProcessingException
+                | ExecutionException
+                | TimeoutException
+                | RuntimeException ex) {
+              LOGGER.warn("Campaign outbox relay error id={}: {}", row.getId(), ex.getMessage());
+              row.recordFailure(clock.instant());
+              outboxRepository.save(row);
+            }
+          }
+          return null;
+        });
   }
 
   public void pollReplies() {
@@ -168,12 +221,12 @@ public final class CampaignMessagingRuntimeWorker {
               .receiveMessage(
                   ReceiveMessageRequest.builder()
                       .queueUrl(qUrl)
-                      .maxNumberOfMessages(5)
+                      .maxNumberOfMessages(10)
                       .waitTimeSeconds(1)
                       .build())
               .messages();
       for (Message msg : messages) {
-        if (handleReply(msg.body())) {
+        if (handleReply(msg.messageId(), msg.body())) {
           sqsClient.deleteMessage(
               DeleteMessageRequest.builder()
                   .queueUrl(qUrl)
@@ -194,12 +247,12 @@ public final class CampaignMessagingRuntimeWorker {
               .receiveMessage(
                   ReceiveMessageRequest.builder()
                       .queueUrl(qUrl)
-                      .maxNumberOfMessages(5)
+                      .maxNumberOfMessages(10)
                       .waitTimeSeconds(1)
                       .build())
               .messages();
       for (Message msg : messages) {
-        if (handleCommand(msg.body())) {
+        if (handleCommand(msg.messageId(), msg.body())) {
           sqsClient.deleteMessage(
               DeleteMessageRequest.builder()
                   .queueUrl(qUrl)
@@ -212,7 +265,7 @@ public final class CampaignMessagingRuntimeWorker {
     }
   }
 
-  private boolean handleReply(String body) {
+  private boolean handleReply(String sqsMessageId, String body) {
     try {
       JsonNode node = objectMapper.readTree(body);
       String replyType = node.path("replyType").asText("");
@@ -221,7 +274,13 @@ public final class CampaignMessagingRuntimeWorker {
       }
       UUID campaignId = UUID.fromString(node.path("aggregateId").asText());
       String participant = node.path("participant").asText("INVENTORY");
-      UUID opId = parseUuidOrRandom(node.path("operationId").asText(""));
+      UUID opId = parseUuidOrDerived(node.path("operationId").asText(""), sqsMessageId + ":op");
+      UUID msgId =
+          parseUuidOrDerived(
+              node.path("messageId").asText(""),
+              (sqsMessageId != null && !sqsMessageId.isBlank())
+                  ? sqsMessageId
+                  : (replyType + ":" + campaignId + ":" + participant + ":" + opId));
       long revision = node.path("revision").asLong(0L);
       if (revision <= 0L) {
         revision =
@@ -233,23 +292,29 @@ public final class CampaignMessagingRuntimeWorker {
                         .orElse(1L));
       }
       completeActivationHandler.handle(
-          new CompleteCampaignActivationCommand(
-              campaignId, revision, participant, UUID.randomUUID(), opId));
+          new CompleteCampaignActivationCommand(campaignId, revision, participant, msgId, opId));
       return true;
     } catch (JsonProcessingException | IllegalArgumentException ex) {
-      LOGGER.warn("Ignoring malformed campaign reply: {}", ex.getMessage());
-      return true;
+      LOGGER.warn("Malformed campaign reply left for DLQ redrive: {}", ex.getMessage());
+      return false;
+    } catch (RuntimeException ex) {
+      LOGGER.warn("Transient failure handling campaign reply (will retry): {}", ex.getMessage());
+      return false;
     }
   }
 
-  private boolean handleCommand(String body) {
+  private boolean handleCommand(String sqsMessageId, String body) {
     try {
       JsonNode root = objectMapper.readTree(body);
       String type = root.path("commandType").asText(root.path("eventType").asText(""));
       JsonNode payload =
           root.has("payload") && root.get("payload").isObject() ? root.get("payload") : root;
-      String opIdStr = root.path("operationId").asText(UUID.randomUUID().toString());
-      UUID opId = parseUuidOrRandom(opIdStr);
+      String rawOpId = root.path("operationId").asText("");
+      UUID opId =
+          parseUuidOrDerived(
+              rawOpId,
+              (sqsMessageId != null && !sqsMessageId.isBlank()) ? sqsMessageId + ":op" : body);
+      String opIdStr = opId.toString();
 
       if ("CancelPerformanceCampaigns".equals(type)
           || "PerformanceCancellationBarrier".equals(type)) {
@@ -265,20 +330,11 @@ public final class CampaignMessagingRuntimeWorker {
                   return ids;
                 });
         for (UUID campId : campaignIds) {
-          try {
-            SalesCampaignJpaEntity entity =
-                transactions.execute(() -> campaignRepository.findById(campId).orElse(null));
-            if (entity != null
-                && ("ACTIVATING".equals(entity.getStatus())
-                    || "ACTIVE".equals(entity.getStatus()))) {
-              closeCampaignHandler.handle(new CloseCampaignCommand(campId, reason, opId));
-            }
-          } catch (RuntimeException ex) {
-            LOGGER.warn(
-                "Could not close campaign {} for cancelled perf {}: {}",
-                campId,
-                perfId,
-                ex.getMessage());
+          SalesCampaignJpaEntity entity =
+              transactions.execute(() -> campaignRepository.findById(campId).orElse(null));
+          if (entity != null
+              && ("ACTIVATING".equals(entity.getStatus()) || "ACTIVE".equals(entity.getStatus()))) {
+            closeCampaignHandler.handle(new CloseCampaignCommand(campId, reason, opId));
           }
         }
         Map<String, Object> ack = new LinkedHashMap<>();
@@ -297,16 +353,20 @@ public final class CampaignMessagingRuntimeWorker {
         return true;
       }
       return true;
-    } catch (JsonProcessingException | IllegalArgumentException | SdkException ex) {
-      LOGGER.warn("Campaign command handling error: {}", ex.getMessage());
-      return true;
+    } catch (JsonProcessingException | IllegalArgumentException ex) {
+      LOGGER.warn("Malformed campaign command left for DLQ redrive: {}", ex.getMessage());
+      return false;
+    } catch (RuntimeException ex) {
+      LOGGER.warn("Transient failure handling campaign command (will retry): {}", ex.getMessage());
+      return false;
     }
   }
 
   private String queueUrl(String queueName) {
-    return sqsClient
-        .getQueueUrl(GetQueueUrlRequest.builder().queueName(queueName).build())
-        .queueUrl();
+    return queueUrlCache.computeIfAbsent(
+        queueName,
+        name ->
+            sqsClient.getQueueUrl(GetQueueUrlRequest.builder().queueName(name).build()).queueUrl());
   }
 
   private static String normalizeFifoQueue(String raw) {
@@ -317,11 +377,14 @@ public final class CampaignMessagingRuntimeWorker {
     return raw;
   }
 
-  private static UUID parseUuidOrRandom(String raw) {
+  private static UUID parseUuidOrDerived(String raw, String fallbackSeed) {
     try {
-      return UUID.fromString(raw);
+      if (raw != null && !raw.isBlank()) {
+        return UUID.fromString(raw.trim());
+      }
     } catch (IllegalArgumentException ex) {
-      return UUID.randomUUID();
+      LOGGER.debug("Invalid UUID '{}'; deriving deterministic fallback UUID", raw);
     }
+    return UUID.nameUUIDFromBytes(fallbackSeed.getBytes(StandardCharsets.UTF_8));
   }
 }

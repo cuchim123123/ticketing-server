@@ -245,9 +245,21 @@ final class CampaignLifecycleIT {
     assertEquals(HttpStatus.BAD_REQUEST, reopenResp.getStatusCode());
 
     List<CampaignOutboxSummary> outbox = lifecyclePort.listOutboxEventsForAggregate(campaignId);
-    assertTrue(outbox.stream().anyMatch(e -> "PrepareCampaignAllocation".equals(e.eventType())));
+    assertTrue(
+        outbox.stream()
+            .anyMatch(
+                e ->
+                    "PrepareCampaignAllocation".equals(e.eventType())
+                        && e.payloadJson().contains("\"visibility\":\"PUBLIC\"")
+                        && e.payloadJson().contains("\"eligibleCustomerGroupIds\":[]")));
     assertTrue(outbox.stream().anyMatch(e -> "PrepareWaitingRoom".equals(e.eventType())));
     assertTrue(outbox.stream().anyMatch(e -> "CampaignActivated".equals(e.eventType())));
+    assertTrue(
+        outbox.stream()
+            .anyMatch(
+                e ->
+                    "AdjustCampaignAllocation".equals(e.eventType())
+                        && e.payloadJson().contains("\"offers\":[")));
     assertTrue(outbox.stream().anyMatch(e -> "CloseCampaignAllocation".equals(e.eventType())));
     assertTrue(outbox.stream().anyMatch(e -> "CloseWaitingRoom".equals(e.eventType())));
     assertTrue(outbox.stream().anyMatch(e -> "CampaignClosed".equals(e.eventType())));

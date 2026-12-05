@@ -17,6 +17,7 @@ public final class GetEventHandler {
     EventSummary event =
         eventReadPort
             .findSummaryById(query.eventId())
+            .filter(e -> query.includeUnpublished() || "PUBLISHED".equals(e.status()))
             .orElseThrow(() -> new EventNotFoundException("Event not found: " + query.eventId()));
     return new GetEventResult(
         event.eventId(),

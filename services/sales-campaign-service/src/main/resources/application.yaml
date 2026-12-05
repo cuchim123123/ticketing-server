@@ -39,6 +39,9 @@ management:
   metrics:
     tags:
       service: sales-campaign-service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   tracing:
     propagation:
       type: w3c
@@ -69,3 +72,4 @@ ticketing:
       catalog-grpc-port: ${CATALOG_GRPC_PORT:9183}
       grpc-port: ${GRPC_PORT:9184}
       workers-enabled: ${CAMPAIGN_WORKERS_ENABLED:true}
+      kafka-relay-enabled: ${CAMPAIGN_KAFKA_RELAY_ENABLED:true}

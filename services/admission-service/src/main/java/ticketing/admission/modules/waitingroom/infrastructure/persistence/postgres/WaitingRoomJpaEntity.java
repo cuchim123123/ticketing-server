@@ -45,6 +45,9 @@ public class WaitingRoomJpaEntity {
   @Column(name = "served_position", nullable = false)
   private long servedPosition;
 
+  @Column(name = "next_rank", nullable = false)
+  private long nextRank;
+
   @Column(name = "effective_revision", nullable = false)
   private long effectiveRevision;
 
@@ -72,6 +75,7 @@ public class WaitingRoomJpaEntity {
       String freezeSeedHex,
       Instant frozenAt,
       long servedPosition,
+      long nextRank,
       long effectiveRevision,
       long version,
       Instant createdAt,
@@ -87,6 +91,7 @@ public class WaitingRoomJpaEntity {
     this.freezeSeedHex = freezeSeedHex;
     this.frozenAt = frozenAt;
     this.servedPosition = servedPosition;
+    this.nextRank = nextRank;
     this.effectiveRevision = effectiveRevision;
     this.version = version;
     this.createdAt = createdAt;
@@ -155,6 +160,14 @@ public class WaitingRoomJpaEntity {
 
   public void setServedPosition(long servedPosition) {
     this.servedPosition = servedPosition;
+  }
+
+  public long getNextRank() {
+    return nextRank;
+  }
+
+  public void setNextRank(long nextRank) {
+    this.nextRank = nextRank;
   }
 
   public long getEffectiveRevision() {

@@ -16,10 +16,15 @@ public record CampaignInfrastructureProperties(
     String catalogGrpcHost,
     int catalogGrpcPort,
     int grpcPort,
-    boolean workersEnabled) {
+    boolean workersEnabled,
+    Boolean kafkaRelayEnabled) {
 
   public String effectiveSqsEndpoint() {
-    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint : "http://127.0.0.1:4566";
+    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint.trim() : null;
+  }
+
+  public boolean effectiveKafkaRelayEnabled() {
+    return kafkaRelayEnabled == null || kafkaRelayEnabled;
   }
 
   public String effectiveAwsRegion() {
