@@ -59,6 +59,9 @@ public class BookingOutboxJpaEntity {
   @Column(name = "next_attempt_at", nullable = false)
   private Instant nextAttemptAt;
 
+  @Column(name = "published_at")
+  private Instant publishedAt;
+
   protected BookingOutboxJpaEntity() {}
 
   public BookingOutboxJpaEntity(
@@ -128,7 +131,29 @@ public class BookingOutboxJpaEntity {
     return operationId;
   }
 
-  public void markPublished() {
+  public int getAttemptCount() {
+    return attemptCount;
+  }
+
+  public Instant getNextAttemptAt() {
+    return nextAttemptAt;
+  }
+
+  public Instant getPublishedAt() {
+    return publishedAt;
+  }
+
+  public void markPublished(Instant now) {
     this.status = "PUBLISHED";
+    this.publishedAt = now;
+  }
+
+  public void recordFailure(Instant now) {
+    this.attemptCount = this.attemptCount + 1;
+    long delaySeconds = Math.min(60L, 1L << Math.min(6, this.attemptCount));
+    this.nextAttemptAt = now.plusSeconds(delaySeconds);
+    if (this.attemptCount >= 20) {
+      this.status = "FAILED";
+    }
   }
 }

@@ -4,4 +4,5 @@ public record InitiateAttemptRequest(
     String preferredProviderCode,
     String idempotencyKey,
     String returnUrl,
+    String paymentMethodId,
     boolean confirmImmediately) {}

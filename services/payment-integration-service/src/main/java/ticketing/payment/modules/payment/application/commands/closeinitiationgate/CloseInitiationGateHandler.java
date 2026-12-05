@@ -37,7 +37,7 @@ public final class CloseInitiationGateHandler {
                           repository.saveClosureTombstone(
                               new PaymentClosureTombstone(cmd.bookingId(), reason, now)));
 
-          Optional<PaymentSession> existing = repository.findByBookingId(cmd.bookingId());
+          Optional<PaymentSession> existing = repository.findByBookingIdForUpdate(cmd.bookingId());
           if (existing.isEmpty()) {
             // INV-012: Absent session + durable closure tombstone means zero payment attempts exist
             // and late initiation is permanently blocked -> safe for unpaid release.

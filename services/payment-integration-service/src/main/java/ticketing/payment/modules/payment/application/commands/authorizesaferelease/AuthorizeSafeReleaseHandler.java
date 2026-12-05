@@ -50,7 +50,8 @@ public final class AuthorizeSafeReleaseHandler {
             return new AuthorizeSafeReleaseResult(
                 auth.bookingId(), true, auth.id(), null, auth.authorizedAt());
           }
-          Optional<PaymentSession> sessionOpt = repository.findByBookingId(command.bookingId());
+          Optional<PaymentSession> sessionOpt =
+              repository.findByBookingIdForUpdate(command.bookingId());
           if (sessionOpt.isEmpty()) {
             Optional<PaymentClosureTombstone> tombstone =
                 repository.findClosureTombstone(command.bookingId());

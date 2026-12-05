@@ -29,7 +29,8 @@ public final class PrepareSessionController {
                 request.performanceId(),
                 request.customerId(),
                 request.amountMinorUnits(),
-                request.currency()));
+                request.currency(),
+                request.checkoutDeadline()));
     return ResponseEntity.status(res.alreadyExisted() ? HttpStatus.OK : HttpStatus.CREATED)
         .body(
             new PrepareSessionResponse(

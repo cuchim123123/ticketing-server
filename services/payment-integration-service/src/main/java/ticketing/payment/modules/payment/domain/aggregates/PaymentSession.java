@@ -26,6 +26,7 @@ public final class PaymentSession {
   private final UUID performanceId;
   private final UUID customerId;
   private final PaymentMoney amount;
+  private final Instant checkoutDeadline;
   private InitiationGateStatus initiationGateStatus;
   private CollectionStatus collectionStatus;
   private ProviderCode activeProviderCode;
@@ -41,6 +42,7 @@ public final class PaymentSession {
       UUID performanceId,
       UUID customerId,
       PaymentMoney amount,
+      Instant checkoutDeadline,
       InitiationGateStatus initiationGateStatus,
       CollectionStatus collectionStatus,
       ProviderCode activeProviderCode,
@@ -54,6 +56,7 @@ public final class PaymentSession {
     this.performanceId = Objects.requireNonNull(performanceId, "performanceId required");
     this.customerId = Objects.requireNonNull(customerId, "customerId required");
     this.amount = Objects.requireNonNull(amount, "amount required");
+    this.checkoutDeadline = checkoutDeadline;
     this.initiationGateStatus =
         Objects.requireNonNull(initiationGateStatus, "initiationGateStatus required");
     this.collectionStatus = Objects.requireNonNull(collectionStatus, "collectionStatus required");
@@ -72,12 +75,24 @@ public final class PaymentSession {
       UUID customerId,
       PaymentMoney amount,
       Instant now) {
+    return open(id, bookingId, performanceId, customerId, amount, null, now);
+  }
+
+  public static PaymentSession open(
+      PaymentSessionId id,
+      UUID bookingId,
+      UUID performanceId,
+      UUID customerId,
+      PaymentMoney amount,
+      Instant checkoutDeadline,
+      Instant now) {
     return new PaymentSession(
         id,
         bookingId,
         performanceId,
         customerId,
         amount,
+        checkoutDeadline,
         InitiationGateStatus.OPEN,
         CollectionStatus.NOT_COLLECTED,
         null,
@@ -102,12 +117,45 @@ public final class PaymentSession {
       Instant createdAt,
       Instant updatedAt,
       List<PaymentAttempt> attempts) {
+    return reconstitute(
+        id,
+        bookingId,
+        performanceId,
+        customerId,
+        amount,
+        null,
+        initiationGateStatus,
+        collectionStatus,
+        activeProviderCode,
+        collectedProviderCode,
+        version,
+        createdAt,
+        updatedAt,
+        attempts);
+  }
+
+  public static PaymentSession reconstitute(
+      PaymentSessionId id,
+      UUID bookingId,
+      UUID performanceId,
+      UUID customerId,
+      PaymentMoney amount,
+      Instant checkoutDeadline,
+      InitiationGateStatus initiationGateStatus,
+      CollectionStatus collectionStatus,
+      ProviderCode activeProviderCode,
+      ProviderCode collectedProviderCode,
+      long version,
+      Instant createdAt,
+      Instant updatedAt,
+      List<PaymentAttempt> attempts) {
     return new PaymentSession(
         id,
         bookingId,
         performanceId,
         customerId,
         amount,
+        checkoutDeadline,
         initiationGateStatus,
         collectionStatus,
         activeProviderCode,
@@ -124,9 +172,14 @@ public final class PaymentSession {
       String idempotencyKey,
       Instant now) {
     Objects.requireNonNull(providerCapabilities, "providerCapabilities required");
+    Objects.requireNonNull(now, "now required");
     if (initiationGateStatus != InitiationGateStatus.OPEN) {
       throw new PaymentDomainException(
           "Cannot register payment attempt when initiation gate is CLOSED");
+    }
+    if (checkoutDeadline != null && !now.isBefore(checkoutDeadline)) {
+      throw new PaymentDomainException(
+          "Cannot register payment attempt: checkout deadline has expired");
     }
     if (collectionStatus == CollectionStatus.COLLECTED) {
       throw new PaymentDomainException(
@@ -159,7 +212,7 @@ public final class PaymentSession {
     attempts.add(created);
     this.activeProviderCode = providerCapabilities.providerCode();
     this.collectionStatus = CollectionStatus.UNRESOLVED;
-    this.updatedAt = Objects.requireNonNull(now, "now required");
+    this.updatedAt = now;
     return created;
   }
 
@@ -169,6 +222,29 @@ public final class PaymentSession {
       ProviderOutcomeClassification outcome,
       String providerReference,
       String reason,
+      Instant now) {
+    return recordProviderOutcome(
+        attemptId,
+        sourceProviderCode,
+        outcome,
+        providerReference,
+        reason,
+        this.initiationGateStatus == InitiationGateStatus.CLOSED,
+        now);
+  }
+
+  /**
+   * Records an authoritative provider outcome. Quarantines ONLY when inventory release was already
+   * authorized ({@code releaseAlreadyAuthorized}) or a distinct attempt already collected funds
+   * (double charge), preserving CV-25 late-collection recovery prior to release authorization.
+   */
+  public boolean recordProviderOutcome(
+      PaymentAttemptId attemptId,
+      ProviderCode sourceProviderCode,
+      ProviderOutcomeClassification outcome,
+      String providerReference,
+      String reason,
+      boolean releaseAlreadyAuthorized,
       Instant now) {
     PaymentAttempt attempt =
         attempts.stream()
@@ -192,8 +268,7 @@ public final class PaymentSession {
                       .filter(a -> a.status() == AttemptStatus.CONFIRMED_COLLECTED)
                       .count()
                   > 1;
-      if (this.initiationGateStatus == InitiationGateStatus.CLOSED
-          || alreadyCollectedOnAnotherAttempt) {
+      if (releaseAlreadyAuthorized || alreadyCollectedOnAnotherAttempt) {
         requiresQuarantine = true;
       }
       this.collectionStatus = CollectionStatus.COLLECTED;
@@ -265,6 +340,10 @@ public final class PaymentSession {
 
   public PaymentMoney amount() {
     return amount;
+  }
+
+  public Instant checkoutDeadline() {
+    return checkoutDeadline;
   }
 
   public InitiationGateStatus initiationGateStatus() {

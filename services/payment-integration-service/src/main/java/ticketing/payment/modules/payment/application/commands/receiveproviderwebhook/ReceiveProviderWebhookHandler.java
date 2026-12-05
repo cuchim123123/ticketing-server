@@ -42,7 +42,7 @@ public final class ReceiveProviderWebhookHandler {
                     new PaymentProviderUnavailableException(
                         "Payment provider adapter is not configured: " + providerCode.value()));
     Instant now = clock.instant();
-    // Signature verification runs outside the database transaction.
+    // Signature verification runs strictly outside the database transaction on raw UTF-8 bytes.
     PaymentProviderPort.VerifiedWebhookEvent verified =
         adapter.verifyAndParseWebhook(cmd.rawBody(), cmd.headers(), now);
     return transactions.execute(
@@ -54,13 +54,21 @@ public final class ReceiveProviderWebhookHandler {
             return new ReceiveProviderWebhookResult(
                 providerCode.value(), verified.providerEventId(), true, false);
           }
+          if (verified.ignored() || verified.attemptId() == null) {
+            return new ReceiveProviderWebhookResult(
+                providerCode.value(), verified.providerEventId(), false, false);
+          }
           PaymentSession session =
               sessionRepository
-                  .findByAttemptId(new PaymentAttemptId(verified.attemptId()))
+                  .findByAttemptIdForUpdate(new PaymentAttemptId(verified.attemptId()))
                   .orElseThrow(
                       () ->
                           new PaymentSessionNotFoundException(
                               "Payment session not found for attempt: " + verified.attemptId()));
+          boolean releaseAlreadyAuthorized =
+              sessionRepository
+                  .findReleaseAuthorizationByBookingId(session.bookingId())
+                  .isPresent();
           boolean quarantined =
               session.recordProviderOutcome(
                   new PaymentAttemptId(verified.attemptId()),
@@ -68,14 +76,15 @@ public final class ReceiveProviderWebhookHandler {
                   verified.classification(),
                   verified.providerReference(),
                   verified.reason(),
+                  releaseAlreadyAuthorized,
                   now);
-          sessionRepository.save(session);
+          sessionRepository.save(session, quarantined);
           if (quarantined) {
             sessionRepository.recordQuarantine(
                 session.id().value(),
                 session.bookingId(),
                 providerCode,
-                "LATE_OR_DUPLICATE_COLLECTION_AFTER_CLOSURE");
+                "LATE_OR_DUPLICATE_COLLECTION_AFTER_RELEASE_AUTH");
           }
           return new ReceiveProviderWebhookResult(
               providerCode.value(), verified.providerEventId(), false, quarantined);

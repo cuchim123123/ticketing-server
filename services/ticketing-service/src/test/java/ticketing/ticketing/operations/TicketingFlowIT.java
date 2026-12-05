@@ -38,6 +38,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import ticketing.ticketing.bootstrap.TicketingApplication;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingOutboxRepository;
 
 @ActiveProfiles("test")
 @SpringBootTest(
@@ -71,6 +72,7 @@ final class TicketingFlowIT {
 
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
+  @Autowired private SpringDataTicketingOutboxRepository outboxRepository;
 
   @Test
   void enforcesEs256IssuancePreIssuanceTombstoneNoStoreRetrievalAnd32ThreadSingleUseCheckIn()
@@ -302,6 +304,181 @@ final class TicketingFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.CONFLICT, pastIssue.getStatusCode());
     assertEquals("ISSUANCE_PAST_CHECKIN_CLOSE", pastIssue.getBody().get("errorCode").asText());
+
+    // 7. ISS-008: Calling block-entitlement on ALREADY-BLOCKED entitlement (after CloseGate) MUST
+    // still emit BookingEntitlementBlocked outbox reply so paid organizer-cancellation refunds
+    // never deadlock!
+    long blockedOutboxBefore =
+        outboxRepository.findAll().stream()
+            .filter(
+                r ->
+                    "BookingEntitlementBlocked".equals(r.getEventType())
+                        && activeBooking.equals(r.getAggregateId()))
+            .count();
+    ResponseEntity<JsonNode> orgCancelBlock =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + activeBooking + "/block-entitlement",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "performanceId",
+                    perfId.toString(),
+                    "customerId",
+                    customerId.toString(),
+                    "cancellationType",
+                    "ORGANIZER",
+                    "reason",
+                    "ORGANIZER_CANCELLED"),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, orgCancelBlock.getStatusCode());
+    long blockedOutboxAfter =
+        outboxRepository.findAll().stream()
+            .filter(
+                r ->
+                    "BookingEntitlementBlocked".equals(r.getEventType())
+                        && activeBooking.equals(r.getAggregateId()))
+            .count();
+    assertEquals(
+        blockedOutboxBefore + 1,
+        blockedOutboxAfter,
+        "ISS-008: Already-BLOCKED entitlement MUST emit BookingEntitlementBlocked reply");
+
+    // 8. Multi-line issuance + mandatory performanceId on check-in + closed gate credential block +
+    // duplicate Authorization 401
+    UUID multiPerf = UUID.randomUUID();
+    UUID catA = UUID.randomUUID();
+    UUID catB = UUID.randomUUID();
+    restTemplate.exchange(
+        "/api/v1/internal/performance-gates",
+        HttpMethod.POST,
+        jsonEntity(
+            Map.of(
+                "performanceId", multiPerf.toString(),
+                "checkInOpensAt", now.minusSeconds(600L).toString(),
+                "checkInClosesAt", now.plusSeconds(7200L).toString(),
+                "cancellationEnabled", true,
+                "cancellationDeadline", now.plusSeconds(3600L).toString()),
+            serviceToken),
+        JsonNode.class);
+    UUID multiBooking = UUID.randomUUID();
+    ResponseEntity<JsonNode> multiIssued =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + multiBooking + "/issue-tickets",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "performanceId",
+                    multiPerf.toString(),
+                    "customerId",
+                    customerId.toString(),
+                    "lines",
+                    List.of(
+                        Map.of("lineIndex", 0, "categoryId", catA.toString(), "quantity", 2),
+                        Map.of("lineIndex", 1, "categoryId", catB.toString(), "quantity", 1))),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, multiIssued.getStatusCode());
+    assertEquals(3, multiIssued.getBody().get("issuedTicketCount").asInt());
+
+    // 9. ISS-009: Concurrent RedeemTicket vs BlockBookingEntitlement MUST be mutually exclusive
+    // (never BOTH admitted AND blocked!)
+    UUID raceBooking = UUID.randomUUID();
+    ResponseEntity<JsonNode> raceIssued =
+        restTemplate.exchange(
+            "/api/v1/internal/bookings/" + raceBooking + "/issue-tickets",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "performanceId", multiPerf.toString(),
+                    "categoryId", catA.toString(),
+                    "customerId", customerId.toString(),
+                    "quantity", 1),
+                serviceToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, raceIssued.getStatusCode());
+    UUID raceTicketId = UUID.fromString(raceIssued.getBody().get("ticketIds").get(0).asText());
+    String raceJws =
+        restTemplate
+            .exchange(
+                "/api/v1/tickets/" + raceTicketId + "/credential",
+                HttpMethod.GET,
+                authHeaders(customerToken),
+                JsonNode.class)
+            .getBody()
+            .get("credential")
+            .get("credentialJws")
+            .asText();
+    ExecutorService racePool = Executors.newFixedThreadPool(2);
+    CountDownLatch raceReady = new CountDownLatch(2);
+    CountDownLatch raceStart = new CountDownLatch(1);
+    Future<Boolean> redeemWinner =
+        racePool.submit(
+            () -> {
+              raceReady.countDown();
+              raceStart.await();
+              ResponseEntity<JsonNode> r =
+                  restTemplate.exchange(
+                      "/api/v1/gate/check-in",
+                      HttpMethod.POST,
+                      jsonEntity(
+                          Map.of("credentialJws", raceJws, "performanceId", multiPerf.toString()),
+                          operatorToken),
+                      JsonNode.class);
+              return r.getStatusCode() == HttpStatus.OK && r.getBody().get("admitted").asBoolean();
+            });
+    Future<Boolean> blockWinner =
+        racePool.submit(
+            () -> {
+              raceReady.countDown();
+              raceStart.await();
+              ResponseEntity<JsonNode> b =
+                  restTemplate.exchange(
+                      "/api/v1/internal/bookings/" + raceBooking + "/block-entitlement",
+                      HttpMethod.POST,
+                      jsonEntity(
+                          Map.of(
+                              "performanceId",
+                              multiPerf.toString(),
+                              "customerId",
+                              customerId.toString(),
+                              "cancellationType",
+                              "ORDINARY"),
+                          serviceToken),
+                      JsonNode.class);
+              return b.getStatusCode() == HttpStatus.OK;
+            });
+    raceReady.await();
+    raceStart.countDown();
+    boolean admitted = redeemWinner.get();
+    boolean blocked = blockWinner.get();
+    racePool.shutdown();
+    assertTrue(
+        admitted ^ blocked,
+        "ISS-009: Concurrent RedeemTicket and ordinary BlockBookingEntitlement must be strictly"
+            + " mutually exclusive (admitted="
+            + admitted
+            + ", blocked="
+            + blocked
+            + ")");
+
+    // Missing performanceId on gate check-in MUST fail validation with 400 BAD_REQUEST
+    ResponseEntity<String> missingPerfScan =
+        restTemplate.exchange(
+            "/api/v1/gate/check-in",
+            HttpMethod.POST,
+            jsonEntity(Map.of("credentialJws", t2Jws), operatorToken),
+            String.class);
+    assertEquals(HttpStatus.BAD_REQUEST, missingPerfScan.getStatusCode());
+
+    // Duplicate Authorization header returns 401 UNAUTHORIZED
+    HttpHeaders dupAuth = new HttpHeaders();
+    dupAuth.add("Authorization", "Bearer " + customerToken);
+    dupAuth.add("Authorization", "Bearer " + customerToken);
+    ResponseEntity<String> dupResp =
+        restTemplate.exchange(
+            "/api/v1/tickets", HttpMethod.GET, new HttpEntity<>(dupAuth), String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupResp.getStatusCode());
   }
 
   private HttpEntity<Void> authHeaders(String token) {

@@ -12,6 +12,7 @@ import ticketing.booking.modules.booking.application.ports.outbound.BookingRepos
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.modules.booking.domain.entities.CancellationIntent;
 import ticketing.booking.modules.booking.domain.exceptions.BookingDomainException;
+import ticketing.booking.modules.booking.domain.valueobjects.CancellationIntentType;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
 
 public final class ApplyPaymentOutcomeHandler {
@@ -45,7 +46,7 @@ public final class ApplyPaymentOutcomeHandler {
         () -> {
           Booking booking =
               repository
-                  .findById(command.bookingId())
+                  .findByIdForUpdate(command.bookingId())
                   .orElseThrow(
                       () ->
                           new BookingNotFoundException(
@@ -72,11 +73,22 @@ public final class ApplyPaymentOutcomeHandler {
             if (honoredWithdrawal && intent != null) {
               intent.markHonored();
               repository.saveCancellationIntent(intent);
+              boolean isOrganizer =
+                  intent.intentType() == CancellationIntentType.ORGANIZER_CANCELLATION;
+              String cancelType = isOrganizer ? "ORGANIZER" : "WITHDRAWAL_PRECEDED_COLLECTION";
+              String cancelReason =
+                  isOrganizer
+                      ? "ORGANIZER_CANCELLED_PERFORMANCE"
+                      : "WITHDRAWAL_PRECEDED_LATE_COLLECTION";
               messaging.appendTimeline(
                   idGenerator.nextId(),
                   saved.id(),
-                  "LATE_COLLECTION_WITHDRAWAL_HONORED",
-                  "Verified collection arrived after eligible unpaid withdrawal; blocking entitlement for refund (CV-25)",
+                  isOrganizer
+                      ? "LATE_COLLECTION_ORGANIZER_CANCELLATION_HONORED"
+                      : "LATE_COLLECTION_WITHDRAWAL_HONORED",
+                  isOrganizer
+                      ? "Verified collection arrived after organizer performance cancellation; blocking entitlement for full refund"
+                      : "Verified collection arrived after eligible unpaid withdrawal; blocking entitlement for refund (CV-25)",
                   now);
               String payload =
                   "{\"bookingId\":\""
@@ -87,7 +99,11 @@ public final class ApplyPaymentOutcomeHandler {
                       + saved.performanceId()
                       + "\",\"customerId\":\""
                       + saved.customerId()
-                      + "\",\"reason\":\"WITHDRAWAL_PRECEDED_LATE_COLLECTION\"}";
+                      + "\",\"cancellationType\":\""
+                      + cancelType
+                      + "\",\"reason\":\""
+                      + cancelReason
+                      + "\"}";
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
                   "Booking",
@@ -121,6 +137,29 @@ public final class ApplyPaymentOutcomeHandler {
                   "PAYMENT_VERIFIED_CONFIRMED",
                   "Authoritative payment verification confirmed booking; committing inventory & issuing tickets",
                   now);
+              StringBuilder linesJson = new StringBuilder("[");
+              boolean firstLine = true;
+              for (var line : saved.lines()) {
+                if (!firstLine) {
+                  linesJson.append(',');
+                }
+                firstLine = false;
+                linesJson
+                    .append("{\"lineIndex\":")
+                    .append(line.lineIndex())
+                    .append(",\"offerId\":\"")
+                    .append(line.offerId())
+                    .append("\",\"categoryId\":\"")
+                    .append(line.categoryId())
+                    .append("\",\"quantity\":")
+                    .append(line.quantity())
+                    .append(",\"unitPriceMinor\":")
+                    .append(line.unitPriceMinor())
+                    .append(",\"currency\":\"")
+                    .append(line.currency())
+                    .append("\"}");
+              }
+              linesJson.append(']');
               String payload =
                   "{\"bookingId\":\""
                       + saved.id()
@@ -134,6 +173,8 @@ public final class ApplyPaymentOutcomeHandler {
                       + saved.customerId()
                       + "\",\"quantity\":"
                       + saved.quantity()
+                      + ",\"lines\":"
+                      + linesJson
                       + "}";
               messaging.enqueueOutbox(
                   idGenerator.nextId(),

@@ -38,7 +38,7 @@ public final class StartCheckoutHandler {
         () -> {
           Booking booking =
               repository
-                  .findById(command.bookingId())
+                  .findByIdForUpdate(command.bookingId())
                   .orElseThrow(
                       () ->
                           new BookingNotFoundException(

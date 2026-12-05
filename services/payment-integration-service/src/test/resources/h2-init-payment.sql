@@ -9,6 +9,7 @@ CREATE TABLE payment_sessions (
     collection_status       VARCHAR(24) NOT NULL CHECK (collection_status IN ('NOT_COLLECTED', 'UNRESOLVED', 'COLLECTED')),
     active_provider_code    VARCHAR(32),
     collected_provider_code VARCHAR(32),
+    checkout_deadline       TIMESTAMP WITH TIME ZONE,
     version                 BIGINT NOT NULL DEFAULT 0 CHECK (version >= 0),
     created_at              TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at              TIMESTAMP WITH TIME ZONE NOT NULL
@@ -112,4 +113,17 @@ CREATE TABLE release_authorizations (
     payment_session_id UUID,
     reason             VARCHAR(160) NOT NULL,
     authorized_at      TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE TABLE performance_payment_gates (
+    performance_id UUID PRIMARY KEY,
+    gate_status    VARCHAR(16) NOT NULL CHECK (gate_status IN ('OPEN', 'CLOSED')),
+    updated_at     TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE TABLE scheduler_leases (
+    lease_name VARCHAR(96) PRIMARY KEY,
+    owner_id   VARCHAR(128) NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL
 );

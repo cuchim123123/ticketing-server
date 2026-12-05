@@ -42,6 +42,9 @@ public class PaymentSessionJpaEntity {
   @Column(name = "collected_provider_code", length = 32)
   private String collectedProviderCode;
 
+  @Column(name = "checkout_deadline")
+  private Instant checkoutDeadline;
+
   @Version
   @Column(name = "version", nullable = false)
   private long version;
@@ -65,6 +68,7 @@ public class PaymentSessionJpaEntity {
       String collectionStatus,
       String activeProviderCode,
       String collectedProviderCode,
+      Instant checkoutDeadline,
       long version,
       Instant createdAt,
       Instant updatedAt) {
@@ -78,6 +82,7 @@ public class PaymentSessionJpaEntity {
     this.collectionStatus = collectionStatus;
     this.activeProviderCode = activeProviderCode;
     this.collectedProviderCode = collectedProviderCode;
+    this.checkoutDeadline = checkoutDeadline;
     this.version = version;
     this.createdAt = createdAt;
     this.updatedAt = updatedAt;
@@ -137,6 +142,10 @@ public class PaymentSessionJpaEntity {
 
   public void setCollectedProviderCode(String collectedProviderCode) {
     this.collectedProviderCode = collectedProviderCode;
+  }
+
+  public Instant getCheckoutDeadline() {
+    return checkoutDeadline;
   }
 
   public long getVersion() {

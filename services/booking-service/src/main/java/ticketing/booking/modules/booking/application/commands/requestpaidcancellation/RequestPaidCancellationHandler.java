@@ -46,7 +46,7 @@ public final class RequestPaidCancellationHandler {
         () -> {
           Booking booking =
               repository
-                  .findById(command.bookingId())
+                  .findByIdForUpdate(command.bookingId())
                   .orElseThrow(
                       () ->
                           new BookingNotFoundException(

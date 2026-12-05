@@ -1,9 +1,11 @@
 server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8087}
   shutdown: graceful
 
 management:
   server:
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
     port: ${MANAGEMENT_PORT:9087}
   endpoints:
     web:
@@ -13,14 +15,34 @@ management:
     health:
       probes:
         enabled: true
+      show-details: never
+  metrics:
+    tags:
+      service: booking-service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+  tracing:
+    propagation:
+      type: w3c
+  otlp:
+    tracing:
+      timeout: 2s
+      export:
+        enabled: ${OTEL_TRACES_EXPORT_ENABLED:false}
 
 spring:
   application:
     name: booking-service
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
   datasource:
     url: ${BOOKING_DB_URL:${SPRING_DATASOURCE_URL:jdbc:postgresql://127.0.0.1:5432/booking_db}}
     username: ${BOOKING_DB_USER:${SPRING_DATASOURCE_USERNAME:booking_app}}
     password: ${BOOKING_DB_PASSWORD:${SPRING_DATASOURCE_PASSWORD:local-booking-pass}}
+    hikari:
+      maximum-pool-size: ${BOOKING_DB_MAX_POOL:16}
+      connection-timeout: 5000
   jpa:
     open-in-view: false
     hibernate:
@@ -46,3 +68,5 @@ ticketing:
       events-topic: ${BOOKING_EVENTS_TOPIC:ticketing.booking.events.v1}
       grpc-port: ${GRPC_PORT:9187}
       workers-enabled: ${BOOKING_WORKERS_ENABLED:true}
+      kafka-relay-enabled: ${BOOKING_KAFKA_RELAY_ENABLED:true}
+      instance-id: ${BOOKING_INSTANCE_ID:}

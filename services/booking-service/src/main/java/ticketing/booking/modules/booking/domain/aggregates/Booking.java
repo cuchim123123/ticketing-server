@@ -1,10 +1,12 @@
 package ticketing.booking.modules.booking.domain.aggregates;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import ticketing.booking.modules.booking.domain.entities.CancellationIntent;
 import ticketing.booking.modules.booking.domain.exceptions.BookingDomainException;
+import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
 import ticketing.booking.modules.booking.domain.valueobjects.BookingStatus;
 import ticketing.booking.modules.booking.domain.valueobjects.CancellationIntentType;
 import ticketing.booking.modules.booking.domain.valueobjects.FulfillmentStatus;
@@ -28,6 +30,7 @@ public final class Booking {
   private final long unitPriceMinor;
   private final long totalAmountMinor;
   private final String currency;
+  private final List<BookingLine> lines;
   private BookingStatus bookingStatus;
   private PaymentStatus paymentStatus;
   private FulfillmentStatus fulfillmentStatus;
@@ -55,6 +58,7 @@ public final class Booking {
       long unitPriceMinor,
       long totalAmountMinor,
       String currency,
+      List<BookingLine> lines,
       BookingStatus bookingStatus,
       PaymentStatus paymentStatus,
       FulfillmentStatus fulfillmentStatus,
@@ -86,6 +90,10 @@ public final class Booking {
     this.unitPriceMinor = unitPriceMinor;
     this.totalAmountMinor = totalAmountMinor;
     this.currency = Objects.requireNonNull(currency, "currency required");
+    this.lines =
+        (lines == null || lines.isEmpty())
+            ? List.of(new BookingLine(0, offerId, categoryId, quantity, unitPriceMinor, currency))
+            : List.copyOf(lines);
     this.bookingStatus = Objects.requireNonNull(bookingStatus, "bookingStatus required");
     this.paymentStatus = Objects.requireNonNull(paymentStatus, "paymentStatus required");
     this.fulfillmentStatus =
@@ -119,7 +127,51 @@ public final class Booking {
       Instant cancellationDeadline,
       Instant checkInClosesAt,
       Instant now) {
-    long total = Math.multiplyExact(unitPriceMinor, quantity);
+    BookingLine single =
+        new BookingLine(0, offerId, categoryId, quantity, unitPriceMinor, currency);
+    return materializeWithLines(
+        id,
+        reservationId,
+        customerId,
+        eventId,
+        performanceId,
+        campaignId,
+        List.of(single),
+        checkoutDeadline,
+        cancellationEnabled,
+        cancellationDeadline,
+        checkInClosesAt,
+        now);
+  }
+
+  public static Booking materializeWithLines(
+      UUID id,
+      UUID reservationId,
+      UUID customerId,
+      UUID eventId,
+      UUID performanceId,
+      UUID campaignId,
+      List<BookingLine> lines,
+      Instant checkoutDeadline,
+      boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant checkInClosesAt,
+      Instant now) {
+    if (lines == null || lines.isEmpty()) {
+      throw new BookingDomainException("EMPTY_BOOKING_LINES", "At least one booking line required");
+    }
+    BookingLine primary = lines.getFirst();
+    String expectedCurrency = primary.currency();
+    int totalQty = 0;
+    long totalMinor = 0L;
+    for (BookingLine line : lines) {
+      if (!expectedCurrency.equals(line.currency())) {
+        throw new BookingDomainException(
+            "MIXED_CURRENCY", "All booking lines must share currency " + expectedCurrency);
+      }
+      totalQty = Math.addExact(totalQty, line.quantity());
+      totalMinor = Math.addExact(totalMinor, line.lineTotalMinor());
+    }
     return new Booking(
         id,
         reservationId,
@@ -127,12 +179,13 @@ public final class Booking {
         eventId,
         performanceId,
         campaignId,
-        offerId,
-        categoryId,
-        quantity,
-        unitPriceMinor,
-        total,
-        currency,
+        primary.offerId(),
+        primary.categoryId(),
+        totalQty,
+        primary.unitPriceMinor(),
+        totalMinor,
+        expectedCurrency,
+        lines,
         BookingStatus.PREPARING,
         PaymentStatus.PENDING,
         FulfillmentStatus.NOT_STARTED,
@@ -161,6 +214,7 @@ public final class Booking {
       long unitPriceMinor,
       long totalAmountMinor,
       String currency,
+      List<BookingLine> lines,
       BookingStatus bookingStatus,
       PaymentStatus paymentStatus,
       FulfillmentStatus fulfillmentStatus,
@@ -187,6 +241,7 @@ public final class Booking {
         unitPriceMinor,
         totalAmountMinor,
         currency,
+        lines,
         bookingStatus,
         paymentStatus,
         fulfillmentStatus,
@@ -245,8 +300,9 @@ public final class Booking {
     this.updatedAt = now;
 
     if (existingIntent != null
-        && existingIntent.intentType() == CancellationIntentType.UNPAID_WITHDRAWAL
-        && isCancellationEligibleAt(existingIntent.requestedAt())) {
+        && (existingIntent.intentType() == CancellationIntentType.ORGANIZER_CANCELLATION
+            || (existingIntent.intentType() == CancellationIntentType.UNPAID_WITHDRAWAL
+                && isCancellationEligibleAt(existingIntent.requestedAt())))) {
       this.bookingStatus = BookingStatus.CANCELLATION_PENDING;
       return true;
     }
@@ -427,6 +483,10 @@ public final class Booking {
 
   public String currency() {
     return currency;
+  }
+
+  public List<BookingLine> lines() {
+    return lines;
   }
 
   public BookingStatus bookingStatus() {

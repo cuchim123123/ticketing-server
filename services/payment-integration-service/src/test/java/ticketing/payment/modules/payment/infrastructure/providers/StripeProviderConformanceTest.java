@@ -24,6 +24,7 @@ final class StripeProviderConformanceTest {
   @Test
   void executesTwoStepManualConfirmCancelRefundAndValidatesRawBodyHmacSignature() throws Exception {
     AtomicReference<String> lastCreateBody = new AtomicReference<>();
+    AtomicReference<String> lastConfirmBody = new AtomicReference<>();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext(
         "/v1/payment_intents",
@@ -36,9 +37,15 @@ final class StripeProviderConformanceTest {
           if ("POST".equals(method) && "/v1/payment_intents".equals(path)) {
             lastCreateBody.set(reqBody);
             respBytes =
-                "{\"id\":\"pi_test_001\",\"status\":\"requires_confirmation\"}"
+                "{\"id\":\"pi_test_001\",\"client_secret\":\"pi_test_001_secret_xyz\",\"status\":\"requires_confirmation\"}"
                     .getBytes(StandardCharsets.UTF_8);
+          } else if ("POST".equals(method)
+              && path.contains("declined")
+              && path.endsWith("/confirm")) {
+            code = 402;
+            respBytes = "{\"error\":{\"code\":\"card_declined\"}}".getBytes(StandardCharsets.UTF_8);
           } else if ("POST".equals(method) && path.endsWith("/confirm")) {
+            lastConfirmBody.set(reqBody);
             respBytes =
                 "{\"id\":\"pi_test_001\",\"status\":\"succeeded\"}"
                     .getBytes(StandardCharsets.UTF_8);
@@ -82,7 +89,7 @@ final class StripeProviderConformanceTest {
           new StripePaymentProviderAdapter("", "", baseUrl, "", 300L, new ObjectMapper());
       assertFalse(disabled.capabilities().enabled());
 
-      // Step 1: Create PaymentIntent with confirm=false & card-only
+      // Step 1: Create PaymentIntent with confirm=false & card-only, returning client_secret
       UUID attemptId = UUID.randomUUID();
       PaymentProviderPort.ProviderInitiationOutcome init =
           adapter.initiateCharge(
@@ -95,13 +102,20 @@ final class StripeProviderConformanceTest {
                   "https://app.example/return"));
       assertEquals(ProviderOutcomeClassification.PENDING, init.classification());
       assertEquals("pi_test_001", init.providerReference());
+      assertEquals("pi_test_001_secret_xyz", init.clientSecret());
       assertTrue(lastCreateBody.get().contains("confirm=false"));
       assertTrue(lastCreateBody.get().contains("payment_method_types[]=card"));
 
-      // Step 2: Explicit confirm -> CONFIRMED_COLLECTED
+      // Step 2: Explicit confirm MUST NOT hardcode pm_card_visa
       PaymentProviderPort.ProviderStatusOutcome confirmed =
           adapter.confirmCharge("pi_test_001", "idem-confirm-1");
       assertEquals(ProviderOutcomeClassification.CONFIRMED_COLLECTED, confirmed.classification());
+      assertFalse(lastConfirmBody.get().contains("pm_card_visa"));
+
+      // HTTP 402 card decline MUST stay PENDING (collectible until explicit cancel!)
+      PaymentProviderPort.ProviderStatusOutcome declined =
+          adapter.confirmCharge("pi_declined", "pm_real_customer", "idem-decline-1");
+      assertEquals(ProviderOutcomeClassification.PENDING, declined.classification());
 
       // CV-08/18: 404 on inquiry MUST classify as UNKNOWN_OR_NOT_FOUND, NEVER definitively failed!
       PaymentProviderPort.ProviderStatusOutcome notFound =
@@ -114,7 +128,7 @@ final class StripeProviderConformanceTest {
       assertEquals(
           ProviderOutcomeClassification.DEFINITIVELY_CANCELLED, cancelled.classification());
 
-      // Full refund -> confirmed
+      // Full refund & refund status query -> confirmed
       PaymentProviderPort.ProviderRefundOutcome refund =
           adapter.refundCharge(
               new PaymentProviderPort.ProviderRefundRequest(
@@ -125,8 +139,11 @@ final class StripeProviderConformanceTest {
                   "CUSTOMER_CANCELLED"));
       assertTrue(refund.confirmed());
       assertEquals("re_test_001", refund.providerRefundReference());
+      assertTrue(adapter.queryRefundStatus("re_test_001", "idem-ref-1").confirmed());
 
-      // Webhook HMAC-SHA256 verification: valid passes, tampered fails, stale (> 300s) fails!
+      // Webhook HMAC-SHA256 verification: supports multiple v1= signatures (secret rotation),
+      // rejects tampered/stale, classifies payment_intent.payment_failed as PENDING (not failed),
+      // and cleanly ignores non-target Stripe event types.
       Instant now = Instant.parse("2026-12-01T10:00:00Z");
       String rawPayload =
           "{\"id\":\"evt_123\",\"type\":\"payment_intent.succeeded\",\"data\":{\"object\":{\"id\":\"pi_test_001\",\"metadata\":{\"attempt_id\":\""
@@ -138,11 +155,40 @@ final class StripeProviderConformanceTest {
       PaymentProviderPort.VerifiedWebhookEvent parsed =
           adapter.verifyAndParseWebhook(
               rawPayload,
-              Map.of("Stripe-Signature", "t=" + now.getEpochSecond() + ",v1=" + sig),
+              Map.of(
+                  "Stripe-Signature",
+                  "t=" + now.getEpochSecond() + ",v1=0000oldrotatedsig,v1=" + sig),
               now);
       assertEquals("evt_123", parsed.providerEventId());
       assertEquals(attemptId, parsed.attemptId());
+      assertFalse(parsed.ignored());
       assertEquals(ProviderOutcomeClassification.CONFIRMED_COLLECTED, parsed.classification());
+
+      String failedPayload =
+          "{\"id\":\"evt_fail\",\"type\":\"payment_intent.payment_failed\",\"data\":{\"object\":{\"id\":\"pi_test_001\",\"metadata\":{\"attempt_id\":\""
+              + attemptId
+              + "\"}}}}";
+      String failSig =
+          StripePaymentProviderAdapter.computeHmacSha256Hex(
+              whSecret, now.getEpochSecond() + "." + failedPayload);
+      PaymentProviderPort.VerifiedWebhookEvent failedEvent =
+          adapter.verifyAndParseWebhook(
+              failedPayload,
+              Map.of("Stripe-Signature", "t=" + now.getEpochSecond() + ",v1=" + failSig),
+              now);
+      assertEquals(ProviderOutcomeClassification.PENDING, failedEvent.classification());
+
+      String otherPayload =
+          "{\"id\":\"evt_charge_upd\",\"type\":\"charge.updated\",\"data\":{\"object\":{\"id\":\"ch_1\"}}}";
+      String otherSig =
+          StripePaymentProviderAdapter.computeHmacSha256Hex(
+              whSecret, now.getEpochSecond() + "." + otherPayload);
+      PaymentProviderPort.VerifiedWebhookEvent ignoredEvent =
+          adapter.verifyAndParseWebhook(
+              otherPayload,
+              Map.of("Stripe-Signature", "t=" + now.getEpochSecond() + ",v1=" + otherSig),
+              now);
+      assertTrue(ignoredEvent.ignored());
 
       assertThrows(
           WebhookVerificationException.class,

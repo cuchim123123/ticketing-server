@@ -1,12 +1,17 @@
 package ticketing.booking.modules.booking.infrastructure.persistence.postgres;
 
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.modules.booking.domain.entities.CancellationIntent;
+import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
 import ticketing.booking.modules.booking.domain.valueobjects.BookingStatus;
 import ticketing.booking.modules.booking.domain.valueobjects.CancellationIntentType;
 import ticketing.booking.modules.booking.domain.valueobjects.FulfillmentStatus;
@@ -14,17 +19,26 @@ import ticketing.booking.modules.booking.domain.valueobjects.PaymentStatus;
 
 public final class JpaBookingRepository implements BookingRepository {
   private final SpringDataBookingRepository bookingRepo;
+  private final SpringDataBookingLineRepository lineRepo;
   private final SpringDataCancellationIntentRepository intentRepo;
 
   public JpaBookingRepository(
-      SpringDataBookingRepository bookingRepo, SpringDataCancellationIntentRepository intentRepo) {
+      SpringDataBookingRepository bookingRepo,
+      SpringDataBookingLineRepository lineRepo,
+      SpringDataCancellationIntentRepository intentRepo) {
     this.bookingRepo = Objects.requireNonNull(bookingRepo, "bookingRepo required");
+    this.lineRepo = Objects.requireNonNull(lineRepo, "lineRepo required");
     this.intentRepo = Objects.requireNonNull(intentRepo, "intentRepo required");
   }
 
   @Override
   public Optional<Booking> findById(UUID bookingId) {
     return bookingRepo.findById(bookingId).map(this::toDomain);
+  }
+
+  @Override
+  public Optional<Booking> findByIdForUpdate(UUID bookingId) {
+    return bookingRepo.findByIdForUpdate(bookingId).map(this::toDomain);
   }
 
   @Override
@@ -35,6 +49,35 @@ public final class JpaBookingRepository implements BookingRepository {
   @Override
   public List<Booking> findByPerformanceId(UUID performanceId) {
     return bookingRepo.findByPerformanceId(performanceId).stream().map(this::toDomain).toList();
+  }
+
+  @Override
+  public List<Booking> findByPerformanceIdPage(
+      UUID performanceId, UUID afterBookingId, int pageSize) {
+    return bookingRepo
+        .findByPerformanceIdPage(
+            performanceId, afterBookingId, PageRequest.of(0, Math.max(1, pageSize)))
+        .stream()
+        .map(this::toDomain)
+        .toList();
+  }
+
+  @Override
+  public List<Booking> findExpiredUnpaidBookings(Instant now, int limit) {
+    return bookingRepo
+        .findExpiredUnpaidBookings(now, PageRequest.of(0, Math.max(1, limit)))
+        .stream()
+        .map(this::toDomain)
+        .toList();
+  }
+
+  @Override
+  public List<Booking> findUnavailableAtCheckInCloseBookings(Instant now, int limit) {
+    return bookingRepo
+        .findUnavailableAtCheckInCloseBookings(now, PageRequest.of(0, Math.max(1, limit)))
+        .stream()
+        .map(this::toDomain)
+        .toList();
   }
 
   @Override
@@ -70,7 +113,25 @@ public final class JpaBookingRepository implements BookingRepository {
                   booking.version(),
                   booking.createdAt(),
                   booking.updatedAt()));
+      List<BookingLineJpaEntity> lineEntities = new ArrayList<>(booking.lines().size());
+      for (BookingLine line : booking.lines()) {
+        lineEntities.add(
+            new BookingLineJpaEntity(
+                UUID.randomUUID(),
+                saved.getId(),
+                line.lineIndex(),
+                line.offerId(),
+                line.categoryId(),
+                line.quantity(),
+                line.unitPriceMinor(),
+                line.lineTotalMinor(),
+                line.currency()));
+      }
+      lineRepo.saveAllAndFlush(lineEntities);
     } else {
+      if (existing.getVersion() != booking.version()) {
+        throw new ObjectOptimisticLockingFailureException(BookingJpaEntity.class, booking.id());
+      }
       existing.setBookingStatus(booking.bookingStatus().name());
       existing.setPaymentStatus(booking.paymentStatus().name());
       existing.setFulfillmentStatus(booking.fulfillmentStatus().name());
@@ -88,19 +149,20 @@ public final class JpaBookingRepository implements BookingRepository {
     return intentRepo
         .findByBookingId(bookingId)
         .map(
-            row ->
+            e ->
                 new CancellationIntent(
-                    row.getId(),
-                    row.getBookingId(),
-                    CancellationIntentType.valueOf(row.getIntentType()),
-                    row.getRequestedAt(),
-                    row.getReason(),
-                    row.isHonored()));
+                    e.getId(),
+                    e.getBookingId(),
+                    CancellationIntentType.valueOf(e.getIntentType()),
+                    e.getRequestedAt(),
+                    e.getReason(),
+                    e.isHonored()));
   }
 
   @Override
   public CancellationIntent saveCancellationIntent(CancellationIntent intent) {
-    CancellationIntentJpaEntity existing = intentRepo.findById(intent.id()).orElse(null);
+    CancellationIntentJpaEntity existing =
+        intentRepo.findByBookingId(intent.bookingId()).orElse(null);
     CancellationIntentJpaEntity saved;
     if (existing == null) {
       saved =
@@ -126,6 +188,18 @@ public final class JpaBookingRepository implements BookingRepository {
   }
 
   private Booking toDomain(BookingJpaEntity e) {
+    List<BookingLine> lines =
+        lineRepo.findByBookingIdOrderByLineIndexAsc(e.getId()).stream()
+            .map(
+                l ->
+                    new BookingLine(
+                        l.getLineIndex(),
+                        l.getOfferId(),
+                        l.getCategoryId(),
+                        l.getQuantity(),
+                        l.getUnitPriceMinor(),
+                        l.getCurrency()))
+            .toList();
     return Booking.reconstitute(
         e.getId(),
         e.getReservationId(),
@@ -139,6 +213,7 @@ public final class JpaBookingRepository implements BookingRepository {
         e.getUnitPriceMinor(),
         e.getTotalAmountMinor(),
         e.getCurrency(),
+        lines,
         BookingStatus.valueOf(e.getBookingStatus()),
         PaymentStatus.valueOf(e.getPaymentStatus()),
         FulfillmentStatus.valueOf(e.getFulfillmentStatus()),

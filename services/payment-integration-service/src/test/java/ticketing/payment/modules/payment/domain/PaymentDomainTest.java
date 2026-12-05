@@ -196,4 +196,75 @@ final class PaymentDomainTest {
             t0.plusSeconds(9));
     assertEquals(ProviderCode.of("zalopay"), refund.providerCode());
   }
+
+  @Test
+  void enforcesCheckoutDeadlineAndSeparatesCv25LateCollectionFromPostReleaseQuarantine() {
+    Instant t0 = Instant.parse("2026-12-01T10:00:00Z");
+    Instant deadline = t0.plusSeconds(300);
+    PaymentSession expired =
+        PaymentSession.open(
+            new PaymentSessionId(UUID.randomUUID()),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            new PaymentMoney(500_000L, "VND"),
+            deadline,
+            t0);
+    assertThrows(
+        PaymentDomainException.class,
+        () ->
+            expired.registerAttempt(
+                new PaymentAttemptId(UUID.randomUUID()), STRIPE, "idem-exp", deadline));
+
+    // CV-25: Gate closed BEFORE ReleaseAuthorization -> late collection is NOT quarantined
+    PaymentSession cv25 =
+        PaymentSession.open(
+            new PaymentSessionId(UUID.randomUUID()),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            new PaymentMoney(500_000L, "VND"),
+            deadline,
+            t0);
+    PaymentAttempt att =
+        cv25.registerAttempt(
+            new PaymentAttemptId(UUID.randomUUID()), STRIPE, "idem-cv25", t0.plusSeconds(10));
+    cv25.closeInitiationGate(t0.plusSeconds(20));
+    boolean quarantinedBeforeRelease =
+        cv25.recordProviderOutcome(
+            att.id(),
+            ProviderCode.of("stripe"),
+            ProviderOutcomeClassification.CONFIRMED_COLLECTED,
+            "pi_cv25",
+            "succeeded",
+            false,
+            t0.plusSeconds(25));
+    assertFalse(quarantinedBeforeRelease);
+    assertEquals(CollectionStatus.COLLECTED, cv25.collectionStatus());
+
+    // Post-release late collection -> MUST quarantine
+    PaymentSession postRelease =
+        PaymentSession.open(
+            new PaymentSessionId(UUID.randomUUID()),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            new PaymentMoney(500_000L, "VND"),
+            deadline,
+            t0);
+    PaymentAttempt att2 =
+        postRelease.registerAttempt(
+            new PaymentAttemptId(UUID.randomUUID()), STRIPE, "idem-post", t0.plusSeconds(10));
+    postRelease.closeInitiationGate(t0.plusSeconds(20));
+    boolean quarantinedAfterRelease =
+        postRelease.recordProviderOutcome(
+            att2.id(),
+            ProviderCode.of("stripe"),
+            ProviderOutcomeClassification.CONFIRMED_COLLECTED,
+            "pi_post",
+            "succeeded",
+            true,
+            t0.plusSeconds(25));
+    assertTrue(quarantinedAfterRelease);
+  }
 }

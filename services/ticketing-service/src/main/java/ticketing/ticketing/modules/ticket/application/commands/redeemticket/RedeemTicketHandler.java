@@ -16,10 +16,11 @@ import ticketing.ticketing.modules.ticket.domain.valueobjects.TicketStatus;
 import ticketing.ticketing.sharedkernel.transaction.TransactionRunner;
 
 /**
- * ADR-07 Atomic Online Single-Use Check-In Handler (CV-11). Verifies ES256 JWS signature outside DB
- * tx, then inside TransactionRunner checks authoritative gate OPEN & check-in window, checks
- * entitlement ACTIVE, and executes an atomic UNUSED -> USED conditional transition + unique
- * check-in row insert. Under concurrent scans of the same QR, AT MOST ONE returns ADMITTED.
+ * ADR-07 Atomic Online Single-Use Check-In Handler (CV-11, ISS-009). Verifies ES256 JWS signature
+ * outside DB tx, enforces mandatory target performanceId, locks performance_gates (SHARE) ->
+ * booking_entitlements (UPDATE) in deterministic order so check-in and entitlement blocking are
+ * strictly mutually exclusive, and executes atomic UNUSED -> USED transition + unique check-in row
+ * insert.
  */
 public final class RedeemTicketHandler {
   private final TicketingRepository repository;
@@ -41,6 +42,9 @@ public final class RedeemTicketHandler {
   public RedeemTicketResult handle(RedeemTicketCommand command) {
     Objects.requireNonNull(command, "command required");
     Instant now = clock.instant();
+    if (command.performanceId() == null) {
+      return new RedeemTicketResult(false, "PERFORMANCE_REQUIRED", null, null, null, now);
+    }
     if (command.credentialJws() == null || command.credentialJws().isBlank()) {
       return new RedeemTicketResult(
           false, "INVALID_SIGNATURE", null, null, command.performanceId(), now);
@@ -53,15 +57,15 @@ public final class RedeemTicketHandler {
           false, "INVALID_SIGNATURE", null, null, command.performanceId(), now);
     }
     VerifiedQrCredential cred = verifiedOpt.get();
-    if (command.performanceId() != null && !command.performanceId().equals(cred.performanceId())) {
+    if (!command.performanceId().equals(cred.performanceId())) {
       return new RedeemTicketResult(
           false, "WRONG_PERFORMANCE", cred.ticketId(), cred.bookingId(), cred.performanceId(), now);
     }
 
-    // Step 2 (INSIDE DB TX): Authoritative gate + entitlement + atomic UNUSED -> USED transition
+    // Step 2 (INSIDE DB TX): Lock gate (SHARE) -> entitlement (UPDATE) -> atomic UNUSED -> USED
     return transactions.execute(
         () -> {
-          Optional<PerformanceGate> gateOpt = repository.findGate(cred.performanceId());
+          Optional<PerformanceGate> gateOpt = repository.findGateForShare(cred.performanceId());
           if (gateOpt.isEmpty()) {
             return new RedeemTicketResult(
                 false,
@@ -90,7 +94,8 @@ public final class RedeemTicketHandler {
                 cred.performanceId(),
                 now);
           }
-          Optional<BookingEntitlement> entOpt = repository.findEntitlement(cred.bookingId());
+          Optional<BookingEntitlement> entOpt =
+              repository.findEntitlementForUpdate(cred.bookingId());
           if (entOpt.isEmpty() || entOpt.get().entitlementStatus() == EntitlementStatus.BLOCKED) {
             return new RedeemTicketResult(
                 false,

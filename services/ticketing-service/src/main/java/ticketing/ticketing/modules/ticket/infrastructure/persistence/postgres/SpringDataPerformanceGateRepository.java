@@ -10,6 +10,10 @@ import org.springframework.data.repository.query.Param;
 
 public interface SpringDataPerformanceGateRepository
     extends JpaRepository<PerformanceGateJpaEntity, UUID> {
+  @Lock(LockModeType.PESSIMISTIC_READ)
+  @Query("SELECT g FROM PerformanceGateJpaEntity g WHERE g.performanceId = :performanceId")
+  Optional<PerformanceGateJpaEntity> findByIdForShare(@Param("performanceId") UUID performanceId);
+
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("SELECT g FROM PerformanceGateJpaEntity g WHERE g.performanceId = :performanceId")
   Optional<PerformanceGateJpaEntity> findByIdForUpdate(@Param("performanceId") UUID performanceId);

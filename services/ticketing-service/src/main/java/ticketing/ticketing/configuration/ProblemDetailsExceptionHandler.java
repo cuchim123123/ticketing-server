@@ -1,7 +1,9 @@
 package ticketing.ticketing.configuration;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -18,12 +20,26 @@ public class ProblemDetailsExceptionHandler {
                 || "TICKET_ALREADY_USED".equals(ex.errorCode())
                 || "ISSUANCE_PAST_CHECKIN_CLOSE".equals(ex.errorCode())
                 || "CREDENTIAL_UNAVAILABLE_BLOCKED".equals(ex.errorCode())
+                || "CREDENTIAL_NOT_YET_AVAILABLE".equals(ex.errorCode())
+                || "CHECKIN_WINDOW_CLOSED".equals(ex.errorCode())
                 || "PERFORMANCE_GATE_CLOSED".equals(ex.errorCode())
             ? HttpStatus.CONFLICT
             : HttpStatus.BAD_REQUEST;
     ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, ex.getMessage());
     pd.setTitle(ex.errorCode());
     pd.setProperty("errorCode", ex.errorCode());
+    return pd;
+  }
+
+  @ExceptionHandler({
+    ObjectOptimisticLockingFailureException.class,
+    DataIntegrityViolationException.class
+  })
+  ProblemDetail handleConflict(RuntimeException ex) {
+    ProblemDetail pd =
+        ProblemDetail.forStatusAndDetail(
+            HttpStatus.CONFLICT, "Concurrent ticketing state conflict; please retry");
+    pd.setTitle("STATE_CONFLICT");
     return pd;
   }
 

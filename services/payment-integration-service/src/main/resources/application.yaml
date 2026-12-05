@@ -39,6 +39,9 @@ management:
   metrics:
     tags:
       service: payment-integration-service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   tracing:
     propagation:
       type: w3c
@@ -60,15 +63,17 @@ ticketing:
       webhook-signing-secret: ${STRIPE_WEBHOOK_SECRET:}
       api-base-url: ${STRIPE_API_BASE_URL:https://api.stripe.com}
       egress-gateway-url: ${PAYMENT_EGRESS_URL:}
+      egress-auth-token: ${PAYMENT_EGRESS_TOKEN:}
       webhook-tolerance-seconds: ${STRIPE_WEBHOOK_TOLERANCE_SECONDS:300}
     infra:
-      sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
+      sqs-endpoint: ${AWS_SQS_ENDPOINT:}
       aws-region: ${AWS_REGION:ap-southeast-1}
-      aws-access-key: ${AWS_ACCESS_KEY_ID:test}
-      aws-secret-key: ${AWS_SECRET_ACCESS_KEY:test}
+      aws-access-key: ${AWS_ACCESS_KEY_ID:}
+      aws-secret-key: ${AWS_SECRET_ACCESS_KEY:}
       commands-queue-name: ${PAYMENT_COMMANDS_QUEUE:payment-commands.fifo}
       catalog-replies-queue-name: ${CATALOG_REPLIES_QUEUE:catalog-replies.fifo}
       kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
       events-topic: ${PAYMENT_EVENTS_TOPIC:ticketing.payment.events.v1}
       grpc-port: ${GRPC_PORT:9185}
       workers-enabled: ${PAYMENT_WORKERS_ENABLED:true}
+      kafka-relay-enabled: ${PAYMENT_KAFKA_RELAY_ENABLED:true}

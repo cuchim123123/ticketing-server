@@ -14,6 +14,11 @@ public interface PaymentProviderPort {
 
   default ProviderStatusOutcome confirmCharge(
       String providerReference, String confirmIdempotencyKey) {
+    return confirmCharge(providerReference, null, confirmIdempotencyKey);
+  }
+
+  default ProviderStatusOutcome confirmCharge(
+      String providerReference, String paymentMethodId, String confirmIdempotencyKey) {
     return queryStatus(providerReference, confirmIdempotencyKey);
   }
 
@@ -22,6 +27,11 @@ public interface PaymentProviderPort {
   ProviderCancelOutcome cancelCharge(String providerReference, String idempotencyKey);
 
   ProviderRefundOutcome refundCharge(ProviderRefundRequest request);
+
+  default ProviderRefundOutcome queryRefundStatus(
+      String providerRefundReference, String idempotencyKey) {
+    return new ProviderRefundOutcome(false, true, providerRefundReference, "UNSUPPORTED_QUERY");
+  }
 
   VerifiedWebhookEvent verifyAndParseWebhook(
       String rawBody, Map<String, String> headers, Instant receivedAt);
@@ -38,7 +48,16 @@ public interface PaymentProviderPort {
       ProviderOutcomeClassification classification,
       String providerReference,
       String redirectUrl,
-      String reason) {}
+      String clientSecret,
+      String reason) {
+    public ProviderInitiationOutcome(
+        ProviderOutcomeClassification classification,
+        String providerReference,
+        String redirectUrl,
+        String reason) {
+      this(classification, providerReference, redirectUrl, null, reason);
+    }
+  }
 
   record ProviderStatusOutcome(
       ProviderOutcomeClassification classification, String providerReference, String reason) {}
@@ -61,5 +80,15 @@ public interface PaymentProviderPort {
       UUID attemptId,
       String providerReference,
       ProviderOutcomeClassification classification,
-      String reason) {}
+      String reason,
+      boolean ignored) {
+    public VerifiedWebhookEvent(
+        String providerEventId,
+        UUID attemptId,
+        String providerReference,
+        ProviderOutcomeClassification classification,
+        String reason) {
+      this(providerEventId, attemptId, providerReference, classification, reason, false);
+    }
+  }
 }

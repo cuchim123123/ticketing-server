@@ -15,7 +15,14 @@ import ticketing.booking.modules.booking.domain.valueobjects.CancellationIntentT
 import ticketing.booking.modules.booking.domain.valueobjects.PaymentStatus;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
 
+/**
+ * Chunked organizer performance cancellation saga handler (CV-15 / ISS-026). Processes bookings in
+ * bounded keyset-paginated transactions (200 rows/tx) to prevent stadium-scale JVM OOM and lock
+ * timeouts.
+ */
 public final class HandleOrganizerCancellationHandler {
+  private static final int PAGE_SIZE = 200;
+
   private final BookingRepository repository;
   private final BookingMessagingPort messaging;
   private final BookingIdGenerator idGenerator;
@@ -43,87 +50,142 @@ public final class HandleOrganizerCancellationHandler {
     String reason =
         command.reason() == null || command.reason().isBlank()
             ? "ORGANIZER_CANCELLED_PERFORMANCE"
-            : command.reason().trim().replace("\"", "");
-    return transactions.execute(
-        () -> {
-          boolean first =
-              messaging.recordInboxOnce(
-                  msgId, "event-catalog-service", opId, "StartOrganizerCancellationRefunds", now);
-          if (!first) {
-            return new HandleOrganizerCancellationResult(command.performanceId(), 0, 0, 0, true);
-          }
-          List<Booking> bookings = repository.findByPerformanceId(command.performanceId());
-          int refunds = 0;
-          int unpaidClosures = 0;
-          for (Booking booking : bookings) {
-            if (booking.bookingStatus() == BookingStatus.UNPAID_CLOSED
-                || booking.bookingStatus() == BookingStatus.REFUNDED) {
-              continue;
-            }
-            booking.initiateOrganizerCancellation(now);
-            Booking saved = repository.save(booking);
-            if (repository.findCancellationIntent(saved.id()).isEmpty()) {
-              repository.saveCancellationIntent(
-                  new CancellationIntent(
+            : escapeJson(command.reason().trim());
+
+    boolean first =
+        transactions.execute(
+            () ->
+                messaging.recordInboxOnce(
+                    msgId,
+                    "event-catalog-service",
+                    opId,
+                    "StartOrganizerCancellationRefunds",
+                    now));
+    if (!first) {
+      return new HandleOrganizerCancellationResult(command.performanceId(), 0, 0, 0, true);
+    }
+
+    int totalAffected = 0;
+    int totalRefunds = 0;
+    int totalUnpaidClosures = 0;
+    UUID cursor = null;
+
+    while (true) {
+      UUID afterId = cursor;
+      PageProgress page =
+          transactions.execute(
+              () -> {
+                List<Booking> bookings =
+                    repository.findByPerformanceIdPage(command.performanceId(), afterId, PAGE_SIZE);
+                int refunds = 0;
+                int unpaidClosures = 0;
+                UUID lastId = afterId;
+                for (Booking candidate : bookings) {
+                  lastId = candidate.id();
+                  Booking booking = repository.findByIdForUpdate(candidate.id()).orElse(candidate);
+                  if (booking.bookingStatus() == BookingStatus.UNPAID_CLOSED
+                      || booking.bookingStatus() == BookingStatus.REFUNDED) {
+                    continue;
+                  }
+                  booking.initiateOrganizerCancellation(now);
+                  Booking saved = repository.save(booking);
+                  if (repository.findCancellationIntent(saved.id()).isEmpty()) {
+                    repository.saveCancellationIntent(
+                        new CancellationIntent(
+                            idGenerator.nextId(),
+                            saved.id(),
+                            CancellationIntentType.ORGANIZER_CANCELLATION,
+                            now,
+                            reason,
+                            false));
+                  }
+                  if (saved.paymentStatus() == PaymentStatus.COLLECTED) {
+                    refunds++;
+                    messaging.enqueueOutbox(
+                        idGenerator.nextId(),
+                        "Booking",
+                        saved.id(),
+                        saved.version(),
+                        "BlockBookingEntitlement",
+                        "SQS",
+                        "ticketing.commands.fifo",
+                        "performance:" + saved.performanceId(),
+                        opId,
+                        opId,
+                        "{\"bookingId\":\""
+                            + saved.id()
+                            + "\",\"performanceId\":\""
+                            + saved.performanceId()
+                            + "\",\"customerId\":\""
+                            + saved.customerId()
+                            + "\",\"cancellationType\":\"ORGANIZER\"}",
+                        now);
+                  } else {
+                    unpaidClosures++;
+                    messaging.enqueueOutbox(
+                        idGenerator.nextId(),
+                        "Booking",
+                        saved.id(),
+                        saved.version(),
+                        "ClosePaymentInitiation",
+                        "SQS",
+                        "payment.commands.fifo",
+                        "booking:" + saved.id(),
+                        opId,
+                        opId,
+                        "{\"bookingId\":\""
+                            + saved.id()
+                            + "\",\"reservationId\":\""
+                            + saved.reservationId()
+                            + "\",\"reason\":\""
+                            + reason
+                            + "\"}",
+                        now);
+                  }
+                  messaging.appendTimeline(
                       idGenerator.nextId(),
                       saved.id(),
-                      CancellationIntentType.ORGANIZER_CANCELLATION,
-                      now,
-                      reason,
-                      false));
-            }
-            if (saved.paymentStatus() == PaymentStatus.COLLECTED) {
-              refunds++;
-              messaging.enqueueOutbox(
-                  idGenerator.nextId(),
-                  "Booking",
-                  saved.id(),
-                  saved.version(),
-                  "BlockBookingEntitlement",
-                  "SQS",
-                  "ticketing.commands.fifo",
-                  "performance:" + saved.performanceId(),
-                  opId,
-                  opId,
-                  "{\"bookingId\":\""
-                      + saved.id()
-                      + "\",\"performanceId\":\""
-                      + saved.performanceId()
-                      + "\",\"customerId\":\""
-                      + saved.customerId()
-                      + "\",\"cancellationType\":\"ORGANIZER\"}",
-                  now);
-            } else {
-              unpaidClosures++;
-              messaging.enqueueOutbox(
-                  idGenerator.nextId(),
-                  "Booking",
-                  saved.id(),
-                  saved.version(),
-                  "ClosePaymentInitiation",
-                  "SQS",
-                  "payment.commands.fifo",
-                  "booking:" + saved.id(),
-                  opId,
-                  opId,
-                  "{\"bookingId\":\""
-                      + saved.id()
-                      + "\",\"reservationId\":\""
-                      + saved.reservationId()
-                      + "\",\"reason\":\""
-                      + reason
-                      + "\"}",
-                  now);
-            }
-            messaging.appendTimeline(
-                idGenerator.nextId(),
-                saved.id(),
-                "ORGANIZER_CANCELLATION_APPLIED",
-                "Organizer cancelled performance " + command.performanceId() + " (" + reason + ")",
-                now);
+                      "ORGANIZER_CANCELLATION_APPLIED",
+                      "Organizer cancelled performance "
+                          + command.performanceId()
+                          + " ("
+                          + reason
+                          + ")",
+                      now);
+                }
+                return new PageProgress(bookings.size(), refunds, unpaidClosures, lastId);
+              });
+      totalAffected += page.count();
+      totalRefunds += page.refunds();
+      totalUnpaidClosures += page.unpaidClosures();
+      cursor = page.lastId();
+      if (page.count() < PAGE_SIZE) {
+        break;
+      }
+    }
+    return new HandleOrganizerCancellationResult(
+        command.performanceId(), totalAffected, totalRefunds, totalUnpaidClosures, false);
+  }
+
+  private record PageProgress(int count, int refunds, int unpaidClosures, UUID lastId) {}
+
+  private static String escapeJson(String raw) {
+    StringBuilder out = new StringBuilder(raw.length() + 8);
+    for (int i = 0; i < raw.length(); i++) {
+      char c = raw.charAt(i);
+      switch (c) {
+        case '\\' -> out.append("\\\\");
+        case '"' -> out.append("\\\"");
+        case '\n' -> out.append("\\n");
+        case '\r' -> out.append("\\r");
+        case '\t' -> out.append("\\t");
+        default -> {
+          if (c >= 0x20) {
+            out.append(c);
           }
-          return new HandleOrganizerCancellationResult(
-              command.performanceId(), bookings.size(), refunds, unpaidClosures, false);
-        });
+        }
+      }
+    }
+    return out.toString();
   }
 }

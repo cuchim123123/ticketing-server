@@ -40,7 +40,7 @@ public final class HandleRefundSettledHandler {
         () -> {
           Booking booking =
               repository
-                  .findById(command.bookingId())
+                  .findByIdForUpdate(command.bookingId())
                   .orElseThrow(
                       () ->
                           new BookingNotFoundException(

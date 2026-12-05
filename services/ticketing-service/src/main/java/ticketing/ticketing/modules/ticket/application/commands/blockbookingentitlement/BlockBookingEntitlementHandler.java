@@ -20,9 +20,10 @@ import ticketing.ticketing.sharedkernel.transaction.TransactionRunner;
 
 /**
  * ADR-06 Authoritative Cancellation Acceptance & Irreversible Entitlement Block (CV-10, CV-25,
- * CV-26). Locks performance gate row, validates authority time < cancellationDeadline for ordinary
- * cancellation, writes an irreversible BLOCKED tombstone even BEFORE tickets are issued, and blocks
- * any existing unused tickets.
+ * CV-26, ISS-008, ISS-009). Locks performance_gates -> booking_entitlements in deterministic order,
+ * enforces mutual exclusion with RedeemTicket via conditional bulk UNUSED -> BLOCKED update, and
+ * idempotently emits BookingEntitlementBlocked even when the entitlement was already BLOCKED by a
+ * prior performance gate closure (preventing organizer-cancellation paid-refund deadlocks).
  */
 public final class BlockBookingEntitlementHandler {
   private final TicketingRepository repository;
@@ -63,14 +64,19 @@ public final class BlockBookingEntitlementHandler {
                           new TicketNotFoundException(
                               "Performance gate not found: " + command.performanceId()));
           Optional<BookingEntitlement> existingOpt =
-              repository.findEntitlement(command.bookingId());
+              repository.findEntitlementForUpdate(command.bookingId());
           if (existingOpt.isPresent()
               && existingOpt.get().entitlementStatus() == EntitlementStatus.BLOCKED) {
+            // ISS-008: Re-emit BookingEntitlementBlocked idempotently so organizer cancellation
+            // paid bookings whose entitlements were already blocked by ClosePerformanceGate can
+            // proceed cleanly to RequestFullRefund without deadlocking!
             BookingEntitlement already = existingOpt.get();
+            boolean preTombstone = already.expectedQuantity() == 0;
+            enqueueBlockedReply(already, preTombstone, opId, now);
             return new BlockBookingEntitlementResult(
                 already.bookingId(),
                 already.entitlementStatus().name(),
-                already.expectedQuantity() == 0,
+                preTombstone,
                 0,
                 already.updatedAt());
           }
@@ -101,34 +107,20 @@ public final class BlockBookingEntitlementHandler {
                   "TICKET_ALREADY_USED",
                   "Ordinary cancellation rejected because at least one ticket was already redeemed");
             }
-            for (Ticket t : tickets) {
-              if (t.status() == TicketStatus.UNUSED) {
-                t.block(now);
-                blockedCount++;
+            int expectedUnused =
+                (int) tickets.stream().filter(t -> t.status() == TicketStatus.UNUSED).count();
+            if (expectedUnused > 0) {
+              blockedCount = repository.blockUnusedTicketsByBooking(command.bookingId(), now);
+              if ("ORDINARY".equals(cancelType) && blockedCount != expectedUnused) {
+                throw new TicketingDomainException(
+                    "TICKET_ALREADY_USED",
+                    "Ordinary cancellation rejected because a ticket was redeemed concurrently");
               }
-            }
-            if (!tickets.isEmpty()) {
-              repository.saveAllTickets(tickets);
             }
             entitlement.blockIrreversibly(reason, now);
             entitlement = repository.saveEntitlement(entitlement);
           }
-          repository.enqueueOutbox(
-              idGenerator.nextId(),
-              "BookingEntitlement",
-              entitlement.bookingId(),
-              entitlement.version(),
-              "BookingEntitlementBlocked",
-              "SQS",
-              "booking.commands.fifo",
-              "booking:" + entitlement.bookingId(),
-              opId,
-              "{\"bookingId\":\""
-                  + entitlement.bookingId()
-                  + "\",\"resultType\":\"BLOCKED\",\"preIssuanceTombstone\":"
-                  + preIssuanceTombstone
-                  + "}",
-              now);
+          enqueueBlockedReply(entitlement, preIssuanceTombstone, opId, now);
           return new BlockBookingEntitlementResult(
               entitlement.bookingId(),
               entitlement.entitlementStatus().name(),
@@ -136,5 +128,25 @@ public final class BlockBookingEntitlementHandler {
               blockedCount,
               entitlement.updatedAt());
         });
+  }
+
+  private void enqueueBlockedReply(
+      BookingEntitlement entitlement, boolean preIssuanceTombstone, UUID opId, Instant now) {
+    repository.enqueueOutbox(
+        idGenerator.nextId(),
+        "BookingEntitlement",
+        entitlement.bookingId(),
+        entitlement.version(),
+        "BookingEntitlementBlocked",
+        "SQS",
+        "booking.commands.fifo",
+        "booking:" + entitlement.bookingId(),
+        opId,
+        "{\"bookingId\":\""
+            + entitlement.bookingId()
+            + "\",\"resultType\":\"BLOCKED\",\"preIssuanceTombstone\":"
+            + preIssuanceTombstone
+            + "}",
+        now);
   }
 }

@@ -8,6 +8,7 @@ public record StripeProviderProperties(
     String webhookSigningSecret,
     String apiBaseUrl,
     String egressGatewayUrl,
+    String egressAuthToken,
     long webhookToleranceSeconds) {
   public boolean isConfigured() {
     return secretKey != null && !secretKey.isBlank();
@@ -19,5 +20,9 @@ public record StripeProviderProperties(
 
   public String effectiveApiBaseUrl() {
     return apiBaseUrl != null && !apiBaseUrl.isBlank() ? apiBaseUrl : "https://api.stripe.com";
+  }
+
+  public String effectiveEgressAuthToken() {
+    return egressAuthToken != null ? egressAuthToken.trim() : "";
   }
 }

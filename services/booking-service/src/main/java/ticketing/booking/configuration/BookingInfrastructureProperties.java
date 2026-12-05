@@ -13,49 +13,47 @@ public record BookingInfrastructureProperties(
     String kafkaBootstrapServers,
     String eventsTopic,
     int grpcPort,
-    boolean workersEnabled) {
+    boolean workersEnabled,
+    Boolean kafkaRelayEnabled,
+    String instanceId) {
 
   public String effectiveSqsEndpoint() {
-    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint : "http://127.0.0.1:4566";
+    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint.trim() : null;
   }
 
   public String effectiveAwsRegion() {
-    return awsRegion != null && !awsRegion.isBlank() ? awsRegion : "ap-southeast-1";
-  }
-
-  public String effectiveAwsAccessKey() {
-    return awsAccessKey != null && !awsAccessKey.isBlank() ? awsAccessKey : "test";
-  }
-
-  public String effectiveAwsSecretKey() {
-    return awsSecretKey != null && !awsSecretKey.isBlank() ? awsSecretKey : "test";
+    return awsRegion != null && !awsRegion.isBlank() ? awsRegion.trim() : "ap-southeast-1";
   }
 
   public String effectiveCommandsQueueName() {
     return commandsQueueName != null && !commandsQueueName.isBlank()
-        ? commandsQueueName
+        ? commandsQueueName.trim()
         : "booking-commands.fifo";
   }
 
   public String effectiveRepliesQueueName() {
     return repliesQueueName != null && !repliesQueueName.isBlank()
-        ? repliesQueueName
+        ? repliesQueueName.trim()
         : "booking-replies.fifo";
   }
 
   public String effectiveKafkaBootstrapServers() {
     return kafkaBootstrapServers != null && !kafkaBootstrapServers.isBlank()
-        ? kafkaBootstrapServers
+        ? kafkaBootstrapServers.trim()
         : "127.0.0.1:19092";
   }
 
   public String effectiveEventsTopic() {
     return eventsTopic != null && !eventsTopic.isBlank()
-        ? eventsTopic
+        ? eventsTopic.trim()
         : "ticketing.booking.events.v1";
   }
 
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9187;
+  }
+
+  public boolean effectiveKafkaRelayEnabled() {
+    return kafkaRelayEnabled == null || kafkaRelayEnabled;
   }
 }

@@ -130,8 +130,23 @@ public class PaymentOutboxJpaEntity {
     return occurredAt;
   }
 
+  public int getAttemptCount() {
+    return attemptCount;
+  }
+
   public void markPublished(Instant now) {
     this.status = "PUBLISHED";
     this.publishedAt = now;
+  }
+
+  public void markRetryOrFailed(Instant now) {
+    this.attemptCount += 1;
+    if (this.attemptCount >= 20) {
+      this.status = "FAILED";
+      this.nextAttemptAt = now;
+    } else {
+      long delaySec = Math.min(300L, 1L << Math.min(this.attemptCount, 8));
+      this.nextAttemptAt = now.plusSeconds(delaySec);
+    }
   }
 }

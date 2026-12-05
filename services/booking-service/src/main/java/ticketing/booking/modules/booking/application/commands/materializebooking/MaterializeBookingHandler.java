@@ -55,18 +55,14 @@ public final class MaterializeBookingHandler {
                 found.createdAt());
           }
           Booking created =
-              Booking.materialize(
+              Booking.materializeWithLines(
                   idGenerator.nextId(),
                   command.reservationId(),
                   command.customerId(),
                   command.eventId(),
                   command.performanceId(),
                   command.campaignId(),
-                  command.offerId(),
-                  command.categoryId(),
-                  command.quantity(),
-                  command.unitPriceMinor(),
-                  command.currency(),
+                  command.lines(),
                   command.checkoutDeadline(),
                   command.cancellationEnabled(),
                   command.cancellationDeadline(),
@@ -79,6 +75,31 @@ public final class MaterializeBookingHandler {
               "BOOKING_MATERIALIZED",
               "Frozen terms locked for reservation " + saved.reservationId(),
               now);
+          StringBuilder linesJson = new StringBuilder("[");
+          boolean firstLine = true;
+          for (var line : saved.lines()) {
+            if (!firstLine) {
+              linesJson.append(',');
+            }
+            firstLine = false;
+            linesJson
+                .append("{\"lineIndex\":")
+                .append(line.lineIndex())
+                .append(",\"offerId\":\"")
+                .append(line.offerId())
+                .append("\",\"categoryId\":\"")
+                .append(line.categoryId())
+                .append("\",\"quantity\":")
+                .append(line.quantity())
+                .append(",\"unitPriceMinor\":")
+                .append(line.unitPriceMinor())
+                .append(",\"lineTotalMinor\":")
+                .append(line.lineTotalMinor())
+                .append(",\"currency\":\"")
+                .append(line.currency())
+                .append("\"}");
+          }
+          linesJson.append(']');
           String payload =
               "{\"bookingId\":\""
                   + saved.id()
@@ -90,11 +111,15 @@ public final class MaterializeBookingHandler {
                   + saved.customerId()
                   + "\",\"amountMinor\":"
                   + saved.totalAmountMinor()
+                  + ",\"amountMinorUnits\":"
+                  + saved.totalAmountMinor()
                   + ",\"currency\":\""
                   + saved.currency()
                   + "\",\"checkoutDeadline\":\""
                   + saved.checkoutDeadline()
-                  + "\"}";
+                  + "\",\"lines\":"
+                  + linesJson
+                  + "}";
           messaging.enqueueOutbox(
               idGenerator.nextId(),
               "Booking",

@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
 import ticketing.payment.modules.payment.domain.aggregates.PaymentSession;
 import ticketing.payment.modules.payment.domain.entities.PaymentAttempt;
@@ -26,6 +27,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   private final SpringDataPaymentSessionRepository sessionRepository;
   private final SpringDataPaymentAttemptRepository attemptRepository;
   private final SpringDataClosureTombstoneRepository tombstoneRepository;
+  private final SpringDataPerformancePaymentGateRepository performanceGateRepository;
   private final SpringDataWebhookInboxRepository webhookInboxRepository;
   private final SpringDataPaymentQuarantineRepository quarantineRepository;
   private final SpringDataRefundOperationRepository refundRepository;
@@ -37,6 +39,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
       SpringDataClosureTombstoneRepository tombstoneRepository,
+      SpringDataPerformancePaymentGateRepository performanceGateRepository,
       SpringDataWebhookInboxRepository webhookInboxRepository,
       SpringDataPaymentQuarantineRepository quarantineRepository,
       SpringDataRefundOperationRepository refundRepository,
@@ -49,6 +52,8 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
         Objects.requireNonNull(attemptRepository, "attemptRepository required");
     this.tombstoneRepository =
         Objects.requireNonNull(tombstoneRepository, "tombstoneRepository required");
+    this.performanceGateRepository =
+        Objects.requireNonNull(performanceGateRepository, "performanceGateRepository required");
     this.webhookInboxRepository =
         Objects.requireNonNull(webhookInboxRepository, "webhookInboxRepository required");
     this.quarantineRepository =
@@ -67,6 +72,11 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
+  public Optional<PaymentSession> findByBookingIdForUpdate(UUID bookingId) {
+    return sessionRepository.findByBookingIdForUpdate(bookingId).map(this::hydrate);
+  }
+
+  @Override
   public Optional<PaymentSession> findByAttemptId(PaymentAttemptId attemptId) {
     return attemptRepository
         .findById(attemptId.value())
@@ -75,7 +85,15 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
-  public PaymentSession save(PaymentSession session) {
+  public Optional<PaymentSession> findByAttemptIdForUpdate(PaymentAttemptId attemptId) {
+    return attemptRepository
+        .findById(attemptId.value())
+        .flatMap(a -> sessionRepository.findByIdForUpdate(a.getPaymentSessionId()))
+        .map(this::hydrate);
+  }
+
+  @Override
+  public PaymentSession save(PaymentSession session, boolean suppressCollectedOutbox) {
     PaymentSessionJpaEntity existing =
         sessionRepository.findById(session.id().value()).orElse(null);
     boolean newlyCollected =
@@ -100,10 +118,15 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
                   session.collectedProviderCode() == null
                       ? null
                       : session.collectedProviderCode().value(),
+                  session.checkoutDeadline(),
                   session.version(),
                   session.createdAt(),
                   session.updatedAt()));
     } else {
+      if (existing.getVersion() != session.version()) {
+        throw new ObjectOptimisticLockingFailureException(
+            PaymentSessionJpaEntity.class, session.id().value());
+      }
       existing.setInitiationGateStatus(session.initiationGateStatus().name());
       existing.setCollectionStatus(session.collectionStatus().name());
       existing.setActiveProviderCode(
@@ -140,7 +163,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
         attemptRepository.saveAndFlush(row);
       }
     }
-    if (newlyCollected) {
+    if (newlyCollected && !suppressCollectedOutbox) {
       Instant now = clock.instant();
       String providerCode =
           session.collectedProviderCode() != null ? session.collectedProviderCode().value() : "";
@@ -203,6 +226,25 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
                 tombstone.bookingId(), tombstone.closedReason(), tombstone.closedAt()));
     return new PaymentClosureTombstone(
         saved.getBookingId(), saved.getClosedReason(), saved.getClosedAt());
+  }
+
+  @Override
+  public boolean isPerformanceGateClosed(UUID performanceId) {
+    return performanceGateRepository
+        .findById(performanceId)
+        .map(gate -> "CLOSED".equalsIgnoreCase(gate.getGateStatus()))
+        .orElse(false);
+  }
+
+  @Override
+  public void closePerformanceGate(UUID performanceId, Instant now) {
+    PerformancePaymentGateJpaEntity gate =
+        performanceGateRepository
+            .findById(performanceId)
+            .orElseGet(() -> new PerformancePaymentGateJpaEntity(performanceId, "CLOSED", now));
+    gate.setGateStatus("CLOSED");
+    gate.setUpdatedAt(now);
+    performanceGateRepository.saveAndFlush(gate);
   }
 
   @Override
@@ -275,6 +317,11 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             opId,
             payload,
             now));
+  }
+
+  @Override
+  public Optional<RefundOperation> findRefundById(UUID refundId) {
+    return refundRepository.findById(refundId).map(this::toRefundDomain);
   }
 
   @Override
@@ -464,6 +511,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
         entity.getPerformanceId(),
         entity.getCustomerId(),
         new PaymentMoney(entity.getAmountMinorUnits(), entity.getCurrency()),
+        entity.getCheckoutDeadline(),
         InitiationGateStatus.valueOf(entity.getInitiationGateStatus()),
         CollectionStatus.valueOf(entity.getCollectionStatus()),
         entity.getActiveProviderCode() == null

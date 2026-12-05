@@ -18,6 +18,7 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.payment.modules.payment.application.commands.authorizesaferelease.AuthorizeSafeReleaseHandler;
 import ticketing.payment.modules.payment.application.commands.closeinitiationgate.CloseInitiationGateHandler;
 import ticketing.payment.modules.payment.application.commands.initiateattempt.InitiateAttemptHandler;
@@ -39,9 +40,12 @@ import ticketing.payment.modules.payment.infrastructure.persistence.postgres.Jpa
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataClosureTombstoneRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentAttemptRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentInboxRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentOutboxRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentQuarantineRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSchedulerLeaseRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSessionRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPerformancePaymentGateRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataRefundOperationRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataReleaseAuthorizationRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataWebhookInboxRepository;
@@ -91,6 +95,7 @@ public class PaymentModuleConfiguration {
               stripeProps.webhookSigningSecret(),
               stripeProps.effectiveApiBaseUrl(),
               stripeProps.egressGatewayUrl(),
+              stripeProps.effectiveEgressAuthToken(),
               stripeProps.effectiveToleranceSeconds(),
               objectMapper));
     }
@@ -102,6 +107,7 @@ public class PaymentModuleConfiguration {
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
       SpringDataClosureTombstoneRepository tombstoneRepository,
+      SpringDataPerformancePaymentGateRepository performanceGateRepository,
       SpringDataWebhookInboxRepository webhookInboxRepository,
       SpringDataPaymentQuarantineRepository quarantineRepository,
       SpringDataRefundOperationRepository refundRepository,
@@ -112,6 +118,7 @@ public class PaymentModuleConfiguration {
         sessionRepository,
         attemptRepository,
         tombstoneRepository,
+        performanceGateRepository,
         webhookInboxRepository,
         quarantineRepository,
         refundRepository,
@@ -211,14 +218,17 @@ public class PaymentModuleConfiguration {
   @Bean(destroyMethod = "close")
   @Profile("!test")
   SqsClient paymentSqsClient(PaymentInfrastructureProperties props) {
-    return SqsClient.builder()
-        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
-        .region(Region.of(props.effectiveAwsRegion()))
-        .credentialsProvider(
-            StaticCredentialsProvider.create(
-                AwsBasicCredentials.create(
-                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
-        .build();
+    SqsClientBuilder builder = SqsClient.builder().region(Region.of(props.effectiveAwsRegion()));
+    if (!props.effectiveSqsEndpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.effectiveSqsEndpoint()));
+    }
+    if (!props.effectiveAwsAccessKey().isBlank() && !props.effectiveAwsSecretKey().isBlank()) {
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())));
+    }
+    return builder.build();
   }
 
   @Bean
@@ -234,7 +244,11 @@ public class PaymentModuleConfiguration {
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 StringSerializer.class,
                 ProducerConfig.ACKS_CONFIG,
-                "all")));
+                "all",
+                ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                true,
+                ProducerConfig.RETRIES_CONFIG,
+                3)));
   }
 
   @Bean
@@ -253,8 +267,12 @@ public class PaymentModuleConfiguration {
   PaymentMessagingRuntimeWorker paymentMessagingRuntimeWorker(
       PaymentInfrastructureProperties props,
       SpringDataPaymentOutboxRepository outboxRepository,
+      SpringDataPaymentInboxRepository inboxRepository,
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
+      SpringDataRefundOperationRepository refundRepository,
+      SpringDataPaymentSchedulerLeaseRepository leaseRepository,
+      PaymentSessionRepository paymentSessionRepository,
       TransactionRunner transactions,
       PrepareSessionHandler prepareSessionHandler,
       CloseInitiationGateHandler closeGateHandler,
@@ -267,9 +285,14 @@ public class PaymentModuleConfiguration {
       Clock clock) {
     return new PaymentMessagingRuntimeWorker(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
         outboxRepository,
+        inboxRepository,
         sessionRepository,
         attemptRepository,
+        refundRepository,
+        leaseRepository,
+        paymentSessionRepository,
         transactions,
         prepareSessionHandler,
         closeGateHandler,

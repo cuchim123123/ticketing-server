@@ -80,6 +80,10 @@ public class RefundOperationJpaEntity {
     return id;
   }
 
+  public UUID getBookingId() {
+    return bookingId;
+  }
+
   public String getProviderCode() {
     return providerCode;
   }

@@ -110,7 +110,10 @@ public final class ReconcileAttemptHandler {
     Instant now = clock.instant();
     return transactions.execute(
         () -> {
-          PaymentSession session = repository.findByBookingId(command.bookingId()).orElseThrow();
+          PaymentSession session =
+              repository.findByBookingIdForUpdate(command.bookingId()).orElseThrow();
+          boolean releaseAlreadyAuthorized =
+              repository.findReleaseAuthorizationByBookingId(command.bookingId()).isPresent();
           boolean quarantined =
               session.recordProviderOutcome(
                   target.attemptId(),
@@ -118,8 +121,9 @@ public final class ReconcileAttemptHandler {
                   classification,
                   observedRef,
                   reason,
+                  releaseAlreadyAuthorized,
                   now);
-          PaymentSession saved = repository.save(session);
+          PaymentSession saved = repository.save(session, quarantined);
           if (quarantined) {
             repository.recordQuarantine(
                 saved.id().value(),

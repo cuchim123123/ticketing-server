@@ -15,7 +15,20 @@ public interface SpringDataTicketRepository extends JpaRepository<TicketJpaEntit
 
   @Modifying(clearAutomatically = true, flushAutomatically = true)
   @Query(
-      "UPDATE TicketJpaEntity t SET t.status = 'USED', t.updatedAt = :now "
+      "UPDATE TicketJpaEntity t SET t.status = 'USED', t.updatedAt = :now, t.version = t.version + 1 "
           + "WHERE t.id = :ticketId AND t.status = 'UNUSED'")
   int transitionUnusedToUsedAtomically(@Param("ticketId") UUID ticketId, @Param("now") Instant now);
+
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
+  @Query(
+      "UPDATE TicketJpaEntity t SET t.status = 'BLOCKED', t.updatedAt = :now, t.version = t.version + 1 "
+          + "WHERE t.bookingId = :bookingId AND t.status = 'UNUSED'")
+  int blockUnusedByBooking(@Param("bookingId") UUID bookingId, @Param("now") Instant now);
+
+  @Modifying(clearAutomatically = true, flushAutomatically = true)
+  @Query(
+      "UPDATE TicketJpaEntity t SET t.status = 'BLOCKED', t.updatedAt = :now, t.version = t.version + 1 "
+          + "WHERE t.performanceId = :performanceId AND t.status = 'UNUSED'")
+  int blockUnusedByPerformance(
+      @Param("performanceId") UUID performanceId, @Param("now") Instant now);
 }

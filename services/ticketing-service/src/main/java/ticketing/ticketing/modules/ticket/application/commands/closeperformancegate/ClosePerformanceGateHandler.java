@@ -2,16 +2,13 @@ package ticketing.ticketing.modules.ticket.application.commands.closeperformance
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
-import ticketing.ticketing.modules.ticket.application.exceptions.TicketNotFoundException;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingIdGenerator;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingRepository;
-import ticketing.ticketing.modules.ticket.domain.aggregates.BookingEntitlement;
 import ticketing.ticketing.modules.ticket.domain.aggregates.PerformanceGate;
-import ticketing.ticketing.modules.ticket.domain.entities.Ticket;
-import ticketing.ticketing.modules.ticket.domain.valueobjects.TicketStatus;
+import ticketing.ticketing.modules.ticket.domain.valueobjects.GateStatus;
 import ticketing.ticketing.sharedkernel.transaction.TransactionRunner;
 
 public final class ClosePerformanceGateHandler {
@@ -41,32 +38,31 @@ public final class ClosePerformanceGateHandler {
     UUID opId = command.operationId() != null ? command.operationId() : idGenerator.nextId();
     return transactions.execute(
         () -> {
-          PerformanceGate gate =
-              repository
-                  .findGateForUpdate(command.performanceId())
-                  .orElseThrow(
-                      () ->
-                          new TicketNotFoundException(
-                              "Performance gate not found: " + command.performanceId()));
-          gate.closeGate(now);
-          PerformanceGate savedGate = repository.saveGate(gate);
-          List<BookingEntitlement> entitlements =
-              repository.findEntitlementsByPerformance(command.performanceId());
-          int blockedTickets = 0;
-          for (BookingEntitlement e : entitlements) {
-            e.blockIrreversibly(reason, now);
-            repository.saveEntitlement(e);
-            List<Ticket> tickets = repository.findTicketsByBooking(e.bookingId());
-            for (Ticket t : tickets) {
-              if (t.status() == TicketStatus.UNUSED) {
-                t.block(now);
-                blockedTickets++;
-              }
-            }
-            if (!tickets.isEmpty()) {
-              repository.saveAllTickets(tickets);
-            }
+          Optional<PerformanceGate> gateOpt = repository.findGateForUpdate(command.performanceId());
+          PerformanceGate gate;
+          if (gateOpt.isPresent()) {
+            gate = gateOpt.get();
+            gate.closeGate(now);
+          } else {
+            // Cancellation barrier arrived for a performance whose gate had not yet opened:
+            // persist a permanently CLOSED gate tombstone so late registration/issuance stays
+            // blocked.
+            gate =
+                new PerformanceGate(
+                    command.performanceId(),
+                    GateStatus.CLOSED,
+                    now,
+                    now.plusSeconds(1L),
+                    false,
+                    null,
+                    0L,
+                    now);
           }
+          PerformanceGate savedGate = repository.saveGate(gate);
+          int blockedEntitlements =
+              repository.blockActiveEntitlementsByPerformance(command.performanceId(), reason, now);
+          int blockedTickets =
+              repository.blockUnusedTicketsByPerformance(command.performanceId(), now);
           repository.enqueueOutbox(
               idGenerator.nextId(),
               "PerformanceGate",
@@ -74,7 +70,7 @@ public final class ClosePerformanceGateHandler {
               savedGate.version(),
               "PerformanceGateClosed",
               "KAFKA",
-              "ticketing.events",
+              "ticketing.entitlement.events.v1",
               savedGate.performanceId().toString(),
               opId,
               "{\"performanceId\":\"" + savedGate.performanceId() + "\",\"gateStatus\":\"CLOSED\"}",
@@ -82,7 +78,7 @@ public final class ClosePerformanceGateHandler {
           return new ClosePerformanceGateResult(
               savedGate.performanceId(),
               savedGate.gateStatus().name(),
-              entitlements.size(),
+              blockedEntitlements,
               blockedTickets,
               savedGate.updatedAt());
         });

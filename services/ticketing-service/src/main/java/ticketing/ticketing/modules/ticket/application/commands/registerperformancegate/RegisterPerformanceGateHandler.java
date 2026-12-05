@@ -27,7 +27,7 @@ public final class RegisterPerformanceGateHandler {
         () -> {
           PerformanceGate gate =
               repository
-                  .findGate(command.performanceId())
+                  .findGateForUpdate(command.performanceId())
                   .map(
                       existing -> {
                         existing.updatePolicy(

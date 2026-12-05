@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingRepository;
 import ticketing.ticketing.modules.ticket.domain.aggregates.BookingEntitlement;
 import ticketing.ticketing.modules.ticket.domain.aggregates.PerformanceGate;
@@ -44,6 +46,11 @@ public final class JpaTicketingRepository implements TicketingRepository {
   }
 
   @Override
+  public Optional<PerformanceGate> findGateForShare(UUID performanceId) {
+    return gateRepo.findByIdForShare(performanceId).map(this::toGateDomain);
+  }
+
+  @Override
   public Optional<PerformanceGate> findGateForUpdate(UUID performanceId) {
     return gateRepo.findByIdForUpdate(performanceId).map(this::toGateDomain);
   }
@@ -65,6 +72,10 @@ public final class JpaTicketingRepository implements TicketingRepository {
                   gate.version(),
                   gate.updatedAt()));
     } else {
+      if (existing.getVersion() != gate.version()) {
+        throw new ObjectOptimisticLockingFailureException(
+            PerformanceGateJpaEntity.class, gate.performanceId());
+      }
       existing.setGateStatus(gate.gateStatus().name());
       existing.setCheckInOpensAt(gate.checkInOpensAt());
       existing.setCheckInClosesAt(gate.checkInClosesAt());
@@ -82,8 +93,20 @@ public final class JpaTicketingRepository implements TicketingRepository {
   }
 
   @Override
+  public Optional<BookingEntitlement> findEntitlementForUpdate(UUID bookingId) {
+    return entitlementRepo.findByIdForUpdate(bookingId).map(this::toEntitlementDomain);
+  }
+
+  @Override
   public List<BookingEntitlement> findEntitlementsByPerformance(UUID performanceId) {
     return entitlementRepo.findByPerformanceId(performanceId).stream()
+        .map(this::toEntitlementDomain)
+        .toList();
+  }
+
+  @Override
+  public List<BookingEntitlement> findCreatedEntitlementsOlderThan(Instant cutoff, int limit) {
+    return entitlementRepo.findStaleCreated(cutoff, PageRequest.of(0, Math.max(1, limit))).stream()
         .map(this::toEntitlementDomain)
         .toList();
   }
@@ -109,6 +132,10 @@ public final class JpaTicketingRepository implements TicketingRepository {
                   entitlement.createdAt(),
                   entitlement.updatedAt()));
     } else {
+      if (existing.getVersion() != entitlement.version()) {
+        throw new ObjectOptimisticLockingFailureException(
+            BookingEntitlementJpaEntity.class, entitlement.bookingId());
+      }
       existing.setEntitlementStatus(entitlement.entitlementStatus().name());
       existing.setAvailabilityStatus(entitlement.availabilityStatus().name());
       existing.setAvailableVerifiedAt(entitlement.availableVerifiedAt());
@@ -174,6 +201,21 @@ public final class JpaTicketingRepository implements TicketingRepository {
     checkInRepo.saveAndFlush(
         new TicketCheckInJpaEntity(ticketId, performanceId, gateOperatorId, checkedInAt));
     return true;
+  }
+
+  @Override
+  public int blockUnusedTicketsByBooking(UUID bookingId, Instant now) {
+    return ticketRepo.blockUnusedByBooking(bookingId, now);
+  }
+
+  @Override
+  public int blockActiveEntitlementsByPerformance(UUID performanceId, String reason, Instant now) {
+    return entitlementRepo.blockActiveByPerformance(performanceId, reason, now);
+  }
+
+  @Override
+  public int blockUnusedTicketsByPerformance(UUID performanceId, Instant now) {
+    return ticketRepo.blockUnusedByPerformance(performanceId, now);
   }
 
   @Override

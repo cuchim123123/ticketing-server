@@ -11,13 +11,19 @@ import ticketing.ticketing.modules.ticket.domain.entities.Ticket;
 public interface TicketingRepository {
   Optional<PerformanceGate> findGate(UUID performanceId);
 
+  Optional<PerformanceGate> findGateForShare(UUID performanceId);
+
   Optional<PerformanceGate> findGateForUpdate(UUID performanceId);
 
   PerformanceGate saveGate(PerformanceGate gate);
 
   Optional<BookingEntitlement> findEntitlement(UUID bookingId);
 
+  Optional<BookingEntitlement> findEntitlementForUpdate(UUID bookingId);
+
   List<BookingEntitlement> findEntitlementsByPerformance(UUID performanceId);
+
+  List<BookingEntitlement> findCreatedEntitlementsOlderThan(Instant cutoff, int limit);
 
   BookingEntitlement saveEntitlement(BookingEntitlement entitlement);
 
@@ -29,6 +35,12 @@ public interface TicketingRepository {
 
   boolean markTicketUsedAtomically(
       UUID ticketId, UUID performanceId, UUID gateOperatorId, Instant checkedInAt);
+
+  int blockUnusedTicketsByBooking(UUID bookingId, Instant now);
+
+  int blockActiveEntitlementsByPerformance(UUID performanceId, String reason, Instant now);
+
+  int blockUnusedTicketsByPerformance(UUID performanceId, Instant now);
 
   boolean recordInboxOnce(
       UUID messageId, String producer, UUID operationId, String messageType, Instant now);

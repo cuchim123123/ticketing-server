@@ -3,7 +3,9 @@ package ticketing.payment.modules.payment.application.commands.initiateattempt;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import ticketing.payment.modules.payment.application.exceptions.PaymentAccessDeniedException;
 import ticketing.payment.modules.payment.application.exceptions.PaymentProviderUnavailableException;
 import ticketing.payment.modules.payment.application.exceptions.PaymentSessionNotFoundException;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentIdGenerator;
@@ -12,6 +14,8 @@ import ticketing.payment.modules.payment.application.ports.outbound.PaymentProvi
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
 import ticketing.payment.modules.payment.domain.aggregates.PaymentSession;
 import ticketing.payment.modules.payment.domain.entities.PaymentAttempt;
+import ticketing.payment.modules.payment.domain.exceptions.PaymentDomainException;
+import ticketing.payment.modules.payment.domain.valueobjects.AttemptStatus;
 import ticketing.payment.modules.payment.domain.valueobjects.InitiationGateStatus;
 import ticketing.payment.modules.payment.domain.valueobjects.PaymentAttemptId;
 import ticketing.payment.modules.payment.domain.valueobjects.PaymentMoney;
@@ -20,10 +24,9 @@ import ticketing.payment.modules.payment.domain.valueobjects.ProviderOutcomeClas
 import ticketing.payment.sharedkernel.transaction.TransactionRunner;
 
 /**
- * ADR-05 Two-Step Manual Confirmation Initiation Handler. Never holds a local DB transaction open
- * while calling external payment providers: Tx1 registers attempt -> remote initiateCharge -> Tx2
- * durably binds providerReference -> optional remote confirmCharge under still-OPEN gate -> Tx3
- * commits verified outcome (or quarantines late collection after gate closure).
+ * ADR-05 Two-Step Manual Confirmation Initiation Handler. Enforces object-level ownership, checkout
+ * deadlines, and performance payment gates inside Tx1 under row-level locks, deduplicates replays
+ * by idempotencyKey, and never holds a DB transaction open across remote provider calls.
  */
 public final class InitiateAttemptHandler {
   private final PaymentSessionRepository repository;
@@ -61,19 +64,68 @@ public final class InitiateAttemptHandler {
         UUID sessionId,
         PaymentAttemptId attemptId,
         PaymentMoney amount,
-        PaymentProviderPort provider) {}
+        PaymentProviderPort provider,
+        InitiateAttemptResult replayResult) {}
 
-    // Tx1: Register attempt durably under OPEN gate (enforces INV-013 & ADR-001!)
+    // Tx1: Authorize caller, enforce checkout deadline + performance gate, and register attempt
     RegisteredContext ctx =
         transactions.execute(
             () -> {
               PaymentSession session =
                   repository
-                      .findByBookingId(command.bookingId())
+                      .findByBookingIdForUpdate(command.bookingId())
                       .orElseThrow(
                           () ->
                               new PaymentSessionNotFoundException(
                                   "Payment session not found for booking " + command.bookingId()));
+              if (!command.privileged()
+                  && (command.requesterId() == null
+                      || !session.customerId().equals(command.requesterId()))) {
+                throw new PaymentAccessDeniedException(
+                    "Customer does not own payment session for booking " + command.bookingId());
+              }
+              Optional<PaymentAttempt> existingByKey =
+                  session.attempts().stream()
+                      .filter(a -> a.idempotencyKey().equals(idemKey))
+                      .findFirst();
+              if (existingByKey.isPresent()) {
+                PaymentAttempt existing = existingByKey.get();
+                if (existing.providerReference() != null
+                    || (existing.status() != AttemptStatus.REGISTERED
+                        && existing.status() != AttemptStatus.DISPATCHING)) {
+                  return new RegisteredContext(
+                      session.id().value(),
+                      existing.id(),
+                      session.amount(),
+                      null,
+                      new InitiateAttemptResult(
+                          session.id().value(),
+                          existing.id().value(),
+                          existing.providerCode().value(),
+                          existing.providerReference(),
+                          existing.status().name(),
+                          session.collectionStatus().name(),
+                          false,
+                          null,
+                          null));
+                }
+                PaymentProviderPort replayAdapter =
+                    providerRegistry
+                        .findRegisteredForReconciliation(existing.providerCode())
+                        .orElseThrow(
+                            () ->
+                                new PaymentProviderUnavailableException(
+                                    "Registered provider unavailable: "
+                                        + existing.providerCode().value()));
+                return new RegisteredContext(
+                    session.id().value(), existing.id(), session.amount(), replayAdapter, null);
+              }
+              if (repository.isPerformanceGateClosed(session.performanceId())) {
+                session.closeInitiationGate(now);
+                repository.save(session);
+                throw new PaymentDomainException(
+                    "Cannot initiate payment attempt: performance payment gate is CLOSED");
+              }
               PaymentProviderPort adapter =
                   providerRegistry
                       .selectEnabledCapableProvider(preferred, session.amount().currency(), false)
@@ -91,8 +143,12 @@ public final class InitiateAttemptHandler {
               attempt.markDispatching(now);
               repository.save(session);
               return new RegisteredContext(
-                  session.id().value(), attempt.id(), session.amount(), adapter);
+                  session.id().value(), attempt.id(), session.amount(), adapter, null);
             });
+
+    if (ctx.replayResult() != null) {
+      return ctx.replayResult();
+    }
 
     // Remote Step 1 (STRICTLY OUTSIDE DB TX): create unconfirmed provider intent (confirm=false)
     PaymentProviderPort.ProviderInitiationOutcome initOutcome =
@@ -110,12 +166,14 @@ public final class InitiateAttemptHandler {
     record BoundState(
         InitiateAttemptResult result, boolean canConfirmNow, String providerReference) {}
 
-    // Tx2: Durably bind providerReference & inspect whether gate is still OPEN for Step 2 confirm
+    // Tx2: Durably bind providerReference & inspect gate/deadline before optional Step 2 confirm
     BoundState bound =
         transactions.execute(
             () -> {
               PaymentSession session =
-                  repository.findByBookingId(command.bookingId()).orElseThrow();
+                  repository.findByBookingIdForUpdate(command.bookingId()).orElseThrow();
+              boolean releaseAlreadyAuthorized =
+                  repository.findReleaseAuthorizationByBookingId(command.bookingId()).isPresent();
               boolean quarantined =
                   session.recordProviderOutcome(
                       ctx.attemptId(),
@@ -123,8 +181,9 @@ public final class InitiateAttemptHandler {
                       initOutcome.classification(),
                       initOutcome.providerReference(),
                       initOutcome.reason(),
+                      releaseAlreadyAuthorized,
                       afterInit);
-              PaymentSession saved = repository.save(session);
+              PaymentSession saved = repository.save(session, quarantined);
               if (quarantined) {
                 repository.recordQuarantine(
                     saved.id().value(),
@@ -137,9 +196,13 @@ public final class InitiateAttemptHandler {
                       .filter(a -> a.id().equals(ctx.attemptId()))
                       .findFirst()
                       .orElseThrow();
+              boolean deadlineActive =
+                  saved.checkoutDeadline() == null || afterInit.isBefore(saved.checkoutDeadline());
               boolean confirmEligible =
                   command.confirmImmediately()
+                      && deadlineActive
                       && saved.initiationGateStatus() == InitiationGateStatus.OPEN
+                      && !repository.isPerformanceGateClosed(saved.performanceId())
                       && initOutcome.classification() == ProviderOutcomeClassification.PENDING
                       && initOutcome.providerReference() != null
                       && !initOutcome.providerReference().isBlank();
@@ -152,7 +215,8 @@ public final class InitiateAttemptHandler {
                       attempt.status().name(),
                       saved.collectionStatus().name(),
                       quarantined,
-                      initOutcome.redirectUrl()),
+                      initOutcome.redirectUrl(),
+                      initOutcome.clientSecret()),
                   confirmEligible,
                   attempt.providerReference());
             });
@@ -163,13 +227,18 @@ public final class InitiateAttemptHandler {
 
     // Remote Step 2 (STRICTLY OUTSIDE DB TX): server-side confirm under bound providerReference
     PaymentProviderPort.ProviderStatusOutcome confirmOutcome =
-        ctx.provider().confirmCharge(bound.providerReference(), idemKey + ":confirm");
+        ctx.provider()
+            .confirmCharge(
+                bound.providerReference(), command.paymentMethodId(), idemKey + ":confirm");
 
     Instant afterConfirm = clock.instant();
-    // Tx3: Commit final verified confirmation outcome
+    // Tx3: Commit final verified confirmation outcome with single unambiguous outbox event
     return transactions.execute(
         () -> {
-          PaymentSession session = repository.findByBookingId(command.bookingId()).orElseThrow();
+          PaymentSession session =
+              repository.findByBookingIdForUpdate(command.bookingId()).orElseThrow();
+          boolean releaseAlreadyAuthorized =
+              repository.findReleaseAuthorizationByBookingId(command.bookingId()).isPresent();
           boolean quarantined =
               session.recordProviderOutcome(
                   ctx.attemptId(),
@@ -177,14 +246,15 @@ public final class InitiateAttemptHandler {
                   confirmOutcome.classification(),
                   confirmOutcome.providerReference(),
                   confirmOutcome.reason(),
+                  releaseAlreadyAuthorized,
                   afterConfirm);
-          PaymentSession saved = repository.save(session);
+          PaymentSession saved = repository.save(session, quarantined);
           if (quarantined) {
             repository.recordQuarantine(
                 saved.id().value(),
                 saved.bookingId(),
                 ctx.provider().capabilities().providerCode(),
-                "LATE_COLLECTION_AFTER_GATE_CLOSED_ON_CONFIRM");
+                "LATE_COLLECTION_AFTER_RELEASE_AUTH_ON_CONFIRM");
           }
           PaymentAttempt attempt =
               saved.attempts().stream()
@@ -199,7 +269,8 @@ public final class InitiateAttemptHandler {
               attempt.status().name(),
               saved.collectionStatus().name(),
               quarantined,
-              initOutcome.redirectUrl());
+              initOutcome.redirectUrl(),
+              initOutcome.clientSecret());
         });
   }
 }

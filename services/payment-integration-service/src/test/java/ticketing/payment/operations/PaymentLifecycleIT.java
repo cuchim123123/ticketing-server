@@ -37,6 +37,9 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import ticketing.payment.bootstrap.PaymentIntegrationApplication;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.PaymentOutboxJpaEntity;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentOutboxRepository;
+import ticketing.payment.modules.payment.infrastructure.providers.StripePaymentProviderAdapter;
 
 @ActiveProfiles("test")
 @SpringBootTest(
@@ -82,12 +85,16 @@ final class PaymentLifecycleIT {
 
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
+  @Autowired private SpringDataPaymentOutboxRepository outboxRepository;
 
   @Test
   void enforcesTwoStepConfirmSafeReleaseNotFoundQuarantineAndIdempotentRefundsCv07Cv08Cv23Cv24()
       throws Exception {
+    UUID ownerId = UUID.randomUUID();
+    UUID intruderId = UUID.randomUUID();
     String serviceToken = signToken(UUID.randomUUID(), List.of("INTERNAL_SERVICE"));
-    String customerToken = signToken(UUID.randomUUID(), List.of("CUSTOMER"));
+    String customerToken = signToken(ownerId, List.of("CUSTOMER"));
+    String intruderToken = signToken(intruderId, List.of("CUSTOMER"));
 
     // 1. CV-07/CV-08/CV-18/CV-23: Unresolved / NOT_FOUND attempt MUST block release until canceled
     UUID bUnpaid = UUID.randomUUID();
@@ -101,13 +108,49 @@ final class PaymentLifecycleIT {
                 "performanceId",
                 UUID.randomUUID(),
                 "customerId",
-                UUID.randomUUID(),
+                ownerId,
                 "amountMinorUnits",
                 5000L,
                 "currency",
-                "USD"),
+                "USD",
+                "checkoutDeadline",
+                Instant.now().plusSeconds(600).toString()),
             serviceToken),
         JsonNode.class);
+
+    // ISS-014 IDOR guard: intruder CANNOT initiate attempt or read another customer's session
+    ResponseEntity<String> idorAttempt =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + bUnpaid + "/payment-attempts",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "preferredProviderCode",
+                    "STRIPE",
+                    "idempotencyKey",
+                    "idem-intruder-" + bUnpaid,
+                    "confirmImmediately",
+                    false),
+                intruderToken),
+            String.class);
+    assertEquals(HttpStatus.FORBIDDEN, idorAttempt.getStatusCode());
+
+    ResponseEntity<String> idorRead =
+        restTemplate.exchange(
+            "/api/v1/payment-sessions/by-booking/" + bUnpaid,
+            HttpMethod.GET,
+            new HttpEntity<>(bearerHeaders(intruderToken)),
+            String.class);
+    assertEquals(HttpStatus.FORBIDDEN, idorRead.getStatusCode());
+
+    // Owner read succeeds
+    ResponseEntity<JsonNode> ownerRead =
+        restTemplate.exchange(
+            "/api/v1/payment-sessions/by-booking/" + bUnpaid,
+            HttpMethod.GET,
+            new HttpEntity<>(bearerHeaders(customerToken)),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, ownerRead.getStatusCode());
 
     // Create unconfirmed attempt (confirmImmediately=false -> PENDING)
     ResponseEntity<JsonNode> initUnpaid =
@@ -126,6 +169,26 @@ final class PaymentLifecycleIT {
             JsonNode.class);
     assertEquals(HttpStatus.CREATED, initUnpaid.getStatusCode());
     assertEquals("PENDING", initUnpaid.getBody().get("attemptStatus").asText());
+
+    // Idempotent replay with same idempotencyKey returns existing attempt without error!
+    ResponseEntity<JsonNode> initReplay =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + bUnpaid + "/payment-attempts",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "preferredProviderCode",
+                    "STRIPE",
+                    "idempotencyKey",
+                    "idem-" + bUnpaid,
+                    "confirmImmediately",
+                    false),
+                customerToken),
+            JsonNode.class);
+    assertEquals(HttpStatus.CREATED, initReplay.getStatusCode());
+    assertEquals(
+        initUnpaid.getBody().get("attemptId").asText(),
+        initReplay.getBody().get("attemptId").asText());
 
     // Close gate -> still NOT safe because attempt is PENDING!
     restTemplate.exchange(
@@ -173,7 +236,80 @@ final class PaymentLifecycleIT {
     assertTrue(grantedRelease.getBody().get("authorized").asBoolean());
     assertNotNull(grantedRelease.getBody().get("releaseAuthorizationId").asText());
 
-    // 2. Two-step manual confirm -> COLLECTED -> CV-24 idempotent full refund & over-refund guard
+    // ISS-011 & ISS-012: Raw-byte Stripe webhook arriving AFTER ReleaseAuthorization quarantines
+    // with ONLY a QUARANTINED outbox message (never dual COLLECTED + QUARANTINED!)
+    String unpaidAttemptId = initUnpaid.getBody().get("attemptId").asText();
+    long nowEpoch = Instant.now().getEpochSecond();
+    String rawStripeJson =
+        "{  \"id\": \"evt_late_after_release\", \"type\": \"payment_intent.succeeded\", "
+            + "\"data\": { \"object\": { \"id\": \"pi_late_1\", \"metadata\": { \"attempt_id\": \""
+            + unpaidAttemptId
+            + "\" } } } }";
+    String stripeSig =
+        StripePaymentProviderAdapter.computeHmacSha256Hex(
+            "whsec_lifecycle_it", nowEpoch + "." + rawStripeJson);
+    HttpHeaders whHeaders = new HttpHeaders();
+    whHeaders.setContentType(MediaType.APPLICATION_JSON);
+    whHeaders.set("Stripe-Signature", "t=" + nowEpoch + ",v1=" + stripeSig);
+    ResponseEntity<JsonNode> lateWebhook =
+        restTemplate.exchange(
+            "/api/v1/webhooks/payments/stripe",
+            HttpMethod.POST,
+            new HttpEntity<>(rawStripeJson, whHeaders),
+            JsonNode.class);
+    assertEquals(HttpStatus.ACCEPTED, lateWebhook.getStatusCode());
+    assertTrue(lateWebhook.getBody().get("quarantined").asBoolean());
+    List<PaymentOutboxJpaEntity> unpaidOutcomes =
+        outboxRepository.findAll().stream()
+            .filter(
+                row ->
+                    "PaymentOutcomeReported".equals(row.getEventType())
+                        && row.getPayloadJson().contains(bUnpaid.toString()))
+            .toList();
+    assertTrue(
+        unpaidOutcomes.stream().noneMatch(r -> r.getPayloadJson().contains("\"COLLECTED\"")),
+        "Quarantined late collection MUST NOT emit COLLECTED alongside QUARANTINED");
+    assertTrue(
+        unpaidOutcomes.stream().anyMatch(r -> r.getPayloadJson().contains("\"QUARANTINED\"")));
+
+    // 2. Expired checkout deadline MUST reject attempt initiation at authoritative TX1 boundary
+    UUID bExpired = UUID.randomUUID();
+    restTemplate.exchange(
+        "/api/v1/internal/payment-sessions",
+        HttpMethod.POST,
+        jsonEntity(
+            Map.of(
+                "bookingId",
+                bExpired,
+                "performanceId",
+                UUID.randomUUID(),
+                "customerId",
+                ownerId,
+                "amountMinorUnits",
+                5000L,
+                "currency",
+                "USD",
+                "checkoutDeadline",
+                Instant.now().minusSeconds(10).toString()),
+            serviceToken),
+        JsonNode.class);
+    ResponseEntity<String> expiredAttempt =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + bExpired + "/payment-attempts",
+            HttpMethod.POST,
+            jsonEntity(
+                Map.of(
+                    "preferredProviderCode",
+                    "STRIPE",
+                    "idempotencyKey",
+                    "idem-exp-" + bExpired,
+                    "confirmImmediately",
+                    false),
+                customerToken),
+            String.class);
+    assertEquals(HttpStatus.BAD_REQUEST, expiredAttempt.getStatusCode());
+
+    // 3. Two-step manual confirm -> COLLECTED -> CV-24 idempotent full refund & over-refund guard
     UUID bPaid = UUID.randomUUID();
     restTemplate.exchange(
         "/api/v1/internal/payment-sessions",
@@ -185,7 +321,7 @@ final class PaymentLifecycleIT {
                 "performanceId",
                 UUID.randomUUID(),
                 "customerId",
-                UUID.randomUUID(),
+                ownerId,
                 "amountMinorUnits",
                 8000L,
                 "currency",
@@ -269,6 +405,18 @@ final class PaymentLifecycleIT {
                 serviceToken),
             String.class);
     assertEquals(HttpStatus.BAD_REQUEST, overRefund.getStatusCode());
+
+    // 4. Duplicate Authorization header returns 401 UNAUTHORIZED
+    HttpHeaders dupAuth = new HttpHeaders();
+    dupAuth.add("Authorization", "Bearer " + customerToken);
+    dupAuth.add("Authorization", "Bearer " + customerToken);
+    ResponseEntity<String> dupResp =
+        restTemplate.exchange(
+            "/api/v1/payment-sessions/by-booking/" + bPaid,
+            HttpMethod.GET,
+            new HttpEntity<>(dupAuth),
+            String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupResp.getStatusCode());
   }
 
   private static HttpServer startStripeStub() {
@@ -317,6 +465,12 @@ final class PaymentLifecycleIT {
     } catch (Exception ex) {
       throw new IllegalStateException(ex);
     }
+  }
+
+  private HttpHeaders bearerHeaders(String token) {
+    HttpHeaders h = new HttpHeaders();
+    h.setBearerAuth(token);
+    return h;
   }
 
   private HttpEntity<Map<String, Object>> jsonEntity(Map<String, Object> body, String token) {

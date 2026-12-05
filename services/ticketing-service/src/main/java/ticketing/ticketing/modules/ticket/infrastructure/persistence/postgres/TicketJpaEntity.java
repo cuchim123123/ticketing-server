@@ -4,6 +4,7 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -43,6 +44,10 @@ public class TicketJpaEntity {
 
   @Column(name = "credential_jws", nullable = false, columnDefinition = "TEXT")
   private String credentialJws;
+
+  @Version
+  @Column(name = "version", nullable = false)
+  private long version;
 
   @Column(name = "issued_at", nullable = false)
   private Instant issuedAt;
@@ -127,6 +132,10 @@ public class TicketJpaEntity {
 
   public String getCredentialJws() {
     return credentialJws;
+  }
+
+  public long getVersion() {
+    return version;
   }
 
   public Instant getIssuedAt() {

@@ -1,7 +1,9 @@
 package ticketing.booking.configuration;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -45,6 +47,18 @@ public class ProblemDetailsExceptionHandler {
   ProblemDetail handleForbidden(BookingAccessDeniedException ex) {
     ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN, ex.getMessage());
     pd.setTitle("FORBIDDEN");
+    return pd;
+  }
+
+  @ExceptionHandler({
+    ObjectOptimisticLockingFailureException.class,
+    DataIntegrityViolationException.class
+  })
+  ProblemDetail handleConflict(RuntimeException ex) {
+    ProblemDetail pd =
+        ProblemDetail.forStatusAndDetail(
+            HttpStatus.CONFLICT, "Concurrent modification or constraint conflict");
+    pd.setTitle("CONFLICT");
     return pd;
   }
 }

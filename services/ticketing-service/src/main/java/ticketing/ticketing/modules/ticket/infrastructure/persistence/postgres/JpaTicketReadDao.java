@@ -1,5 +1,6 @@
 package ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -11,12 +12,15 @@ import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketReadP
 public final class JpaTicketReadDao implements TicketReadPort {
   private final SpringDataTicketRepository ticketRepo;
   private final SpringDataBookingEntitlementRepository entitlementRepo;
+  private final SpringDataPerformanceGateRepository gateRepo;
 
   public JpaTicketReadDao(
       SpringDataTicketRepository ticketRepo,
-      SpringDataBookingEntitlementRepository entitlementRepo) {
+      SpringDataBookingEntitlementRepository entitlementRepo,
+      SpringDataPerformanceGateRepository gateRepo) {
     this.ticketRepo = Objects.requireNonNull(ticketRepo, "ticketRepo required");
     this.entitlementRepo = Objects.requireNonNull(entitlementRepo, "entitlementRepo required");
+    this.gateRepo = Objects.requireNonNull(gateRepo, "gateRepo required");
   }
 
   @Override
@@ -25,11 +29,17 @@ public final class JpaTicketReadDao implements TicketReadPort {
         .findById(ticketId)
         .map(
             t -> {
+              Optional<BookingEntitlementJpaEntity> ent =
+                  entitlementRepo.findById(t.getBookingId());
               String entStatus =
-                  entitlementRepo
-                      .findById(t.getBookingId())
-                      .map(BookingEntitlementJpaEntity::getEntitlementStatus)
-                      .orElse("BLOCKED");
+                  ent.map(BookingEntitlementJpaEntity::getEntitlementStatus).orElse("BLOCKED");
+              String availabilityStatus =
+                  ent.map(BookingEntitlementJpaEntity::getAvailabilityStatus).orElse("BLOCKED");
+              Optional<PerformanceGateJpaEntity> gate = gateRepo.findById(t.getPerformanceId());
+              String gateStatus =
+                  gate.map(PerformanceGateJpaEntity::getGateStatus).orElse("CLOSED");
+              Instant checkInClosesAt =
+                  gate.map(PerformanceGateJpaEntity::getCheckInClosesAt).orElse(null);
               return new TicketCredentialView(
                   t.getId(),
                   t.getBookingId(),
@@ -38,6 +48,9 @@ public final class JpaTicketReadDao implements TicketReadPort {
                   t.getCustomerId(),
                   t.getStatus(),
                   entStatus,
+                  availabilityStatus,
+                  gateStatus,
+                  checkInClosesAt,
                   t.getCredentialVersion(),
                   t.getCredentialKeyId(),
                   t.getCredentialJws(),

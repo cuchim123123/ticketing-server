@@ -38,6 +38,25 @@ CREATE TABLE bookings (
     updated_at               TIMESTAMP WITH TIME ZONE NOT NULL
 );
 
+CREATE TABLE booking_lines (
+    id               UUID PRIMARY KEY,
+    booking_id       UUID NOT NULL REFERENCES bookings (id) ON DELETE CASCADE,
+    line_index       INT NOT NULL,
+    offer_id         UUID NOT NULL,
+    category_id      UUID NOT NULL,
+    quantity         INT NOT NULL,
+    unit_price_minor BIGINT NOT NULL,
+    line_total_minor BIGINT NOT NULL,
+    currency         VARCHAR(3) NOT NULL,
+    CONSTRAINT uq_booking_lines_booking_idx UNIQUE (booking_id, line_index)
+);
+
+CREATE TABLE scheduler_leases (
+    lease_key   VARCHAR(128) PRIMARY KEY,
+    holder_id   VARCHAR(128) NOT NULL,
+    lease_until TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
 CREATE TABLE cancellation_intents (
     id           UUID PRIMARY KEY,
     booking_id   UUID NOT NULL UNIQUE REFERENCES bookings (id) ON DELETE RESTRICT,

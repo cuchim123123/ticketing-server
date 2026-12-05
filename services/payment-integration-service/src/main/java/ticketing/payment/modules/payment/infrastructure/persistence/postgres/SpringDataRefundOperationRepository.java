@@ -1,5 +1,6 @@
 package ticketing.payment.modules.payment.infrastructure.persistence.postgres;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -10,4 +11,7 @@ public interface SpringDataRefundOperationRepository
   Optional<RefundOperationJpaEntity> findByIdempotencyKey(String idempotencyKey);
 
   List<RefundOperationJpaEntity> findByPaymentSessionId(UUID paymentSessionId);
+
+  List<RefundOperationJpaEntity> findTop50ByStatusInAndUpdatedAtBeforeOrderByUpdatedAtAsc(
+      List<String> statuses, Instant updatedBefore);
 }

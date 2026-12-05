@@ -23,6 +23,8 @@ import ticketing.booking.modules.booking.application.commands.handlerefundsettle
 import ticketing.booking.modules.booking.application.commands.materializebooking.MaterializeBookingHandler;
 import ticketing.booking.modules.booking.application.commands.requestpaidcancellation.RequestPaidCancellationHandler;
 import ticketing.booking.modules.booking.application.commands.startcheckout.StartCheckoutHandler;
+import ticketing.booking.modules.booking.application.commands.sweepcheckincloseexceptions.SweepCheckInCloseExceptionsHandler;
+import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsHandler;
 import ticketing.booking.modules.booking.application.commands.withdrawunpaidbooking.WithdrawUnpaidBookingHandler;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
@@ -36,8 +38,10 @@ import ticketing.booking.modules.booking.infrastructure.persistence.postgres.Jpa
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingReadDao;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingLineRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingSchedulerLeaseRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingTimelineRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataCancellationIntentRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.UuidBookingIdGenerator;
@@ -73,8 +77,10 @@ public class BookingModuleConfiguration {
 
   @Bean
   BookingRepository bookingRepository(
-      SpringDataBookingRepository bookingRepo, SpringDataCancellationIntentRepository intentRepo) {
-    return new JpaBookingRepository(bookingRepo, intentRepo);
+      SpringDataBookingRepository bookingRepo,
+      SpringDataBookingLineRepository lineRepo,
+      SpringDataCancellationIntentRepository intentRepo) {
+    return new JpaBookingRepository(bookingRepo, lineRepo, intentRepo);
   }
 
   @Bean
@@ -178,6 +184,28 @@ public class BookingModuleConfiguration {
   }
 
   @Bean
+  SweepExpiredCheckoutsHandler sweepExpiredCheckoutsHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new SweepExpiredCheckoutsHandler(
+        repository, messaging, idGenerator, transactions, clock);
+  }
+
+  @Bean
+  SweepCheckInCloseExceptionsHandler sweepCheckInCloseExceptionsHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new SweepCheckInCloseExceptionsHandler(
+        repository, messaging, idGenerator, transactions, clock);
+  }
+
+  @Bean
   GetBookingDetailHandler getBookingDetailHandler(BookingReadPort readPort) {
     return new GetBookingDetailHandler(readPort);
   }
@@ -190,14 +218,21 @@ public class BookingModuleConfiguration {
   @Bean(destroyMethod = "close")
   @Profile("!test")
   SqsClient bookingSqsClient(BookingInfrastructureProperties props) {
-    return SqsClient.builder()
-        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
-        .region(Region.of(props.effectiveAwsRegion()))
-        .credentialsProvider(
-            StaticCredentialsProvider.create(
-                AwsBasicCredentials.create(
-                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
-        .build();
+    var builder = SqsClient.builder().region(Region.of(props.effectiveAwsRegion()));
+    String endpoint = props.effectiveSqsEndpoint();
+    if (endpoint != null) {
+      builder.endpointOverride(URI.create(endpoint));
+    }
+    if (props.awsAccessKey() != null
+        && !props.awsAccessKey().isBlank()
+        && props.awsSecretKey() != null
+        && !props.awsSecretKey().isBlank()) {
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  props.awsAccessKey().trim(), props.awsSecretKey().trim())));
+    }
+    return builder.build();
   }
 
   @Bean
@@ -213,7 +248,15 @@ public class BookingModuleConfiguration {
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 StringSerializer.class,
                 ProducerConfig.ACKS_CONFIG,
-                "all")));
+                "all",
+                ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                true,
+                ProducerConfig.RETRIES_CONFIG,
+                5,
+                ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG,
+                5_000,
+                ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
+                10_000)));
   }
 
   @Bean
@@ -235,27 +278,37 @@ public class BookingModuleConfiguration {
   BookingMessagingRuntimeWorker bookingMessagingRuntimeWorker(
       BookingInfrastructureProperties props,
       SpringDataBookingOutboxRepository outboxRepository,
+      SpringDataBookingSchedulerLeaseRepository leaseRepository,
       TransactionRunner transactions,
       MaterializeBookingHandler materializeHandler,
       ApplyPaymentOutcomeHandler paymentOutcomeHandler,
       HandleEntitlementResultHandler entitlementResultHandler,
       HandleOrganizerCancellationHandler organizerCancellationHandler,
       HandleRefundSettledHandler refundSettledHandler,
+      SweepExpiredCheckoutsHandler sweepExpiredCheckoutsHandler,
+      SweepCheckInCloseExceptionsHandler sweepCheckInCloseExceptionsHandler,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
-      ObjectMapper objectMapper) {
+      ObjectMapper objectMapper,
+      Clock clock) {
     return new BookingMessagingRuntimeWorker(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
+        props.instanceId(),
         outboxRepository,
+        leaseRepository,
         transactions,
         materializeHandler,
         paymentOutcomeHandler,
         entitlementResultHandler,
         organizerCancellationHandler,
         refundSettledHandler,
+        sweepExpiredCheckoutsHandler,
+        sweepCheckInCloseExceptionsHandler,
         sqsClient,
         kafkaTemplate,
         objectMapper,
+        clock,
         props.effectiveCommandsQueueName(),
         props.effectiveRepliesQueueName(),
         props.effectiveEventsTopic());

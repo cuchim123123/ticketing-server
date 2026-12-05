@@ -10,4 +10,26 @@ public record InitiateAttemptResult(
     String attemptStatus,
     String collectionStatus,
     boolean quarantined,
-    String redirectUrl) {}
+    String redirectUrl,
+    String clientSecret) {
+  public InitiateAttemptResult(
+      UUID paymentSessionId,
+      UUID attemptId,
+      String providerCode,
+      String providerReference,
+      String attemptStatus,
+      String collectionStatus,
+      boolean quarantined,
+      String redirectUrl) {
+    this(
+        paymentSessionId,
+        attemptId,
+        providerCode,
+        providerReference,
+        attemptStatus,
+        collectionStatus,
+        quarantined,
+        redirectUrl,
+        null);
+  }
+}

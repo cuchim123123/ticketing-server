@@ -1,6 +1,7 @@
 package ticketing.ticketing.modules.ticket.presentation.http.issuetickets;
 
 import jakarta.validation.Valid;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import org.springframework.http.ResponseEntity;
@@ -23,6 +24,13 @@ public final class IssueTicketsController {
   @PostMapping("/api/v1/internal/bookings/{bookingId}/issue-tickets")
   public ResponseEntity<IssueTicketsResponse> issue(
       @PathVariable UUID bookingId, @Valid @RequestBody IssueTicketsRequest request) {
+    List<IssueTicketsCommand.TicketLine> lines =
+        request.lines().stream()
+            .map(
+                l ->
+                    new IssueTicketsCommand.TicketLine(l.lineIndex(), l.categoryId(), l.quantity()))
+            .toList();
+    int qty = request.quantity() != null ? request.quantity() : 0;
     IssueTicketsResult res =
         handler.handle(
             new IssueTicketsCommand(
@@ -30,7 +38,8 @@ public final class IssueTicketsController {
                 request.performanceId(),
                 request.categoryId(),
                 request.customerId(),
-                request.quantity(),
+                qty,
+                lines,
                 request.messageId(),
                 request.operationId()));
     return ResponseEntity.ok(

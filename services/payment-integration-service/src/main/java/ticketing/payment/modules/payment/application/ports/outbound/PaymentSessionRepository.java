@@ -1,5 +1,6 @@
 package ticketing.payment.modules.payment.application.ports.outbound;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -13,19 +14,33 @@ import ticketing.payment.modules.payment.domain.valueobjects.ReleaseAuthorizatio
 public interface PaymentSessionRepository {
   Optional<PaymentSession> findByBookingId(UUID bookingId);
 
+  Optional<PaymentSession> findByBookingIdForUpdate(UUID bookingId);
+
   Optional<PaymentSession> findByAttemptId(PaymentAttemptId attemptId);
 
-  PaymentSession save(PaymentSession session);
+  Optional<PaymentSession> findByAttemptIdForUpdate(PaymentAttemptId attemptId);
+
+  default PaymentSession save(PaymentSession session) {
+    return save(session, false);
+  }
+
+  PaymentSession save(PaymentSession session, boolean suppressCollectedOutbox);
 
   Optional<PaymentClosureTombstone> findClosureTombstone(UUID bookingId);
 
   PaymentClosureTombstone saveClosureTombstone(PaymentClosureTombstone tombstone);
+
+  boolean isPerformanceGateClosed(UUID performanceId);
+
+  void closePerformanceGate(UUID performanceId, Instant now);
 
   boolean recordWebhookInboxIfAbsent(
       ProviderCode providerCode, String providerEventId, boolean verified, String payloadJson);
 
   void recordQuarantine(
       UUID paymentSessionId, UUID bookingId, ProviderCode providerCode, String reason);
+
+  Optional<RefundOperation> findRefundById(UUID refundId);
 
   Optional<RefundOperation> findRefundByIdempotencyKey(String idempotencyKey);
 

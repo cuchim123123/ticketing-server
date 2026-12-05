@@ -33,7 +33,8 @@ public final class PrepareSessionHandler {
     Instant now = clock.instant();
     return transactions.execute(
         () -> {
-          Optional<PaymentSession> existing = repository.findByBookingId(command.bookingId());
+          Optional<PaymentSession> existing =
+              repository.findByBookingIdForUpdate(command.bookingId());
           if (existing.isPresent()) {
             PaymentSession s = existing.get();
             return new PrepareSessionResult(
@@ -51,9 +52,11 @@ public final class PrepareSessionHandler {
                   command.performanceId(),
                   command.customerId(),
                   new PaymentMoney(command.amountMinorUnits(), command.currency()),
+                  command.checkoutDeadline(),
                   now);
-          // CV-07: Honor pre-existing closure tombstone if close arrived before session creation!
-          if (repository.findClosureTombstone(command.bookingId()).isPresent()) {
+          // CV-07: Honor pre-existing closure tombstone or closed performance payment gate!
+          if (repository.findClosureTombstone(command.bookingId()).isPresent()
+              || repository.isPerformanceGateClosed(command.performanceId())) {
             session.closeInitiationGate(now);
           }
           PaymentSession saved = repository.save(session);

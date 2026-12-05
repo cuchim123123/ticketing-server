@@ -3,12 +3,14 @@ package ticketing.ticketing.configuration;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -16,6 +18,7 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.ticketing.modules.ticket.application.commands.blockbookingentitlement.BlockBookingEntitlementHandler;
 import ticketing.ticketing.modules.ticket.application.commands.closeperformancegate.ClosePerformanceGateHandler;
 import ticketing.ticketing.modules.ticket.application.commands.issuetickets.IssueTicketsHandler;
@@ -39,6 +42,7 @@ import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.Sp
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingInboxRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingOutboxRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingSchedulerLeaseRepository;
 import ticketing.ticketing.sharedkernel.transaction.TransactionRunner;
 
 @Configuration
@@ -70,8 +74,18 @@ public class TicketingModuleConfiguration {
   }
 
   @Bean
-  QrCredentialSignerPort qrCredentialSignerPort(ObjectMapper objectMapper) {
-    return new Es256QrCredentialSigner("es256-ticket-key-v1", objectMapper);
+  QrCredentialSignerPort qrCredentialSignerPort(
+      TicketingSigningProperties signingProps, Environment environment, ObjectMapper objectMapper) {
+    boolean testProfile =
+        Arrays.asList(environment.getActiveProfiles()).contains("test")
+            || signingProps.allowEphemeralKey();
+    return new Es256QrCredentialSigner(
+        signingProps.effectiveKeyId(),
+        signingProps.privateKeyPem(),
+        signingProps.publicKeyPem(),
+        signingProps.verificationPublicKeysPem(),
+        testProfile,
+        objectMapper);
   }
 
   @Bean
@@ -89,8 +103,9 @@ public class TicketingModuleConfiguration {
   @Bean
   TicketReadPort ticketReadPort(
       SpringDataTicketRepository ticketRepo,
-      SpringDataBookingEntitlementRepository entitlementRepo) {
-    return new JpaTicketReadDao(ticketRepo, entitlementRepo);
+      SpringDataBookingEntitlementRepository entitlementRepo,
+      SpringDataPerformanceGateRepository gateRepo) {
+    return new JpaTicketReadDao(ticketRepo, entitlementRepo, gateRepo);
   }
 
   @Bean
@@ -137,8 +152,8 @@ public class TicketingModuleConfiguration {
   }
 
   @Bean
-  GetTicketCredentialHandler getTicketCredentialHandler(TicketReadPort readPort) {
-    return new GetTicketCredentialHandler(readPort);
+  GetTicketCredentialHandler getTicketCredentialHandler(TicketReadPort readPort, Clock clock) {
+    return new GetTicketCredentialHandler(readPort, clock);
   }
 
   @Bean
@@ -149,14 +164,17 @@ public class TicketingModuleConfiguration {
   @Bean(destroyMethod = "close")
   @Profile("!test")
   SqsClient ticketingSqsClient(TicketingInfrastructureProperties props) {
-    return SqsClient.builder()
-        .endpointOverride(URI.create(props.effectiveSqsEndpoint()))
-        .region(Region.of(props.effectiveAwsRegion()))
-        .credentialsProvider(
-            StaticCredentialsProvider.create(
-                AwsBasicCredentials.create(
-                    props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())))
-        .build();
+    SqsClientBuilder builder = SqsClient.builder().region(Region.of(props.effectiveAwsRegion()));
+    if (!props.effectiveSqsEndpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.effectiveSqsEndpoint()));
+    }
+    if (!props.effectiveAwsAccessKey().isBlank() && !props.effectiveAwsSecretKey().isBlank()) {
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())));
+    }
+    return builder.build();
   }
 
   @Bean
@@ -172,7 +190,11 @@ public class TicketingModuleConfiguration {
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
                 StringSerializer.class,
                 ProducerConfig.ACKS_CONFIG,
-                "all")));
+                "all",
+                ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+                true,
+                ProducerConfig.RETRIES_CONFIG,
+                3)));
   }
 
   @Bean
@@ -191,7 +213,8 @@ public class TicketingModuleConfiguration {
   TicketingMessagingRuntimeWorker ticketingMessagingRuntimeWorker(
       TicketingInfrastructureProperties props,
       SpringDataTicketingOutboxRepository outboxRepository,
-      SpringDataPerformanceGateRepository gateRepository,
+      SpringDataTicketingSchedulerLeaseRepository leaseRepository,
+      TicketingRepository ticketingRepository,
       TransactionRunner transactions,
       RegisterPerformanceGateHandler registerGateHandler,
       IssueTicketsHandler issueTicketsHandler,
@@ -203,8 +226,10 @@ public class TicketingModuleConfiguration {
       Clock clock) {
     return new TicketingMessagingRuntimeWorker(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
         outboxRepository,
-        gateRepository,
+        leaseRepository,
+        ticketingRepository,
         transactions,
         registerGateHandler,
         issueTicketsHandler,

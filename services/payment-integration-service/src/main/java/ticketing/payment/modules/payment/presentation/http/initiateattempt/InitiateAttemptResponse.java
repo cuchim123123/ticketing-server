@@ -10,4 +10,5 @@ public record InitiateAttemptResponse(
     String attemptStatus,
     String collectionStatus,
     boolean quarantined,
-    String redirectUrl) {}
+    String redirectUrl,
+    String clientSecret) {}

@@ -13,10 +13,11 @@ public record PaymentInfrastructureProperties(
     String kafkaBootstrapServers,
     String eventsTopic,
     int grpcPort,
-    boolean workersEnabled) {
+    boolean workersEnabled,
+    Boolean kafkaRelayEnabled) {
 
   public String effectiveSqsEndpoint() {
-    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint : "http://127.0.0.1:4566";
+    return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint.trim() : "";
   }
 
   public String effectiveAwsRegion() {
@@ -24,11 +25,11 @@ public record PaymentInfrastructureProperties(
   }
 
   public String effectiveAwsAccessKey() {
-    return awsAccessKey != null && !awsAccessKey.isBlank() ? awsAccessKey : "test";
+    return awsAccessKey != null && !awsAccessKey.isBlank() ? awsAccessKey : "";
   }
 
   public String effectiveAwsSecretKey() {
-    return awsSecretKey != null && !awsSecretKey.isBlank() ? awsSecretKey : "test";
+    return awsSecretKey != null && !awsSecretKey.isBlank() ? awsSecretKey : "";
   }
 
   public String effectiveCommandsQueueName() {
@@ -57,5 +58,9 @@ public record PaymentInfrastructureProperties(
 
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9185;
+  }
+
+  public boolean effectiveKafkaRelayEnabled() {
+    return kafkaRelayEnabled == null || kafkaRelayEnabled;
   }
 }

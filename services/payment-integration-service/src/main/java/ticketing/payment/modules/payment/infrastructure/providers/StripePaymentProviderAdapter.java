@@ -14,7 +14,9 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -30,18 +32,27 @@ import ticketing.payment.modules.payment.domain.valueobjects.ProviderOutcomeClas
 
 /**
  * ADR-05 real Stripe card-only PaymentIntent adapter with two-step manual confirmation
- * (confirm=false create -> durable bind -> server-side confirm), Payment Egress Gateway support,
- * and raw-body Stripe-Signature HMAC-SHA256 verification. Strictly disabled unless
- * STRIPE_SECRET_KEY is explicitly configured.
+ * (confirm=false create -> durable bind -> server-side confirm without hardcoded test cards),
+ * authenticated Payment Egress Gateway support, multi-v1 Stripe-Signature HMAC-SHA256 verification,
+ * and conservative collectibility classification (HTTP 402 / payment_intent.payment_failed stays
+ * PENDING until explicit POST /cancel returns canceled).
  */
 public final class StripePaymentProviderAdapter implements PaymentProviderPort {
   private static final ProviderCode CODE = ProviderCode.of("STRIPE");
   private static final Duration TIMEOUT = Duration.ofSeconds(10);
+  private static final Set<String> TRACKED_PAYMENT_INTENT_EVENTS =
+      Set.of(
+          "payment_intent.succeeded",
+          "payment_intent.canceled",
+          "payment_intent.payment_failed",
+          "payment_intent.processing",
+          "payment_intent.requires_action");
 
   private final String secretKey;
   private final String webhookSigningSecret;
   private final String apiBaseUrl;
   private final String egressGatewayUrl;
+  private final String egressAuthToken;
   private final long webhookToleranceSeconds;
   private final boolean enabled;
   private final HttpClient httpClient;
@@ -54,6 +65,24 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
       String egressGatewayUrl,
       long webhookToleranceSeconds,
       ObjectMapper objectMapper) {
+    this(
+        secretKey,
+        webhookSigningSecret,
+        apiBaseUrl,
+        egressGatewayUrl,
+        "",
+        webhookToleranceSeconds,
+        objectMapper);
+  }
+
+  public StripePaymentProviderAdapter(
+      String secretKey,
+      String webhookSigningSecret,
+      String apiBaseUrl,
+      String egressGatewayUrl,
+      String egressAuthToken,
+      long webhookToleranceSeconds,
+      ObjectMapper objectMapper) {
     this.secretKey = secretKey == null ? "" : secretKey.trim();
     this.webhookSigningSecret = webhookSigningSecret == null ? "" : webhookSigningSecret.trim();
     this.apiBaseUrl =
@@ -64,6 +93,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
         egressGatewayUrl == null || egressGatewayUrl.isBlank()
             ? ""
             : stripTrailingSlash(egressGatewayUrl.trim());
+    this.egressAuthToken = egressAuthToken == null ? "" : egressAuthToken.trim();
     this.webhookToleranceSeconds = webhookToleranceSeconds > 0 ? webhookToleranceSeconds : 300L;
     this.enabled = !this.secretKey.isBlank();
     this.httpClient =
@@ -109,19 +139,18 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
       if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
         JsonNode json = objectMapper.readTree(resp.body());
         String intentId = json.path("id").asText(null);
+        String clientSecret = json.path("client_secret").asText(null);
         String status = json.path("status").asText("");
         return new ProviderInitiationOutcome(
-            classifyPaymentIntentStatus(status), intentId, null, status);
+            classifyPaymentIntentStatus(status), intentId, null, clientSecret, status);
       }
-      if (resp.statusCode() == 400 || resp.statusCode() == 402) {
+      if (resp.statusCode() == 400) {
         return new ProviderInitiationOutcome(
-            ProviderOutcomeClassification.DEFINITIVELY_FAILED,
-            null,
-            null,
-            "STRIPE_HTTP_" + resp.statusCode());
+            ProviderOutcomeClassification.DEFINITIVELY_FAILED, null, null, null, "STRIPE_HTTP_400");
       }
       return new ProviderInitiationOutcome(
           ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          null,
           null,
           null,
           "STRIPE_HTTP_" + resp.statusCode());
@@ -130,23 +159,31 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
         Thread.currentThread().interrupt();
       }
       return new ProviderInitiationOutcome(
-          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, null, "STRIPE_TRANSPORT_ERROR");
+          ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
+          null,
+          null,
+          null,
+          "STRIPE_TRANSPORT_ERROR");
     }
   }
 
   @Override
   public ProviderStatusOutcome confirmCharge(
-      String providerReference, String confirmIdempotencyKey) {
+      String providerReference, String paymentMethodId, String confirmIdempotencyKey) {
     ensureEnabled();
     if (providerReference == null || providerReference.isBlank()) {
       return new ProviderStatusOutcome(
           ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND, null, "MISSING_PROVIDER_REF");
     }
+    String formBody =
+        paymentMethodId != null && !paymentMethodId.isBlank()
+            ? "payment_method=" + encode(paymentMethodId.trim())
+            : "";
     try {
       ProviderHttpResult resp =
           sendStripePost(
               "/v1/payment_intents/" + encode(providerReference) + "/confirm",
-              "payment_method=pm_card_visa",
+              formBody,
               confirmIdempotencyKey);
       if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
         JsonNode json = objectMapper.readTree(resp.body());
@@ -155,10 +192,12 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
             classifyPaymentIntentStatus(status), json.path("id").asText(providerReference), status);
       }
       if (resp.statusCode() == 402) {
+        // Stripe PaymentIntent remains collectible (status=requires_payment_method) after a card
+        // decline until explicitly canceled via POST /v1/payment_intents/{id}/cancel!
         return new ProviderStatusOutcome(
-            ProviderOutcomeClassification.DEFINITIVELY_FAILED,
+            ProviderOutcomeClassification.PENDING,
             providerReference,
-            "STRIPE_CARD_DECLINED");
+            "STRIPE_CARD_DECLINED_REQUIRES_CANCEL");
       }
       return new ProviderStatusOutcome(
           ProviderOutcomeClassification.UNKNOWN_OR_NOT_FOUND,
@@ -266,6 +305,35 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
   }
 
   @Override
+  public ProviderRefundOutcome queryRefundStatus(
+      String providerRefundReference, String idempotencyKey) {
+    ensureEnabled();
+    if (providerRefundReference == null || providerRefundReference.isBlank()) {
+      return new ProviderRefundOutcome(false, true, null, "MISSING_REFUND_REF");
+    }
+    try {
+      ProviderHttpResult resp = sendStripeGet("/v1/refunds/" + encode(providerRefundReference));
+      if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+        JsonNode json = objectMapper.readTree(resp.body());
+        String status = json.path("status").asText("");
+        String refundRef = json.path("id").asText(providerRefundReference);
+        boolean confirmed = "succeeded".equalsIgnoreCase(status);
+        boolean pending =
+            "pending".equalsIgnoreCase(status) || "requires_action".equalsIgnoreCase(status);
+        return new ProviderRefundOutcome(confirmed, pending, refundRef, status);
+      }
+      return new ProviderRefundOutcome(
+          false, true, providerRefundReference, "STRIPE_HTTP_" + resp.statusCode());
+    } catch (IOException | InterruptedException ex) {
+      if (ex instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return new ProviderRefundOutcome(
+          false, true, providerRefundReference, "STRIPE_TRANSPORT_ERROR");
+    }
+  }
+
+  @Override
   public VerifiedWebhookEvent verifyAndParseWebhook(
       String rawBody, Map<String, String> headers, Instant receivedAt) {
     if (webhookSigningSecret.isBlank()) {
@@ -276,7 +344,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
       throw new WebhookVerificationException("Missing Stripe-Signature header");
     }
     long timestamp = -1L;
-    String v1Hex = null;
+    List<String> v1Signatures = new ArrayList<>();
     for (String part : sigHeader.split(",")) {
       String trimmed = part.trim();
       if (trimmed.startsWith("t=")) {
@@ -286,10 +354,13 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
           throw new WebhookVerificationException("Invalid Stripe-Signature timestamp");
         }
       } else if (trimmed.startsWith("v1=")) {
-        v1Hex = trimmed.substring(3);
+        String sig = trimmed.substring(3).trim();
+        if (!sig.isBlank()) {
+          v1Signatures.add(sig);
+        }
       }
     }
-    if (timestamp <= 0 || v1Hex == null || v1Hex.isBlank()) {
+    if (timestamp <= 0 || v1Signatures.isEmpty()) {
       throw new WebhookVerificationException("Malformed Stripe-Signature header");
     }
     long skew = Math.abs(receivedAt.getEpochSecond() - timestamp);
@@ -298,31 +369,48 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
     }
     String signedPayload = timestamp + "." + rawBody;
     String expectedHex = computeHmacSha256Hex(webhookSigningSecret, signedPayload);
-    if (!MessageDigest.isEqual(
-        expectedHex.getBytes(StandardCharsets.UTF_8),
-        v1Hex.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8))) {
+    byte[] expectedBytes = expectedHex.getBytes(StandardCharsets.UTF_8);
+    boolean matched = false;
+    for (String candidate : v1Signatures) {
+      if (MessageDigest.isEqual(
+          expectedBytes, candidate.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8))) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
       throw new WebhookVerificationException("Invalid Stripe webhook HMAC signature");
     }
     try {
       JsonNode root = objectMapper.readTree(rawBody);
       String eventId = root.path("id").asText("");
       String type = root.path("type").asText("");
+      if (eventId.isBlank()) {
+        throw new WebhookVerificationException("Webhook missing event id");
+      }
       JsonNode obj = root.path("data").path("object");
       String intentId = obj.path("id").asText(null);
       String attemptRaw = obj.path("metadata").path("attempt_id").asText("");
-      if (eventId.isBlank() || attemptRaw.isBlank()) {
-        throw new WebhookVerificationException("Webhook missing event id or metadata.attempt_id");
+      if (!TRACKED_PAYMENT_INTENT_EVENTS.contains(type)) {
+        return new VerifiedWebhookEvent(
+            eventId, null, intentId, ProviderOutcomeClassification.PENDING, type, true);
+      }
+      if (attemptRaw.isBlank()) {
+        throw new WebhookVerificationException("Webhook missing metadata.attempt_id");
       }
       ProviderOutcomeClassification classification =
           switch (type) {
             case "payment_intent.succeeded" -> ProviderOutcomeClassification.CONFIRMED_COLLECTED;
             case "payment_intent.canceled" -> ProviderOutcomeClassification.DEFINITIVELY_CANCELLED;
-            case "payment_intent.payment_failed" ->
-                ProviderOutcomeClassification.DEFINITIVELY_FAILED;
+            // Stripe payment_intent.payment_failed leaves PaymentIntent collectible until canceled!
+            case "payment_intent.payment_failed",
+                "payment_intent.processing",
+                "payment_intent.requires_action" ->
+                ProviderOutcomeClassification.PENDING;
             default -> ProviderOutcomeClassification.PENDING;
           };
       return new VerifiedWebhookEvent(
-          eventId, UUID.fromString(attemptRaw), intentId, classification, type);
+          eventId, UUID.fromString(attemptRaw), intentId, classification, type, false);
     } catch (WebhookVerificationException ex) {
       throw ex;
     } catch (JsonProcessingException | IllegalArgumentException ex) {
@@ -361,10 +449,15 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
       envelope.put("headers", fwdHeaders);
       envelope.put("body", formBody == null ? "" : formBody);
       envelope.put("timeoutMs", (int) TIMEOUT.toMillis());
-      HttpRequest req =
+      HttpRequest.Builder reqBuilder =
           HttpRequest.newBuilder(URI.create(egressGatewayUrl + "/api/v1/internal/egress/forward"))
               .timeout(TIMEOUT)
-              .header("Content-Type", "application/json")
+              .header("Content-Type", "application/json");
+      if (!egressAuthToken.isBlank()) {
+        reqBuilder.header("X-Internal-Egress-Token", egressAuthToken);
+      }
+      HttpRequest req =
+          reqBuilder
               .POST(
                   HttpRequest.BodyPublishers.ofString(
                       objectMapper.writeValueAsString(envelope), StandardCharsets.UTF_8))

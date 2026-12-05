@@ -35,6 +35,7 @@ CREATE TABLE tickets (
     credential_version INT NOT NULL DEFAULT 1 CHECK (credential_version >= 1),
     credential_key_id  VARCHAR(64) NOT NULL,
     credential_jws     TEXT NOT NULL,
+    version            BIGINT NOT NULL DEFAULT 0 CHECK (version >= 0),
     issued_at          TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at         TIMESTAMP WITH TIME ZONE NOT NULL,
     CONSTRAINT uq_tickets_booking_line_ordinal UNIQUE (booking_id, line_index, ordinal)
@@ -74,4 +75,11 @@ CREATE TABLE inbox_events (
     operation_id UUID NOT NULL,
     message_type VARCHAR(128) NOT NULL,
     processed_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE TABLE scheduler_leases (
+    lease_name VARCHAR(96) PRIMARY KEY,
+    owner_id   VARCHAR(128) NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL
 );

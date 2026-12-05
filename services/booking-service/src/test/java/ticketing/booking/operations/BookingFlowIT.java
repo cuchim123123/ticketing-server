@@ -31,8 +31,19 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import ticketing.booking.bootstrap.BookingApplication;
+import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeCommand;
+import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeHandler;
+import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationCommand;
+import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationHandler;
+import ticketing.booking.modules.booking.application.commands.materializebooking.MaterializeBookingCommand;
+import ticketing.booking.modules.booking.application.commands.materializebooking.MaterializeBookingHandler;
+import ticketing.booking.modules.booking.application.commands.sweepcheckincloseexceptions.SweepCheckInCloseExceptionsCommand;
+import ticketing.booking.modules.booking.application.commands.sweepcheckincloseexceptions.SweepCheckInCloseExceptionsHandler;
+import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsCommand;
+import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsHandler;
 import ticketing.booking.modules.booking.application.models.BookingOutboxSummary;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
 
 @ActiveProfiles("test")
 @SpringBootTest(
@@ -67,6 +78,11 @@ final class BookingFlowIT {
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
   @Autowired private BookingMessagingPort messagingPort;
+  @Autowired private MaterializeBookingHandler materializeBookingHandler;
+  @Autowired private ApplyPaymentOutcomeHandler applyPaymentOutcomeHandler;
+  @Autowired private HandleOrganizerCancellationHandler organizerCancellationHandler;
+  @Autowired private SweepExpiredCheckoutsHandler sweepExpiredCheckoutsHandler;
+  @Autowired private SweepCheckInCloseExceptionsHandler sweepCheckInCloseExceptionsHandler;
 
   @Test
   void enforcesBookingSagaSafeReleaseLateCollectionWithdrawalCv25AndNoShowPolicyCv21Cv22()
@@ -180,7 +196,13 @@ final class BookingFlowIT {
     assertEquals("CANCELLATION_PENDING", lateCollect.getBody().get("bookingStatus").asText());
     assertTrue(lateCollect.getBody().get("honoredPriorWithdrawalIntent").asBoolean());
     List<BookingOutboxSummary> b3Outbox = messagingPort.listOutboxEventsForBooking(b3);
-    assertTrue(b3Outbox.stream().anyMatch(e -> "BlockBookingEntitlement".equals(e.eventType())));
+    assertTrue(
+        b3Outbox.stream()
+            .anyMatch(
+                e ->
+                    "BlockBookingEntitlement".equals(e.eventType())
+                        && e.payloadJson()
+                            .contains("\"cancellationType\":\"WITHDRAWAL_PRECEDED_COLLECTION\"")));
 
     // Ticketing confirms BLOCKED -> triggers RequestFullRefund -> RefundSettled -> REFUNDED
     restTemplate.exchange(
@@ -247,6 +269,162 @@ final class BookingFlowIT {
             "/api/v1/bookings", HttpMethod.GET, authHeaders(customerToken), JsonNode.class);
     assertEquals(HttpStatus.OK, listResp.getStatusCode());
     assertEquals(5, listResp.getBody().get("bookings").size());
+
+    // 7. Duplicate Authorization header returns 401
+    HttpHeaders dupHeaders = new HttpHeaders();
+    dupHeaders.add("Authorization", "Bearer " + customerToken);
+    dupHeaders.add("Authorization", "Bearer " + otherToken);
+    ResponseEntity<String> dupResp =
+        restTemplate.exchange(
+            "/api/v1/bookings", HttpMethod.GET, new HttpEntity<>(dupHeaders), String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupResp.getStatusCode());
+  }
+
+  @Test
+  void preservesMultiLineTotalsHonorsOrganizerCancelOnLateCollectionAndRunsSweepers() {
+    UUID customerId = UUID.randomUUID();
+    UUID perfId = UUID.randomUUID();
+    UUID eventId = UUID.randomUUID();
+    UUID campId = UUID.randomUUID();
+    UUID offerA = UUID.randomUUID();
+    UUID catA = UUID.randomUUID();
+    UUID offerB = UUID.randomUUID();
+    UUID catB = UUID.randomUUID();
+    Instant now = Instant.now();
+
+    // 1. Multi-line commercial consistency: 2x500k + 1x1200k = 2200k
+    var multiRes =
+        materializeBookingHandler.handle(
+            new MaterializeBookingCommand(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                customerId,
+                eventId,
+                perfId,
+                campId,
+                offerA,
+                catA,
+                2,
+                500_000L,
+                "VND",
+                now.plusSeconds(600L),
+                true,
+                now.plusSeconds(3600L),
+                now.plusSeconds(7200L),
+                List.of(
+                    new BookingLine(0, offerA, catA, 2, 500_000L, "VND"),
+                    new BookingLine(1, offerB, catB, 1, 1_200_000L, "VND"))));
+    assertEquals(2_200_000L, multiRes.totalAmountMinor());
+    applyPaymentOutcomeHandler.handle(
+        new ApplyPaymentOutcomeCommand(
+            multiRes.bookingId(), UUID.randomUUID(), UUID.randomUUID(), "COLLECTED", null, ""));
+    assertTrue(
+        messagingPort.listOutboxEventsForBooking(multiRes.bookingId()).stream()
+            .anyMatch(
+                e ->
+                    "IssueTickets".equals(e.eventType())
+                        && e.payloadJson().contains(catA.toString())
+                        && e.payloadJson().contains(catB.toString())));
+
+    // 2. Organizer cancellation followed by late COLLECTED payment MUST NOT confirm!
+    UUID cancelPerf = UUID.randomUUID();
+    var lateBooking =
+        materializeBookingHandler.handle(
+            new MaterializeBookingCommand(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                customerId,
+                eventId,
+                cancelPerf,
+                campId,
+                offerA,
+                catA,
+                1,
+                500_000L,
+                "VND",
+                now.plusSeconds(600L),
+                false,
+                null,
+                now.plusSeconds(7200L)));
+    organizerCancellationHandler.handle(
+        new HandleOrganizerCancellationCommand(
+            cancelPerf, UUID.randomUUID(), UUID.randomUUID(), "ARTIST_CANCELLED"));
+    var lateRes =
+        applyPaymentOutcomeHandler.handle(
+            new ApplyPaymentOutcomeCommand(
+                lateBooking.bookingId(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "COLLECTED",
+                null,
+                ""));
+    assertEquals("CANCELLATION_PENDING", lateRes.bookingStatus());
+    assertTrue(lateRes.honoredPriorWithdrawalIntent());
+    assertTrue(
+        messagingPort.listOutboxEventsForBooking(lateBooking.bookingId()).stream()
+            .anyMatch(
+                e ->
+                    "BlockBookingEntitlement".equals(e.eventType())
+                        && e.payloadJson().contains("\"cancellationType\":\"ORGANIZER\"")));
+
+    // 3. Expired unpaid booking sweeper requests ClosePaymentInitiation (never direct Release)
+    var expiredBooking =
+        materializeBookingHandler.handle(
+            new MaterializeBookingCommand(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                customerId,
+                eventId,
+                perfId,
+                campId,
+                offerA,
+                catA,
+                1,
+                300_000L,
+                "VND",
+                now.minusSeconds(60L),
+                false,
+                null,
+                now.plusSeconds(7200L)));
+    var swept = sweepExpiredCheckoutsHandler.handle(new SweepExpiredCheckoutsCommand(50));
+    assertTrue(swept.sweptCount() >= 1);
+    List<BookingOutboxSummary> expOutbox =
+        messagingPort.listOutboxEventsForBooking(expiredBooking.bookingId());
+    assertTrue(expOutbox.stream().anyMatch(e -> "ClosePaymentInitiation".equals(e.eventType())));
+    assertFalse(expOutbox.stream().anyMatch(e -> "ReleaseReservation".equals(e.eventType())));
+
+    // 4. Cutoff-K sweeper refunds paid booking that never reached AVAILABLE before K
+    var pastK =
+        materializeBookingHandler.handle(
+            new MaterializeBookingCommand(
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                customerId,
+                eventId,
+                perfId,
+                campId,
+                offerA,
+                catA,
+                1,
+                400_000L,
+                "VND",
+                now.plusSeconds(600L),
+                false,
+                null,
+                now.minusSeconds(30L)));
+    applyPaymentOutcomeHandler.handle(
+        new ApplyPaymentOutcomeCommand(
+            pastK.bookingId(), UUID.randomUUID(), UUID.randomUUID(), "COLLECTED", null, ""));
+    var kSwept =
+        sweepCheckInCloseExceptionsHandler.handle(new SweepCheckInCloseExceptionsCommand(50));
+    assertTrue(kSwept.refundedCount() >= 1);
+    assertTrue(
+        messagingPort.listOutboxEventsForBooking(pastK.bookingId()).stream()
+            .anyMatch(e -> "RequestFullRefund".equals(e.eventType())));
   }
 
   private UUID materializeBooking(UUID customerId, UUID perfId, String serviceToken) {

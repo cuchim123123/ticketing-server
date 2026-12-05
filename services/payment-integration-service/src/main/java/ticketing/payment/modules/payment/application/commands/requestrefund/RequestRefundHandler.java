@@ -25,8 +25,9 @@ import ticketing.payment.sharedkernel.transaction.TransactionRunner;
 
 /**
  * CV-24 Refund Authority Handler. Strictly binds every refund to the original collected provider
- * and collected attempt reference, enforces cumulative refunded <= collected amount, deduplicates
- * by idempotencyKey, and executes remote provider refund strictly outside DB transactions.
+ * and collected attempt reference under a row-level session lock, enforces cumulative refunded <=
+ * collected amount, deduplicates by idempotencyKey, executes remote provider refund strictly
+ * outside DB transactions, and supports reconciliation of REQUESTED/PENDING refunds.
  */
 public final class RequestRefundHandler {
   private final PaymentSessionRepository repository;
@@ -76,7 +77,7 @@ public final class RequestRefundHandler {
               }
               PaymentSession session =
                   repository
-                      .findByBookingId(command.bookingId())
+                      .findByBookingIdForUpdate(command.bookingId())
                       .orElseThrow(
                           () ->
                               new PaymentSessionNotFoundException(
@@ -110,9 +111,13 @@ public final class RequestRefundHandler {
                   session.attempts().stream()
                       .filter(a -> a.status() == AttemptStatus.CONFIRMED_COLLECTED)
                       .map(PaymentAttempt::providerReference)
-                      .filter(Objects::nonNull)
+                      .filter(ref -> ref != null && !ref.isBlank())
                       .findFirst()
-                      .orElse(session.id().value().toString());
+                      .orElseThrow(
+                          () ->
+                              new PaymentDomainException(
+                                  "Collected payment attempt is missing authoritative"
+                                      + " providerReference"));
               RefundOperation created =
                   session.requestRefund(
                       new RefundOperationId(idGenerator.nextId()),
@@ -169,6 +174,104 @@ public final class RequestRefundHandler {
               saved.providerRefundReference(),
               false,
               saved.updatedAt());
+        });
+  }
+
+  /**
+   * Reconciles a non-terminal (REQUESTED or PENDING) refund outside DB transactions, re-submitting
+   * with the identical provider Idempotency-Key if no provider refund reference was recorded yet,
+   * or querying refund status once a reference is known.
+   */
+  public Optional<RequestRefundResult> reconcilePendingRefund(UUID bookingId, UUID refundId) {
+    Objects.requireNonNull(bookingId, "bookingId required");
+    Objects.requireNonNull(refundId, "refundId required");
+    record PendingContext(
+        UUID sessionId,
+        RefundOperation refund,
+        String collectedProviderRef,
+        PaymentProviderPort adapter) {}
+
+    Optional<PendingContext> ctxOpt =
+        transactions.execute(
+            () -> {
+              Optional<RefundOperation> refundOpt = repository.findRefundById(refundId);
+              if (refundOpt.isEmpty()) {
+                return Optional.empty();
+              }
+              RefundOperation refund = refundOpt.get();
+              if (refund.status() == RefundStatus.CONFIRMED
+                  || refund.status() == RefundStatus.FAILED) {
+                return Optional.empty();
+              }
+              Optional<PaymentSession> sessionOpt = repository.findByBookingId(bookingId);
+              if (sessionOpt.isEmpty()) {
+                return Optional.empty();
+              }
+              PaymentSession session = sessionOpt.get();
+              Optional<PaymentProviderPort> adapterOpt =
+                  providerRegistry.findRegisteredForReconciliation(refund.providerCode());
+              if (adapterOpt.isEmpty()) {
+                return Optional.empty();
+              }
+              String collectedRef =
+                  session.attempts().stream()
+                      .filter(a -> a.status() == AttemptStatus.CONFIRMED_COLLECTED)
+                      .map(PaymentAttempt::providerReference)
+                      .filter(ref -> ref != null && !ref.isBlank())
+                      .findFirst()
+                      .orElse(null);
+              return Optional.of(
+                  new PendingContext(session.id().value(), refund, collectedRef, adapterOpt.get()));
+            });
+    if (ctxOpt.isEmpty()) {
+      return Optional.empty();
+    }
+    PendingContext ctx = ctxOpt.get();
+    PaymentProviderPort.ProviderRefundOutcome outcome;
+    if (ctx.refund().providerRefundReference() != null
+        && !ctx.refund().providerRefundReference().isBlank()) {
+      outcome =
+          ctx.adapter()
+              .queryRefundStatus(
+                  ctx.refund().providerRefundReference(), ctx.refund().idempotencyKey());
+    } else if (ctx.collectedProviderRef() != null) {
+      outcome =
+          ctx.adapter()
+              .refundCharge(
+                  new PaymentProviderPort.ProviderRefundRequest(
+                      ctx.refund().id().value(),
+                      ctx.collectedProviderRef(),
+                      ctx.refund().amount(),
+                      ctx.refund().idempotencyKey(),
+                      ctx.refund().reason()));
+    } else {
+      return Optional.empty();
+    }
+    Instant afterCall = clock.instant();
+    return transactions.execute(
+        () -> {
+          Optional<RefundOperation> latestOpt = repository.findRefundById(refundId);
+          if (latestOpt.isEmpty()) {
+            return Optional.empty();
+          }
+          RefundOperation latest = latestOpt.get();
+          if (latest.status() == RefundStatus.CONFIRMED) {
+            return Optional.empty();
+          }
+          latest.recordProviderResult(
+              outcome.confirmed(), outcome.pending(), outcome.providerRefundReference(), afterCall);
+          RefundOperation saved = repository.saveRefund(ctx.sessionId(), bookingId, latest);
+          return Optional.of(
+              new RequestRefundResult(
+                  saved.id().value(),
+                  bookingId,
+                  saved.providerCode().value(),
+                  saved.amount().amountMinorUnits(),
+                  saved.amount().currency(),
+                  saved.status().name(),
+                  saved.providerRefundReference(),
+                  false,
+                  saved.updatedAt()));
         });
   }
 }

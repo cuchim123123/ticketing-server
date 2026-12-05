@@ -1,6 +1,7 @@
 package ticketing.payment.modules.payment.application.queries.getpaymentsessionbybooking;
 
 import java.util.Objects;
+import ticketing.payment.modules.payment.application.exceptions.PaymentAccessDeniedException;
 import ticketing.payment.modules.payment.application.exceptions.PaymentSessionNotFoundException;
 import ticketing.payment.modules.payment.application.models.PaymentProviderView;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentReadPort;
@@ -21,6 +22,11 @@ public final class GetPaymentSessionByBookingHandler {
                 () ->
                     new PaymentSessionNotFoundException(
                         "Payment session not found for booking: " + query.bookingId()));
+    if (!query.privileged()
+        && (query.requesterId() == null || !session.customerId().equals(query.requesterId()))) {
+      throw new PaymentAccessDeniedException(
+          "Customer does not own payment session for booking: " + query.bookingId());
+    }
     return new GetPaymentSessionByBookingResult(session);
   }
 }
