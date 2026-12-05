@@ -11,12 +11,13 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import ticketing.apigateway.modules.routing.application.commands.proxyrequest.ProxyRequestHandler;
+import ticketing.apigateway.modules.routing.application.ports.outbound.RateLimiterPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.TokenVerifierPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.UpstreamProxyPort;
-import ticketing.apigateway.modules.routing.domain.policies.EdgeRateLimiter;
 import ticketing.apigateway.modules.routing.domain.policies.RoutePolicy;
 import ticketing.apigateway.modules.routing.domain.valueobjects.RouteTarget;
 import ticketing.apigateway.modules.routing.infrastructure.http.HttpClientUpstreamProxyAdapter;
+import ticketing.apigateway.modules.routing.infrastructure.ratelimit.ConcurrentEdgeRateLimiter;
 import ticketing.apigateway.modules.routing.infrastructure.security.RsaJwksTokenVerifier;
 
 @Configuration
@@ -32,8 +33,8 @@ public class GatewayModuleConfiguration {
   }
 
   @Bean
-  EdgeRateLimiter edgeRateLimiter(GatewayProperties props) {
-    return new EdgeRateLimiter(props.rateLimitPerMinute());
+  RateLimiterPort edgeRateLimiter(GatewayProperties props) {
+    return new ConcurrentEdgeRateLimiter(props.rateLimitPerMinute());
   }
 
   @Bean
@@ -63,7 +64,7 @@ public class GatewayModuleConfiguration {
   @Bean
   ProxyRequestHandler proxyRequestHandler(
       RoutePolicy routePolicy,
-      EdgeRateLimiter rateLimiter,
+      RateLimiterPort rateLimiter,
       TokenVerifierPort tokenVerifier,
       UpstreamProxyPort upstreamProxy,
       GatewayProperties props,
@@ -81,12 +82,20 @@ public class GatewayModuleConfiguration {
   @Bean
   EdgeProxyFilter edgeProxyFilter(
       ProxyRequestHandler handler,
+      RoutePolicy routePolicy,
       TokenVerifierPort tokenVerifier,
       GatewayProperties props,
       Clock clock) {
     String projectionUrl = props.upstreams().getOrDefault("projection", "");
     return new EdgeProxyFilter(
-        handler, tokenVerifier, projectionUrl, props.allowedOrigins(), clock);
+        handler,
+        routePolicy,
+        tokenVerifier,
+        projectionUrl,
+        props.allowedOrigins(),
+        props.maxBodyBytes(),
+        props.maxWebhookBodyBytes(),
+        clock);
   }
 
   @Bean

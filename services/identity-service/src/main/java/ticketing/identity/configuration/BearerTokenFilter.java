@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.time.Clock;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import org.springframework.http.HttpHeaders;
@@ -30,7 +31,13 @@ public final class BearerTokenFilter extends OncePerRequestFilter {
   protected void doFilterInternal(
       HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
       throws ServletException, IOException {
-    String header = request.getHeader(HttpHeaders.AUTHORIZATION);
+    List<String> authHeaders = Collections.list(request.getHeaders(HttpHeaders.AUTHORIZATION));
+    if (authHeaders.size() > 1) {
+      response.sendError(
+          HttpServletResponse.SC_UNAUTHORIZED, "Multiple Authorization headers are forbidden");
+      return;
+    }
+    String header = authHeaders.isEmpty() ? null : authHeaders.getFirst();
     if (header != null && header.startsWith(BEARER_PREFIX)) {
       String token = header.substring(BEARER_PREFIX.length()).trim();
       tokenService

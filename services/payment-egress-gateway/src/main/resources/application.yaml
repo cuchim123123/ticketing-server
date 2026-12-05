@@ -25,6 +25,9 @@ management:
   metrics:
     tags:
       service: payment-egress-gateway
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   tracing:
     propagation:
       type: w3c
@@ -38,6 +41,11 @@ ticketing:
   egress:
     allowed-hosts:
       - api.stripe.com
+    provider-allowed-hosts:
+      stripe:
+        - api.stripe.com
+    internal-auth-token: ${EGRESS_INTERNAL_AUTH_TOKEN:}
     allow-insecure-local-for-tests: false
     default-timeout-ms: 5000
     max-timeout-ms: 15000
+    max-response-bytes: 1048576

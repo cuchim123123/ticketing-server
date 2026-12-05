@@ -6,6 +6,7 @@ import java.util.Objects;
 import ticketing.paymentegress.modules.egress.application.models.OutboundProviderResponse;
 import ticketing.paymentegress.modules.egress.application.ports.outbound.EgressAuditLogger;
 import ticketing.paymentegress.modules.egress.application.ports.outbound.OutboundHttpsClient;
+import ticketing.paymentegress.modules.egress.domain.exceptions.EgressPolicyViolationException;
 import ticketing.paymentegress.modules.egress.domain.policies.EgressDestinationPolicy;
 import ticketing.paymentegress.modules.egress.domain.valueobjects.ValidatedEndpoint;
 
@@ -32,25 +33,52 @@ public final class ForwardEgressHandler {
   public ForwardEgressResult handle(ForwardEgressCommand command) {
     Objects.requireNonNull(command, "command required");
     int timeoutMs = command.timeoutMs() == null ? defaultTimeoutMs : command.timeoutMs();
-    ValidatedEndpoint validated =
-        policy.validateDestination(command.method(), command.targetUrl(), timeoutMs);
     long startMs = clock.millis();
-    OutboundProviderResponse response =
-        httpsClient.execute(
-            command.method(),
-            validated,
-            command.headers(),
-            command.body(),
-            Duration.ofMillis(timeoutMs));
-    long elapsed = Math.max(0L, clock.millis() - startMs);
-    auditLogger.record(
-        command.providerCode(),
-        command.method(),
-        validated.host(),
-        validated.path(),
-        response.statusCode(),
-        elapsed,
-        response.statusCode() < 500 ? "COMPLETED" : "UPSTREAM_ERROR");
-    return new ForwardEgressResult(response.statusCode(), response.headers(), response.body());
+    ValidatedEndpoint validated;
+    try {
+      validated =
+          policy.validateDestination(
+              command.providerCode(), command.method(), command.targetUrl(), timeoutMs);
+    } catch (EgressPolicyViolationException ex) {
+      auditLogger.record(
+          command.providerCode(),
+          command.method(),
+          "BLOCKED",
+          EgressDestinationPolicy.redactQueryString(command.targetUrl()),
+          403,
+          Math.max(0L, clock.millis() - startMs),
+          "BLOCKED_POLICY");
+      throw ex;
+    }
+
+    try {
+      OutboundProviderResponse response =
+          httpsClient.execute(
+              command.method(),
+              validated,
+              command.headers(),
+              command.body(),
+              Duration.ofMillis(timeoutMs));
+      long elapsed = Math.max(0L, clock.millis() - startMs);
+      auditLogger.record(
+          command.providerCode(),
+          command.method(),
+          validated.host(),
+          validated.redactedPath(),
+          response.statusCode(),
+          elapsed,
+          response.statusCode() < 500 ? "COMPLETED" : "UPSTREAM_ERROR");
+      return new ForwardEgressResult(response.statusCode(), response.headers(), response.body());
+    } catch (EgressPolicyViolationException ex) {
+      auditLogger.record(
+          command.providerCode(),
+          command.method(),
+          validated.host(),
+          validated.redactedPath(),
+          403,
+          Math.max(0L, clock.millis() - startMs),
+          "BLOCKED_NETWORK");
+      throw ex;
+    }
   }
 }

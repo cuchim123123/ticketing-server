@@ -177,6 +177,26 @@ final class IdentityFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.OK, addMemberResp.getStatusCode());
 
+    // Re-login MUST carry active customer group IDs in JWT "groups" claim!
+    var postGroupLogin =
+        restTemplate.postForEntity(
+            base + "/auth/login",
+            Map.of("email", "alice@ticketing.io", "password", "StrongPass!2026"),
+            JsonNode.class);
+    assertEquals(HttpStatus.OK, postGroupLogin.getStatusCode());
+    String postGroupJwt = postGroupLogin.getBody().get("accessToken").asText();
+    JsonNode postGroupPayload =
+        objectMapper.readTree(
+            new String(
+                Base64.getUrlDecoder().decode(postGroupJwt.split("\\.")[1]),
+                StandardCharsets.UTF_8));
+    assertTrue(postGroupPayload.has("groups"));
+    assertEquals(1, postGroupPayload.get("groups").size());
+    assertEquals(groupId, postGroupPayload.get("groups").get(0).asText());
+
+    // Assign INTERNAL_SERVICE role succeeds
+    assignRoleHandler.handle(new AssignRoleCommand(userId, "INTERNAL_SERVICE"));
+
     // 6. Query read DAOs for users & customer groups
     var usersList =
         restTemplate.exchange(

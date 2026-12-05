@@ -18,21 +18,32 @@ import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import ticketing.apigateway.modules.routing.application.models.VerifiedActor;
 import ticketing.apigateway.modules.routing.application.ports.outbound.TokenVerifierPort;
 
+/**
+ * Hardened RS256/JWKS verifier with single-flight coalesced JWKS refresh, unknown-kid cooldown,
+ * full-snapshot key replacement (evicting revoked keys), and RFC 7519 string-or-array {@code aud}.
+ */
 public final class RsaJwksTokenVerifier implements TokenVerifierPort {
   private static final String ALG_RS256 = "RS256";
   private static final String SIGNATURE_ALGORITHM = "SHA256withRSA";
   private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
+  private static final long UNKNOWN_KID_COOLDOWN_MS = Duration.ofSeconds(15).toMillis();
+  private static final long SNAPSHOT_TTL_MS = Duration.ofMinutes(5).toMillis();
+  private static final TypeReference<Map<String, Object>> JSON_MAP = new JsonMapTypeReference();
+
+  private static final class JsonMapTypeReference extends TypeReference<Map<String, Object>> {}
 
   private final String issuer;
   private final String audience;
@@ -40,7 +51,9 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
   private final URI jwksUri;
   private final ObjectMapper objectMapper;
   private final HttpClient httpClient;
-  private final Map<String, RSAPublicKey> jwksCache = new ConcurrentHashMap<>();
+  private final ReentrantLock refreshLock = new ReentrantLock();
+  private final AtomicLong lastRefreshEpochMs = new AtomicLong(Long.MIN_VALUE);
+  private volatile Map<String, RSAPublicKey> jwksSnapshot = Map.of();
 
   public RsaJwksTokenVerifier(
       String issuer,
@@ -67,14 +80,12 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
       return Optional.empty();
     }
     try {
-      Map<String, Object> header =
-          objectMapper.readValue(
-              URL_DECODER.decode(parts[0]), new TypeReference<Map<String, Object>>() {});
+      Map<String, Object> header = objectMapper.readValue(URL_DECODER.decode(parts[0]), JSON_MAP);
       if (!ALG_RS256.equals(header.get("alg"))) {
         return Optional.empty();
       }
       String kid = header.get("kid") instanceof String s ? s : null;
-      RSAPublicKey key = resolveKey(kid);
+      RSAPublicKey key = resolveKey(kid, now);
       if (key == null) {
         return Optional.empty();
       }
@@ -85,10 +96,8 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
       if (!verifier.verify(URL_DECODER.decode(parts[2]))) {
         return Optional.empty();
       }
-      Map<String, Object> claims =
-          objectMapper.readValue(
-              URL_DECODER.decode(parts[1]), new TypeReference<Map<String, Object>>() {});
-      if (!issuer.equals(claims.get("iss")) || !audience.equals(claims.get("aud"))) {
+      Map<String, Object> claims = objectMapper.readValue(URL_DECODER.decode(parts[1]), JSON_MAP);
+      if (!issuer.equals(claims.get("iss")) || !matchesAudience(claims.get("aud"), audience)) {
         return Optional.empty();
       }
       if (!(claims.get("exp") instanceof Number exp)
@@ -113,23 +122,47 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
     }
   }
 
-  private RSAPublicKey resolveKey(String kid) {
+  private static boolean matchesAudience(Object audClaim, String expected) {
+    if (audClaim instanceof String s) {
+      return expected.equals(s);
+    }
+    if (audClaim instanceof List<?> list) {
+      return list.stream().anyMatch(expected::equals);
+    }
+    return false;
+  }
+
+  private RSAPublicKey resolveKey(String kid, Instant now) {
     if (staticPublicKey != null) {
       return staticPublicKey;
     }
     if (jwksUri == null || kid == null || kid.isBlank()) {
       return null;
     }
-    RSAPublicKey cached = jwksCache.get(kid);
-    if (cached != null) {
+    long nowMs = now.toEpochMilli();
+    long last = lastRefreshEpochMs.get();
+    Map<String, RSAPublicKey> snap = jwksSnapshot;
+    RSAPublicKey cached = snap.get(kid);
+    boolean neverLoaded = last == Long.MIN_VALUE;
+    boolean expired = neverLoaded || (nowMs - last) >= SNAPSHOT_TTL_MS;
+    if (cached != null && !expired) {
       return cached;
     }
-    refreshJwks();
-    return jwksCache.get(kid);
+    if (cached == null && !neverLoaded && (nowMs - last) < UNKNOWN_KID_COOLDOWN_MS) {
+      return null;
+    }
+    refreshJwksSingleFlight(nowMs);
+    return jwksSnapshot.get(kid);
   }
 
-  private void refreshJwks() {
+  private void refreshJwksSingleFlight(long nowMs) {
+    refreshLock.lock();
     try {
+      long last = lastRefreshEpochMs.get();
+      if (last != Long.MIN_VALUE && (nowMs - last) < UNKNOWN_KID_COOLDOWN_MS) {
+        return;
+      }
+      lastRefreshEpochMs.set(nowMs);
       HttpRequest request =
           HttpRequest.newBuilder(jwksUri).timeout(Duration.ofSeconds(2)).GET().build();
       HttpResponse<byte[]> response =
@@ -137,12 +170,12 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
       if (response.statusCode() != 200) {
         return;
       }
-      Map<String, Object> doc =
-          objectMapper.readValue(response.body(), new TypeReference<Map<String, Object>>() {});
+      Map<String, Object> doc = objectMapper.readValue(response.body(), JSON_MAP);
       if (!(doc.get("keys") instanceof List<?> keys)) {
         return;
       }
       KeyFactory factory = KeyFactory.getInstance("RSA");
+      Map<String, RSAPublicKey> next = new LinkedHashMap<>();
       for (Object item : keys) {
         if (item instanceof Map<?, ?> keyMap
             && "RSA".equals(keyMap.get("kty"))
@@ -155,13 +188,16 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
                       new RSAPublicKeySpec(
                           new BigInteger(1, URL_DECODER.decode(nStr)),
                           new BigInteger(1, URL_DECODER.decode(eStr))));
-          jwksCache.put(k, pub);
+          next.put(k, pub);
         }
       }
+      jwksSnapshot = Map.copyOf(next);
     } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
       return;
     } catch (InterruptedException ex) {
       Thread.currentThread().interrupt();
+    } finally {
+      refreshLock.unlock();
     }
   }
 

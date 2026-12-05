@@ -1,6 +1,7 @@
 package ticketing.identity.configuration;
 
 import java.net.URI;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -20,10 +21,15 @@ public final class ProblemDetailsExceptionHandler {
 
   @ExceptionHandler({
     EmailAlreadyRegisteredException.class,
-    DuplicateCustomerGroupNameException.class
+    DuplicateCustomerGroupNameException.class,
+    DataIntegrityViolationException.class
   })
   public ProblemDetail handleConflict(RuntimeException ex) {
-    return problem(HttpStatus.CONFLICT, "CONFLICT", ex.getMessage());
+    String detail =
+        ex instanceof DataIntegrityViolationException
+            ? "Resource already exists or violates uniqueness constraint"
+            : ex.getMessage();
+    return problem(HttpStatus.CONFLICT, "CONFLICT", detail);
   }
 
   @ExceptionHandler({InvalidCredentialsException.class, InvalidSessionException.class})

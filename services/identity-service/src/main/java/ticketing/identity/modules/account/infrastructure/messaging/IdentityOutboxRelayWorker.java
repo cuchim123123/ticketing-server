@@ -5,13 +5,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -20,13 +23,17 @@ import ticketing.identity.modules.account.infrastructure.persistence.postgres.Sp
 import ticketing.identity.sharedkernel.transaction.TransactionRunner;
 
 /**
- * Production outbox relay publishing committed Identity domain events to Kafka {@code
- * ticketing.identity.events.v1} (complementing Debezium CDC).
+ * Transactional outbox relay publishing committed Identity domain events to Kafka {@code
+ * ticketing.identity.events.v1} using {@code FOR UPDATE SKIP LOCKED}, awaited broker ACKs,
+ * exponential backoff, and {@code kafkaRelayEnabled} toggle to prevent double-publishing with
+ * Debezium CDC.
  */
 public final class IdentityOutboxRelayWorker {
   private static final Logger LOGGER = LoggerFactory.getLogger(IdentityOutboxRelayWorker.class);
+  private static final long KAFKA_ACK_TIMEOUT_SECONDS = 5L;
 
   private final boolean enabled;
+  private final boolean kafkaRelayEnabled;
   private final SpringDataIdentityOutboxRepository outboxRepository;
   private final TransactionRunner transactions;
   private final KafkaTemplate<String, String> kafkaTemplate;
@@ -37,6 +44,7 @@ public final class IdentityOutboxRelayWorker {
 
   public IdentityOutboxRelayWorker(
       boolean enabled,
+      boolean kafkaRelayEnabled,
       SpringDataIdentityOutboxRepository outboxRepository,
       TransactionRunner transactions,
       KafkaTemplate<String, String> kafkaTemplate,
@@ -44,6 +52,7 @@ public final class IdentityOutboxRelayWorker {
       Clock clock,
       String eventsTopic) {
     this.enabled = enabled;
+    this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "kafkaTemplate required");
@@ -54,10 +63,10 @@ public final class IdentityOutboxRelayWorker {
 
   @PostConstruct
   public void start() {
-    if (!enabled) {
+    if (!enabled || !kafkaRelayEnabled) {
       return;
     }
-    executor.scheduleWithFixedDelay(this::relayPending, 500, 500, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(this::relayPendingSafe, 500, 500, TimeUnit.MILLISECONDS);
     LOGGER.info("IdentityOutboxRelayWorker started targeting {}", eventsTopic);
   }
 
@@ -66,28 +75,56 @@ public final class IdentityOutboxRelayWorker {
     executor.shutdownNow();
   }
 
+  private void relayPendingSafe() {
+    try {
+      relayPending();
+    } catch (Throwable ex) {
+      LOGGER.warn("Identity outbox relay cycle error: {}", ex.getMessage());
+    }
+  }
+
   public void relayPending() {
-    List<IdentityOutboxJpaEntity> pending =
-        transactions.execute(
-            () -> outboxRepository.findTop25ByStatusOrderByOccurredAtAsc("PENDING"));
-    for (IdentityOutboxJpaEntity row : pending) {
-      try {
-        Map<String, Object> env = new LinkedHashMap<>();
-        env.put("eventId", row.getId().toString());
-        env.put("eventType", row.getEventType());
-        env.put("aggregateId", row.getAggregateId().toString());
-        env.put("payloadJson", row.getPayload());
-        env.put("occurredAt", row.getOccurredAt().toString());
-        kafkaTemplate.send(
-            eventsTopic, row.getAggregateId().toString(), objectMapper.writeValueAsString(env));
-        transactions.run(
-            () -> {
+    if (!kafkaRelayEnabled) {
+      return;
+    }
+    transactions.run(
+        () -> {
+          Instant now = clock.instant();
+          List<IdentityOutboxJpaEntity> batch = outboxRepository.findClaimableBatch(now);
+          for (IdentityOutboxJpaEntity row : batch) {
+            if (!"KAFKA".equalsIgnoreCase(row.getDestinationType())) {
+              continue;
+            }
+            try {
+              Map<String, Object> env = new LinkedHashMap<>();
+              env.put("eventId", row.getId().toString());
+              env.put("eventType", row.getEventType());
+              env.put("aggregateId", row.getAggregateId().toString());
+              env.put("payloadJson", row.getPayload());
+              env.put("occurredAt", row.getOccurredAt().toString());
+              String key =
+                  row.getPartitionOrGroupKey() != null
+                      ? row.getPartitionOrGroupKey()
+                      : row.getAggregateId().toString();
+              kafkaTemplate
+                  .send(eventsTopic, key, objectMapper.writeValueAsString(env))
+                  .get(KAFKA_ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
               row.markPublished(clock.instant());
               outboxRepository.save(row);
-            });
-      } catch (JsonProcessingException | RuntimeException ex) {
-        LOGGER.warn("Identity outbox relay error id={}: {}", row.getId(), ex.getMessage());
-      }
-    }
+            } catch (InterruptedException ex) {
+              Thread.currentThread().interrupt();
+              row.recordFailure(clock.instant());
+              outboxRepository.save(row);
+              return;
+            } catch (JsonProcessingException
+                | ExecutionException
+                | TimeoutException
+                | RuntimeException ex) {
+              LOGGER.warn("Identity outbox relay error id={}: {}", row.getId(), ex.getMessage());
+              row.recordFailure(clock.instant());
+              outboxRepository.save(row);
+            }
+          }
+        });
   }
 }

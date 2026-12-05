@@ -71,14 +71,39 @@ final class ApiGatewayIT {
   @Test
   void blocksInternalRoutesStripsForgedHeadersVerifiesRs256AndPreservesRawWebhookBody()
       throws Exception {
-    // 1. Internal routes are blocked at the public edge
+    // 1. Internal routes & encoded traversal variants are blocked at the public edge (ISS-021)
     ResponseEntity<String> internalResp =
         restTemplate.getForEntity("/api/v1/internal/authorization-leases", String.class);
     assertEquals(HttpStatus.FORBIDDEN, internalResp.getStatusCode());
 
-    // 2. Authenticated route without token returns 401
+    ResponseEntity<String> encodedInternal =
+        restTemplate.getForEntity(
+            java.net.URI.create(
+                "http://127.0.0.1:"
+                    + restTemplate
+                        .getRootUri()
+                        .substring(restTemplate.getRootUri().lastIndexOf(':') + 1)
+                    + "/api/v1/%69nternal/authorization-leases"),
+            String.class);
+    assertEquals(HttpStatus.FORBIDDEN, encodedInternal.getStatusCode());
+
+    // Admin admission snapshot MUST require authentication (never bypassed as public snapshot!)
+    ResponseEntity<String> adminSnapUnauth =
+        restTemplate.getForEntity("/api/v1/admin/admission/room-1/snapshot", String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, adminSnapUnauth.getStatusCode());
+
+    // 2. Authenticated route without token or with duplicate Authorization headers returns 401
     ResponseEntity<String> unauthResp = restTemplate.getForEntity("/api/v1/users/me", String.class);
     assertEquals(HttpStatus.UNAUTHORIZED, unauthResp.getStatusCode());
+
+    HttpHeaders dupAuthHeaders = new HttpHeaders();
+    dupAuthHeaders.add(
+        "Authorization", "Bearer " + signToken(UUID.randomUUID(), List.of("CUSTOMER")));
+    dupAuthHeaders.add("Authorization", "Bearer second-smuggled-token");
+    ResponseEntity<String> dupAuthResp =
+        restTemplate.exchange(
+            "/api/v1/users/me", HttpMethod.GET, new HttpEntity<>(dupAuthHeaders), String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupAuthResp.getStatusCode());
 
     // 3. Valid RS256 token forwards cleanly and strips forged X-User-Id header
     HttpHeaders headers = new HttpHeaders();

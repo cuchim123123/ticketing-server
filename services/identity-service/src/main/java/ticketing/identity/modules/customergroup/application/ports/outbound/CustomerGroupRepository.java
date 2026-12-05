@@ -20,4 +20,6 @@ public interface CustomerGroupRepository {
   boolean addMembership(GroupId groupId, UUID customerId, Instant joinedAt);
 
   boolean removeMembership(GroupId groupId, UUID customerId, Instant removedAt);
+
+  default void onGroupArchived(GroupId groupId, Instant archivedAt) {}
 }

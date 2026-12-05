@@ -1,6 +1,7 @@
 package ticketing.paymentegress.configuration;
 
 import java.time.Clock;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import ticketing.paymentegress.modules.egress.application.commands.forwardegress.ForwardEgressHandler;
@@ -18,14 +19,29 @@ public class EgressModuleConfiguration {
   }
 
   @Bean
+  FilterRegistrationBean<InternalEgressAuthFilter> internalEgressAuthFilter(
+      EgressProperties props) {
+    FilterRegistrationBean<InternalEgressAuthFilter> reg =
+        new FilterRegistrationBean<>(
+            new InternalEgressAuthFilter(
+                props.internalAuthToken(), props.allowInsecureLocalForTests()));
+    reg.setOrder(1);
+    return reg;
+  }
+
+  @Bean
   EgressDestinationPolicy egressDestinationPolicy(EgressProperties props) {
     return new EgressDestinationPolicy(
-        props.allowedHosts(), props.allowInsecureLocalForTests(), props.maxTimeoutMs());
+        props.allowedHosts(),
+        props.providerAllowedHosts(),
+        props.allowInsecureLocalForTests(),
+        props.maxTimeoutMs());
   }
 
   @Bean
   OutboundHttpsClient outboundHttpsClient(EgressProperties props) {
-    return new JdkOutboundHttpsClient(props.allowInsecureLocalForTests());
+    return new JdkOutboundHttpsClient(
+        props.allowInsecureLocalForTests(), props.effectiveMaxResponseBytes());
   }
 
   @Bean

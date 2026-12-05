@@ -10,6 +10,8 @@ import java.util.UUID;
 @Entity
 @Table(name = "outbox_events")
 public class IdentityOutboxJpaEntity {
+  private static final int MAX_ATTEMPTS = 10;
+
   @Id
   @Column(name = "id", nullable = false, updatable = false)
   private UUID id;
@@ -44,6 +46,15 @@ public class IdentityOutboxJpaEntity {
   @Column(name = "published_at")
   private Instant publishedAt;
 
+  @Column(name = "destination_type", nullable = false, length = 16)
+  private String destinationType;
+
+  @Column(name = "topic_or_queue", nullable = false, length = 160)
+  private String topicOrQueue;
+
+  @Column(name = "partition_or_group_key", length = 160)
+  private String partitionOrGroupKey;
+
   protected IdentityOutboxJpaEntity() {}
 
   public IdentityOutboxJpaEntity(
@@ -64,6 +75,9 @@ public class IdentityOutboxJpaEntity {
     this.status = "PENDING";
     this.attemptCount = 0;
     this.nextAttemptAt = occurredAt;
+    this.destinationType = "KAFKA";
+    this.topicOrQueue = "ticketing.identity.events.v1";
+    this.partitionOrGroupKey = aggregateId.toString();
   }
 
   public UUID getId() {
@@ -90,8 +104,31 @@ public class IdentityOutboxJpaEntity {
     return occurredAt;
   }
 
+  public int getAttemptCount() {
+    return attemptCount;
+  }
+
+  public String getDestinationType() {
+    return destinationType;
+  }
+
+  public String getPartitionOrGroupKey() {
+    return partitionOrGroupKey;
+  }
+
   public void markPublished(Instant now) {
     this.status = "PUBLISHED";
     this.publishedAt = now;
+  }
+
+  public void recordFailure(Instant now) {
+    this.attemptCount++;
+    if (this.attemptCount >= MAX_ATTEMPTS) {
+      this.status = "FAILED";
+      this.nextAttemptAt = now;
+      return;
+    }
+    long backoffSeconds = Math.min(300L, 1L << Math.min(8, this.attemptCount));
+    this.nextAttemptAt = now.plusSeconds(backoffSeconds);
   }
 }

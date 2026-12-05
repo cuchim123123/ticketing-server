@@ -12,6 +12,6 @@ public interface UpstreamProxyPort {
       String path,
       String rawQuery,
       Map<String, List<String>> headers,
-      String body,
+      String rawLatin1Body,
       boolean sseStream);
 }

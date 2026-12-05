@@ -9,6 +9,8 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -85,12 +87,17 @@ public class IdentityModuleConfiguration {
 
   @Bean
   RsaJwtAccessTokenService rsaJwtAccessTokenService(
-      SecurityProperties properties, ObjectMapper objectMapper) {
+      SecurityProperties properties, ObjectMapper objectMapper, Environment environment) {
+    boolean allowEphemeral =
+        properties.isAllowEphemeralKeyGeneration()
+            || environment.acceptsProfiles(Profiles.of("test"));
     return new RsaJwtAccessTokenService(
         properties.issuer(),
         properties.audience(),
         properties.keyId(),
         properties.privateKeyPem(),
+        properties.verificationPublicKeysPem(),
+        allowEphemeral,
         properties.accessTokenTtl(),
         properties.authorizationLeaseTtl(),
         objectMapper);
@@ -139,6 +146,7 @@ public class IdentityModuleConfiguration {
   @Bean
   RegisterUserHandler registerUserHandler(
       UserRepository users,
+      IdentityOutboxPort outbox,
       PasswordHasher passwordHasher,
       AccessTokenIssuer accessTokenIssuer,
       RefreshSessionStore refreshSessions,
@@ -147,6 +155,7 @@ public class IdentityModuleConfiguration {
       Clock clock) {
     return new RegisterUserHandler(
         users,
+        outbox,
         passwordHasher,
         accessTokenIssuer,
         refreshSessions,
@@ -158,24 +167,32 @@ public class IdentityModuleConfiguration {
   @Bean
   AuthenticateUserHandler authenticateUserHandler(
       UserRepository users,
+      AccountReadPort accountReadPort,
       PasswordHasher passwordHasher,
       AccessTokenIssuer accessTokenIssuer,
       RefreshSessionStore refreshSessions,
       TransactionRunner transactions,
       Clock clock) {
     return new AuthenticateUserHandler(
-        users, passwordHasher, accessTokenIssuer, refreshSessions, transactions, clock);
+        users,
+        accountReadPort,
+        passwordHasher,
+        accessTokenIssuer,
+        refreshSessions,
+        transactions,
+        clock);
   }
 
   @Bean
   RefreshSessionHandler refreshSessionHandler(
       RefreshSessionStore refreshSessions,
       UserRepository users,
+      AccountReadPort accountReadPort,
       AccessTokenIssuer accessTokenIssuer,
       TransactionRunner transactions,
       Clock clock) {
     return new RefreshSessionHandler(
-        refreshSessions, users, accessTokenIssuer, transactions, clock);
+        refreshSessions, users, accountReadPort, accessTokenIssuer, transactions, clock);
   }
 
   @Bean
@@ -275,6 +292,10 @@ public class IdentityModuleConfiguration {
     config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     config.put(ProducerConfig.ACKS_CONFIG, "all");
+    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+    config.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
     return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
   }
 
@@ -301,6 +322,7 @@ public class IdentityModuleConfiguration {
       Clock clock) {
     return new IdentityOutboxRelayWorker(
         props.workersEnabled(),
+        props.effectiveKafkaRelayEnabled(),
         outboxRepository,
         transactions,
         kafkaTemplate,

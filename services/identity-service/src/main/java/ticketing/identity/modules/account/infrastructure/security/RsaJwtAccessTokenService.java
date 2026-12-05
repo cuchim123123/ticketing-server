@@ -15,8 +15,10 @@ import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -41,12 +43,15 @@ public final class RsaJwtAccessTokenService
   private static final String LEASE_AUDIENCE = "ticketing-inventory";
   private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
   private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
+  private static final TypeReference<Map<String, Object>> JSON_MAP = new JsonMapTypeReference();
+
+  private static final class JsonMapTypeReference extends TypeReference<Map<String, Object>> {}
 
   private final String issuer;
   private final String audience;
   private final String keyId;
   private final PrivateKey privateKey;
-  private final RSAPublicKey publicKey;
+  private final Map<String, RSAPublicKey> verificationKeys;
   private final Duration accessTokenTtl;
   private final Duration authorizationLeaseTtl;
   private final ObjectMapper objectMapper;
@@ -56,6 +61,28 @@ public final class RsaJwtAccessTokenService
       String audience,
       String keyId,
       String privateKeyPem,
+      Duration accessTokenTtl,
+      Duration authorizationLeaseTtl,
+      ObjectMapper objectMapper) {
+    this(
+        issuer,
+        audience,
+        keyId,
+        privateKeyPem,
+        Map.of(),
+        true,
+        accessTokenTtl,
+        authorizationLeaseTtl,
+        objectMapper);
+  }
+
+  public RsaJwtAccessTokenService(
+      String issuer,
+      String audience,
+      String keyId,
+      String privateKeyPem,
+      Map<String, String> additionalVerificationPublicKeysPem,
+      boolean allowEphemeralKeyGeneration,
       Duration accessTokenTtl,
       Duration authorizationLeaseTtl,
       ObjectMapper objectMapper) {
@@ -78,13 +105,25 @@ public final class RsaJwtAccessTokenService
       throw new IllegalArgumentException("Authorization lease TTL must not exceed 15 seconds");
     }
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
-    KeyPair keyPair = loadOrGenerateKeyPair(privateKeyPem);
+    KeyPair keyPair = loadOrGenerateKeyPair(privateKeyPem, allowEphemeralKeyGeneration);
     this.privateKey = keyPair.getPrivate();
-    this.publicKey = (RSAPublicKey) keyPair.getPublic();
+    Map<String, RSAPublicKey> ring = new LinkedHashMap<>();
+    ring.put(keyId, (RSAPublicKey) keyPair.getPublic());
+    if (additionalVerificationPublicKeysPem != null) {
+      for (Map.Entry<String, String> entry : additionalVerificationPublicKeysPem.entrySet()) {
+        if (entry.getKey() != null
+            && !entry.getKey().isBlank()
+            && entry.getValue() != null
+            && !entry.getValue().isBlank()) {
+          ring.putIfAbsent(entry.getKey().trim(), parsePublicKey(entry.getValue()));
+        }
+      }
+    }
+    this.verificationKeys = Map.copyOf(ring);
   }
 
   @Override
-  public IssuedAccessToken issue(User user, Instant now) {
+  public IssuedAccessToken issue(User user, Set<UUID> activeGroupIds, Instant now) {
     Instant expiresAt = now.plus(accessTokenTtl);
     Map<String, Object> claims = new LinkedHashMap<>();
     claims.put("iss", issuer);
@@ -92,6 +131,11 @@ public final class RsaJwtAccessTokenService
     claims.put("sub", user.id().value().toString());
     claims.put("jti", UUID.randomUUID().toString());
     claims.put("roles", user.roles().stream().map(RoleCode::name).sorted().toList());
+    claims.put(
+        "groups",
+        activeGroupIds == null
+            ? List.of()
+            : activeGroupIds.stream().map(UUID::toString).sorted().toList());
     claims.put("ev", user.eligibilityVersion());
     claims.put("iat", now.getEpochSecond());
     claims.put("nbf", now.getEpochSecond());
@@ -125,14 +169,19 @@ public final class RsaJwtAccessTokenService
 
   @Override
   public List<JwkKey> publicKeys() {
-    return List.of(
-        new JwkKey(
-            "RSA",
-            "sig",
-            ALG_RS256,
-            keyId,
-            encodeUnsignedBigInt(publicKey.getModulus()),
-            encodeUnsignedBigInt(publicKey.getPublicExponent())));
+    List<JwkKey> out = new ArrayList<>(verificationKeys.size());
+    for (Map.Entry<String, RSAPublicKey> entry : verificationKeys.entrySet()) {
+      RSAPublicKey pub = entry.getValue();
+      out.add(
+          new JwkKey(
+              "RSA",
+              "sig",
+              ALG_RS256,
+              entry.getKey(),
+              encodeUnsignedBigInt(pub.getModulus()),
+              encodeUnsignedBigInt(pub.getPublicExponent())));
+    }
+    return List.copyOf(out);
   }
 
   public Optional<VerifiedToken> verify(String token, Instant now) {
@@ -144,23 +193,23 @@ public final class RsaJwtAccessTokenService
       return Optional.empty();
     }
     try {
-      Map<String, Object> header =
-          objectMapper.readValue(
-              URL_DECODER.decode(parts[0]), new TypeReference<Map<String, Object>>() {});
-      if (!ALG_RS256.equals(header.get("alg")) || !keyId.equals(header.get("kid"))) {
+      Map<String, Object> header = objectMapper.readValue(URL_DECODER.decode(parts[0]), JSON_MAP);
+      if (!ALG_RS256.equals(header.get("alg")) || !(header.get("kid") instanceof String kid)) {
+        return Optional.empty();
+      }
+      RSAPublicKey verificationKey = verificationKeys.get(kid);
+      if (verificationKey == null) {
         return Optional.empty();
       }
       String signingInput = parts[0] + "." + parts[1];
       Signature verifier = Signature.getInstance(SIGNATURE_ALGORITHM);
-      verifier.initVerify(publicKey);
+      verifier.initVerify(verificationKey);
       verifier.update(signingInput.getBytes(StandardCharsets.UTF_8));
       if (!verifier.verify(URL_DECODER.decode(parts[2]))) {
         return Optional.empty();
       }
-      Map<String, Object> claims =
-          objectMapper.readValue(
-              URL_DECODER.decode(parts[1]), new TypeReference<Map<String, Object>>() {});
-      if (!issuer.equals(claims.get("iss")) || !audience.equals(claims.get("aud"))) {
+      Map<String, Object> claims = objectMapper.readValue(URL_DECODER.decode(parts[1]), JSON_MAP);
+      if (!issuer.equals(claims.get("iss")) || !matchesAudience(claims.get("aud"), audience)) {
         return Optional.empty();
       }
       if (!(claims.get("exp") instanceof Number expNumber)
@@ -185,6 +234,16 @@ public final class RsaJwtAccessTokenService
     }
   }
 
+  private static boolean matchesAudience(Object audClaim, String expected) {
+    if (audClaim instanceof String s) {
+      return expected.equals(s);
+    }
+    if (audClaim instanceof List<?> list) {
+      return list.stream().anyMatch(expected::equals);
+    }
+    return false;
+  }
+
   private String signJwt(Map<String, Object> claims) {
     Map<String, Object> header = new LinkedHashMap<>();
     header.put("alg", ALG_RS256);
@@ -204,9 +263,14 @@ public final class RsaJwtAccessTokenService
     }
   }
 
-  private static KeyPair loadOrGenerateKeyPair(String privateKeyPem) {
+  private static KeyPair loadOrGenerateKeyPair(
+      String privateKeyPem, boolean allowEphemeralKeyGeneration) {
     try {
       if (privateKeyPem == null || privateKeyPem.isBlank()) {
+        if (!allowEphemeralKeyGeneration) {
+          throw new IllegalStateException(
+              "JWT_PRIVATE_KEY_PEM must be configured outside test/dev profiles (ISS-010)");
+        }
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         return generator.generateKeyPair();
@@ -229,6 +293,20 @@ public final class RsaJwtAccessTokenService
       return new KeyPair(pub, priv);
     } catch (GeneralSecurityException | IllegalArgumentException ex) {
       throw new IllegalStateException("Failed to initialize RSA JWT signing keypair", ex);
+    }
+  }
+
+  private static RSAPublicKey parsePublicKey(String pem) {
+    try {
+      String stripped =
+          pem.replace("-----BEGIN PUBLIC KEY-----", "")
+              .replace("-----END PUBLIC KEY-----", "")
+              .replaceAll("\\s+", "");
+      byte[] der = Base64.getDecoder().decode(stripped);
+      return (RSAPublicKey)
+          KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+    } catch (GeneralSecurityException | IllegalArgumentException ex) {
+      throw new IllegalArgumentException("Invalid verification RSA public key PEM", ex);
     }
   }
 

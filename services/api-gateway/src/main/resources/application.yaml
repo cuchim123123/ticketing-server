@@ -25,6 +25,9 @@ management:
   metrics:
     tags:
       service: api-gateway
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   tracing:
     propagation:
       type: w3c

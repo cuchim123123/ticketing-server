@@ -25,6 +25,9 @@ import ticketing.paymentegress.bootstrap.PaymentEgressGatewayApplication;
       "management.server.address=127.0.0.1",
       "management.server.port=0",
       "ticketing.egress.allowed-hosts=127.0.0.1,api.stripe.com",
+      "ticketing.egress.provider-allowed-hosts.stripe[0]=127.0.0.1",
+      "ticketing.egress.provider-allowed-hosts.stripe[1]=api.stripe.com",
+      "ticketing.egress.internal-auth-token=test-internal-egress-secret",
       "ticketing.egress.allow-insecure-local-for-tests=true",
       "ticketing.egress.default-timeout-ms=3000",
       "ticketing.egress.max-timeout-ms=5000"
@@ -40,41 +43,71 @@ final class PaymentEgressGatewayIT {
   }
 
   @Test
-  void enforcesHostAllowlistSsrfGuardsAndForwardsAllowedRequests() {
+  void enforcesAuthHostAllowlistProviderBindingSsrfGuardsAndForwardsAllowedRequests() {
+    // 0. Unauthenticated request MUST fail closed with 401!
+    ResponseEntity<String> unauthResp =
+        restTemplate.postForEntity(
+            "/api/v1/internal/egress/forward",
+            Map.of(
+                "providerCode", "stripe",
+                "method", "GET",
+                "targetUrl", "https://api.stripe.com/v1/payment_intents"),
+            String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, unauthResp.getStatusCode());
+
+    org.springframework.http.HttpHeaders authHeaders = new org.springframework.http.HttpHeaders();
+    authHeaders.set("X-Internal-Egress-Token", "test-internal-egress-secret");
+    authHeaders.setContentType(org.springframework.http.MediaType.APPLICATION_JSON);
+
     // 1. Metadata SSRF target is blocked with 403
     ResponseEntity<String> ssrfResp =
         restTemplate.postForEntity(
             "/api/v1/internal/egress/forward",
-            Map.of(
-                "providerCode", "stripe",
-                "method", "GET",
-                "targetUrl", "https://169.254.169.254/latest/meta-data/"),
+            new org.springframework.http.HttpEntity<>(
+                Map.of(
+                    "providerCode", "stripe",
+                    "method", "GET",
+                    "targetUrl", "https://169.254.169.254/latest/meta-data/"),
+                authHeaders),
             String.class);
     assertEquals(HttpStatus.FORBIDDEN, ssrfResp.getStatusCode());
 
-    // 2. Unlisted external host is blocked with 403
+    // 2. Unlisted external host & unbound providerCode are blocked with 403
     ResponseEntity<String> unlistedResp =
         restTemplate.postForEntity(
             "/api/v1/internal/egress/forward",
-            Map.of(
-                "providerCode", "stripe",
-                "method", "GET",
-                "targetUrl", "https://evil.example.com/steal"),
+            new org.springframework.http.HttpEntity<>(
+                Map.of(
+                    "providerCode", "stripe",
+                    "method", "GET",
+                    "targetUrl", "https://evil.example.com/steal"),
+                authHeaders),
             String.class);
     assertEquals(HttpStatus.FORBIDDEN, unlistedResp.getStatusCode());
 
-    // 3. Allowlisted test target succeeds
     String targetUrl =
         "http://127.0.0.1:" + MOCK_PROVIDER.getAddress().getPort() + "/v1/payment_intents";
+    ResponseEntity<String> wrongProviderResp =
+        restTemplate.postForEntity(
+            "/api/v1/internal/egress/forward",
+            new org.springframework.http.HttpEntity<>(
+                Map.of("providerCode", "other-provider", "method", "POST", "targetUrl", targetUrl),
+                authHeaders),
+            String.class);
+    assertEquals(HttpStatus.FORBIDDEN, wrongProviderResp.getStatusCode());
+
+    // 3. Allowlisted test target succeeds
     ResponseEntity<JsonNode> okResp =
         restTemplate.postForEntity(
             "/api/v1/internal/egress/forward",
-            Map.of(
-                "providerCode", "stripe",
-                "method", "POST",
-                "targetUrl", targetUrl,
-                "headers", Map.of("Idempotency-Key", "idem-1"),
-                "body", "amount=1000&currency=usd"),
+            new org.springframework.http.HttpEntity<>(
+                Map.of(
+                    "providerCode", "stripe",
+                    "method", "POST",
+                    "targetUrl", targetUrl,
+                    "headers", Map.of("Idempotency-Key", "idem-1"),
+                    "body", "amount=1000&currency=usd"),
+                authHeaders),
             JsonNode.class);
     assertEquals(HttpStatus.OK, okResp.getStatusCode());
     assertEquals(200, okResp.getBody().get("statusCode").asInt());

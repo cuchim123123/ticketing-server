@@ -4,8 +4,11 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import ticketing.identity.modules.account.application.exceptions.InvalidSessionException;
 import ticketing.identity.modules.account.application.ports.outbound.AccessTokenIssuer;
+import ticketing.identity.modules.account.application.ports.outbound.AccountReadPort;
 import ticketing.identity.modules.account.application.ports.outbound.RefreshSessionStore;
 import ticketing.identity.modules.account.application.ports.outbound.UserRepository;
 import ticketing.identity.modules.account.domain.aggregates.User;
@@ -14,6 +17,7 @@ import ticketing.identity.sharedkernel.transaction.TransactionRunner;
 public final class RefreshSessionHandler {
   private final RefreshSessionStore refreshSessions;
   private final UserRepository users;
+  private final AccountReadPort accountReadPort;
   private final AccessTokenIssuer accessTokenIssuer;
   private final TransactionRunner transactions;
   private final Clock clock;
@@ -24,9 +28,20 @@ public final class RefreshSessionHandler {
       AccessTokenIssuer accessTokenIssuer,
       TransactionRunner transactions,
       Clock clock) {
+    this(refreshSessions, users, null, accessTokenIssuer, transactions, clock);
+  }
+
+  public RefreshSessionHandler(
+      RefreshSessionStore refreshSessions,
+      UserRepository users,
+      AccountReadPort accountReadPort,
+      AccessTokenIssuer accessTokenIssuer,
+      TransactionRunner transactions,
+      Clock clock) {
     this.refreshSessions =
         Objects.requireNonNull(refreshSessions, "refreshSessions must not be null");
     this.users = Objects.requireNonNull(users, "users must not be null");
+    this.accountReadPort = accountReadPort;
     this.accessTokenIssuer =
         Objects.requireNonNull(accessTokenIssuer, "accessTokenIssuer must not be null");
     this.transactions = Objects.requireNonNull(transactions, "transactions must not be null");
@@ -55,7 +70,12 @@ public final class RefreshSessionHandler {
                       .orElseThrow(
                           () -> new InvalidSessionException("Session user no longer exists"));
               user.ensureActive();
-              AccessTokenIssuer.IssuedAccessToken issued = accessTokenIssuer.issue(user, now);
+              Set<UUID> activeGroups =
+                  accountReadPort == null
+                      ? Set.of()
+                      : accountReadPort.findActiveGroupIdsByUserId(user.id().value());
+              AccessTokenIssuer.IssuedAccessToken issued =
+                  accessTokenIssuer.issue(user, activeGroups, now);
               return Optional.of(
                   new RefreshSessionResult(
                       issued.token(), rotated.newRefreshToken(), issued.expiresAt()));

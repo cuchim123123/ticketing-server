@@ -16,6 +16,35 @@ public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
   }
 
   @Override
+  public void recordUserRegistered(User user, Instant occurredAt) {
+    String rolesJson =
+        user.roles().stream()
+            .map(RoleCode::name)
+            .sorted()
+            .map(code -> "\"" + code + "\"")
+            .collect(Collectors.joining(",", "[", "]"));
+    String payload =
+        "{\"userId\":\""
+            + user.id().value()
+            + "\",\"status\":\""
+            + user.status().name()
+            + "\",\"roles\":"
+            + rolesJson
+            + ",\"eligibilityVersion\":"
+            + user.eligibilityVersion()
+            + "}";
+    repository.saveAndFlush(
+        new IdentityOutboxJpaEntity(
+            UUID.randomUUID(),
+            user.id().value(),
+            user.eligibilityVersion(),
+            "UserRegistered",
+            1,
+            payload,
+            occurredAt));
+  }
+
+  @Override
   public void recordUserAccessChanged(User user, Instant occurredAt) {
     String rolesJson =
         user.roles().stream()

@@ -64,10 +64,11 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
     membershipOps.incrementEligibilityVersion(customerId, joinedAt);
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
-    membershipOps.insertMembershipOutbox(
+    membershipOps.insertOutbox(
         UUID.randomUUID(),
         customerId,
         nextVersion,
+        "CustomerGroupMembershipChanged",
         buildPayload(groupId.value(), customerId, "ADDED", nextVersion),
         joinedAt);
     return true;
@@ -81,13 +82,43 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
     membershipOps.incrementEligibilityVersion(customerId, removedAt);
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
-    membershipOps.insertMembershipOutbox(
+    membershipOps.insertOutbox(
         UUID.randomUUID(),
         customerId,
         nextVersion,
+        "CustomerGroupMembershipChanged",
         buildPayload(groupId.value(), customerId, "REMOVED", nextVersion),
         removedAt);
     return true;
+  }
+
+  @Override
+  public void onGroupArchived(GroupId groupId, Instant archivedAt) {
+    List<String> memberIds = membershipOps.findMemberIdsByGroupId(groupId.value());
+    for (String memberRaw : memberIds) {
+      UUID customerId = UUID.fromString(memberRaw);
+      membershipOps.incrementEligibilityVersion(customerId, archivedAt);
+      Long version = membershipOps.findEligibilityVersion(customerId);
+      long nextVersion = version == null ? 1L : version;
+      membershipOps.insertOutbox(
+          UUID.randomUUID(),
+          customerId,
+          nextVersion,
+          "CustomerGroupMembershipChanged",
+          buildPayload(groupId.value(), customerId, "GROUP_ARCHIVED", nextVersion),
+          archivedAt);
+    }
+    membershipOps.insertOutbox(
+        UUID.randomUUID(),
+        groupId.value(),
+        1L,
+        "CustomerGroupArchived",
+        "{\"groupId\":\""
+            + groupId.value()
+            + "\",\"affectedMemberCount\":"
+            + memberIds.size()
+            + "}",
+        archivedAt);
   }
 
   private static String buildPayload(

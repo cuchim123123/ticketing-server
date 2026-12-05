@@ -38,8 +38,13 @@ public final class UpdateCustomerGroupHandler {
           if (newName != null && !newName.equals(group.name()) && groups.existsByName(newName)) {
             throw new DuplicateCustomerGroupNameException(newName.value());
           }
-          group.update(newName, command.description(), newStatus, clock.instant());
+          GroupStatus priorStatus = group.status();
+          java.time.Instant now = clock.instant();
+          group.update(newName, command.description(), newStatus, now);
           CustomerGroup saved = groups.save(group);
+          if (priorStatus != GroupStatus.ARCHIVED && saved.status() == GroupStatus.ARCHIVED) {
+            groups.onGroupArchived(saved.id(), now);
+          }
           return new UpdateCustomerGroupResult(
               saved.id().value(),
               saved.name().value(),

@@ -7,6 +7,7 @@ import java.util.stream.Collectors;
 import ticketing.identity.modules.account.application.exceptions.EmailAlreadyRegisteredException;
 import ticketing.identity.modules.account.application.ports.outbound.AccessTokenIssuer;
 import ticketing.identity.modules.account.application.ports.outbound.IdGenerator;
+import ticketing.identity.modules.account.application.ports.outbound.IdentityOutboxPort;
 import ticketing.identity.modules.account.application.ports.outbound.PasswordHasher;
 import ticketing.identity.modules.account.application.ports.outbound.RefreshSessionStore;
 import ticketing.identity.modules.account.application.ports.outbound.UserRepository;
@@ -24,6 +25,7 @@ public final class RegisterUserHandler {
   private static final int MAX_PASSWORD_LENGTH = 128;
 
   private final UserRepository users;
+  private final IdentityOutboxPort outbox;
   private final PasswordHasher passwordHasher;
   private final AccessTokenIssuer accessTokenIssuer;
   private final RefreshSessionStore refreshSessions;
@@ -39,7 +41,28 @@ public final class RegisterUserHandler {
       IdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(
+        users,
+        null,
+        passwordHasher,
+        accessTokenIssuer,
+        refreshSessions,
+        idGenerator,
+        transactions,
+        clock);
+  }
+
+  public RegisterUserHandler(
+      UserRepository users,
+      IdentityOutboxPort outbox,
+      PasswordHasher passwordHasher,
+      AccessTokenIssuer accessTokenIssuer,
+      RefreshSessionStore refreshSessions,
+      IdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
     this.users = Objects.requireNonNull(users, "users must not be null");
+    this.outbox = outbox;
     this.passwordHasher = Objects.requireNonNull(passwordHasher, "passwordHasher must not be null");
     this.accessTokenIssuer =
         Objects.requireNonNull(accessTokenIssuer, "accessTokenIssuer must not be null");
@@ -66,6 +89,9 @@ public final class RegisterUserHandler {
           }
           User user = User.register(new UserId(idGenerator.nextId()), email, displayName, now);
           users.saveNewUser(user, passwordHash);
+          if (outbox != null) {
+            outbox.recordUserRegistered(user, now);
+          }
           AccessTokenIssuer.IssuedAccessToken issued = accessTokenIssuer.issue(user, now);
           String refreshToken = refreshSessions.issueRefreshToken(user.id(), now);
           return new RegisterUserResult(

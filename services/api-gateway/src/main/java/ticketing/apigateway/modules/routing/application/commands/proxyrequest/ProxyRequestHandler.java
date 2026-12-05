@@ -11,9 +11,9 @@ import java.util.Optional;
 import java.util.Set;
 import ticketing.apigateway.modules.routing.application.models.UpstreamResponse;
 import ticketing.apigateway.modules.routing.application.models.VerifiedActor;
+import ticketing.apigateway.modules.routing.application.ports.outbound.RateLimiterPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.TokenVerifierPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.UpstreamProxyPort;
-import ticketing.apigateway.modules.routing.domain.policies.EdgeRateLimiter;
 import ticketing.apigateway.modules.routing.domain.policies.RoutePolicy;
 import ticketing.apigateway.modules.routing.domain.valueobjects.RouteDecision;
 import ticketing.apigateway.modules.routing.domain.valueobjects.RouteTarget;
@@ -32,10 +32,11 @@ public final class ProxyRequestHandler {
           "x-user-groups",
           "x-forwarded-user",
           "x-internal-actor",
-          "x-verified-subject");
+          "x-verified-subject",
+          "x-inventory-forward-hop");
 
   private final RoutePolicy routePolicy;
-  private final EdgeRateLimiter rateLimiter;
+  private final RateLimiterPort rateLimiter;
   private final TokenVerifierPort tokenVerifier;
   private final UpstreamProxyPort upstreamProxy;
   private final int maxBodyBytes;
@@ -44,7 +45,7 @@ public final class ProxyRequestHandler {
 
   public ProxyRequestHandler(
       RoutePolicy routePolicy,
-      EdgeRateLimiter rateLimiter,
+      RateLimiterPort rateLimiter,
       TokenVerifierPort tokenVerifier,
       UpstreamProxyPort upstreamProxy,
       int maxBodyBytes,
@@ -61,17 +62,22 @@ public final class ProxyRequestHandler {
 
   public ProxyRequestResult handle(ProxyRequestCommand command) {
     Objects.requireNonNull(command, "command required");
+    String canonicalPath = RoutePolicy.canonicalizePath(command.path());
     RouteDecision decision = routePolicy.resolve(command.method(), command.path());
     if (decision.target() == RouteTarget.BLOCKED_INTERNAL) {
-      return problem(403, "FORBIDDEN_EDGE_ROUTE", "Internal routes are not exposed at public edge");
+      return problem(403, "FORBIDDEN_EDGE_ROUTE", "Internal or malformed path forbidden at edge");
     }
     if (decision.target() == RouteTarget.NOT_FOUND) {
-      return problem(404, "ROUTE_NOT_FOUND", "No route matches " + command.path());
+      return problem(404, "ROUTE_NOT_FOUND", "No route matches " + canonicalPath);
     }
 
     int limit = decision.webhookRawPassthrough() ? maxWebhookBodyBytes : maxBodyBytes;
     if (command.bodyByteLength() > limit) {
       return problem(413, "PAYLOAD_TOO_LARGE", "Request body exceeds edge limit");
+    }
+
+    if (countAuthorizationHeaders(command.headers()) > 1) {
+      return problem(401, "UNAUTHORIZED", "Multiple Authorization headers are forbidden");
     }
 
     Instant now = clock.instant();
@@ -112,10 +118,10 @@ public final class ProxyRequestHandler {
         upstreamProxy.forward(
             decision.target(),
             command.method(),
-            command.path(),
+            canonicalPath,
             command.rawQuery(),
             outboundHeaders,
-            command.body(),
+            command.rawLatin1Body(),
             decision.sseStream());
 
     Map<String, List<String>> responseHeaders = new LinkedHashMap<>(upstream.headers());
@@ -125,7 +131,17 @@ public final class ProxyRequestHandler {
       responseHeaders.put("Cache-Control", List.of("no-store"));
     }
     return new ProxyRequestResult(
-        upstream.statusCode(), responseHeaders, upstream.body(), decision.sseStream());
+        upstream.statusCode(), responseHeaders, upstream.rawLatin1Body(), decision.sseStream());
+  }
+
+  private static int countAuthorizationHeaders(Map<String, List<String>> headers) {
+    int count = 0;
+    for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+      if ("authorization".equalsIgnoreCase(entry.getKey())) {
+        count += entry.getValue().size();
+      }
+    }
+    return count;
   }
 
   private static String extractBearerToken(Map<String, List<String>> headers) {
@@ -141,13 +157,14 @@ public final class ProxyRequestHandler {
   }
 
   private static ProxyRequestResult problem(int status, String code, String detail) {
+    String safeDetail = detail == null ? "" : detail.replace("\"", "'").replace("\\", "/");
     String json =
         "{\"type\":\"about:blank\",\"title\":\""
             + code
             + "\",\"status\":"
             + status
             + ",\"detail\":\""
-            + detail.replace("\"", "'")
+            + safeDetail
             + "\",\"code\":\""
             + code
             + "\"}";
