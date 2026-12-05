@@ -23,7 +23,14 @@ final class ArchitectureChecks {
       Set.of(
           "java.util.concurrent.Executors.newCachedThreadPool",
           "java.util.concurrent.Executors.newFixedThreadPool",
-          "java.util.concurrent.Executors.newSingleThreadExecutor");
+          "java.util.concurrent.Executors.newSingleThreadExecutor",
+          "java.util.concurrent.Executors.newScheduledThreadPool",
+          "java.util.concurrent.Executors.newSingleThreadScheduledExecutor",
+          "java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor");
+  private static final Set<String> DISTRIBUTED_NO_SYNC_SECTIONS =
+      Set.of("dynamodb", "redis", "publisher", "ownership");
+  private static final Set<String> FIFO_QUEUE_ALLOWED_USE_CASES =
+      Set.of("processhandoff", "recoverlane");
   private static final Set<String> CLOCK_TYPES =
       Set.of("java.time.Clock", "java.time.InstantSource");
   private final String base;
@@ -47,6 +54,7 @@ final class ArchitectureChecks {
         inspectAmbientCalls(type, violations);
       }
       inspectUnboundedExecutors(type, violations);
+      inspectConsistencyProtocolBoundaries(type, role, violations);
       if (role.layer() == PackageRole.Layer.DOMAIN
           && Set.of("aggregates", "entities", "valueobjects").contains(role.section())) {
         inspectDomainModel(type, role.section().equals("valueobjects"), violations);
@@ -108,6 +116,103 @@ final class ArchitectureChecks {
                 UNBOUNDED_EXECUTOR_METHODS.contains(
                     access.getTarget().getOwner().getName() + "." + access.getTarget().getName()))
         .forEach(access -> violations.add("A6 unbounded executor: " + access.getDescription()));
+  }
+
+  private static void inspectConsistencyProtocolBoundaries(
+      JavaClass type, PackageRole role, Set<String> violations) {
+    // 1. Forbid synchronized methods in distributed adapters (prevents global JVM serialization).
+    if (role.layer() == PackageRole.Layer.INFRASTRUCTURE
+        && DISTRIBUTED_NO_SYNC_SECTIONS.contains(role.section())) {
+      type.getMethods().stream()
+          .filter(method -> method.getModifiers().contains(JavaModifier.SYNCHRONIZED))
+          .forEach(
+              method ->
+                  violations.add(
+                      "A7 synchronized distributed adapter method: " + method.getFullName()));
+    }
+
+    // 2. Inventory application command/query handlers must follow consistent execute() convention.
+    if (role.layer() == PackageRole.Layer.APPLICATION
+        && role.feature().equals("inventory")
+        && Set.of("commands", "queries").contains(role.section())
+        && type.getSimpleName().endsWith("Handler")
+        && !type.isInterface()) {
+      boolean hasExecute =
+          type.getMethods().stream()
+              .anyMatch(
+                  m ->
+                      m.getName().equals("execute")
+                          && m.getModifiers().contains(JavaModifier.PUBLIC));
+      boolean hasLegacyHandle =
+          type.getMethods().stream()
+              .anyMatch(
+                  m ->
+                      m.getName().equals("handle")
+                          && m.getModifiers().contains(JavaModifier.PUBLIC));
+      if (!hasExecute || hasLegacyHandle) {
+        violations.add("A7 handler must expose public execute() only: " + type.getName());
+      }
+    }
+
+    // 3. Command handlers outside handoff/recovery must never bypass DurableMutationPublisherPort
+    //    by talking directly to FifoHandoffQueuePort, and mutating command handlers must depend on
+    //    both DurableMutationPublisherPort and LaneOwnershipPort.
+    if (role.layer() == PackageRole.Layer.APPLICATION
+        && role.section().equals("commands")
+        && type.getSimpleName().endsWith("Handler")) {
+      String useCase = role.sections().size() >= 2 ? role.sections().get(1) : "";
+      boolean referencesFifoPort =
+          type.getDirectDependenciesFromSelf().stream()
+              .anyMatch(d -> d.getTargetClass().getSimpleName().equals("FifoHandoffQueuePort"));
+      if (referencesFifoPort && !FIFO_QUEUE_ALLOWED_USE_CASES.contains(useCase)) {
+        violations.add(
+            "A7 command handler must not directly access FifoHandoffQueuePort: " + type.getName());
+      }
+      boolean callsMutatingEngine =
+          type.getMethodCallsFromSelf().stream()
+              .anyMatch(
+                  call ->
+                      call.getTarget().getOwner().getSimpleName().equals("InventoryLaneEnginePort")
+                          && isMutatingLaneEngineMethod(call.getTarget().getName()));
+      if (callsMutatingEngine && !useCase.equals("recoverlane")) {
+        boolean hasPublisher =
+            type.getDirectDependenciesFromSelf().stream()
+                .anyMatch(
+                    d -> d.getTargetClass().getSimpleName().equals("DurableMutationPublisherPort"));
+        boolean hasOwnership =
+            type.getDirectDependenciesFromSelf().stream()
+                .anyMatch(d -> d.getTargetClass().getSimpleName().equals("LaneOwnershipPort"));
+        if (!hasPublisher || !hasOwnership) {
+          violations.add(
+              "A7 mutating command handler must use DurableMutationPublisherPort and "
+                  + "LaneOwnershipPort: "
+                  + type.getName());
+        }
+      }
+    }
+
+    // 4. Runtime workers must delegate inventory mutations to command handlers, never call
+    //    mutating InventoryLaneEnginePort methods directly.
+    if (role.layer() == PackageRole.Layer.INFRASTRUCTURE && role.section().equals("workers")) {
+      type.getMethodCallsFromSelf().stream()
+          .filter(
+              call ->
+                  call.getTarget().getOwner().getSimpleName().equals("InventoryLaneEnginePort")
+                      && isMutatingLaneEngineMethod(call.getTarget().getName()))
+          .forEach(
+              call ->
+                  violations.add(
+                      "A7 worker must not invoke mutating InventoryLaneEnginePort directly: "
+                          + call.getDescription()));
+    }
+  }
+
+  private static boolean isMutatingLaneEngineMethod(String methodName) {
+    return methodName.startsWith("execute")
+        || methodName.equals("initializeCapacity")
+        || methodName.equals("prepareDedicatedAllocation")
+        || methodName.equals("activateOfferPolicy")
+        || methodName.equals("closeCampaign");
   }
 
   private static boolean isAmbient(AccessTarget.CodeUnitAccessTarget method) {

@@ -232,6 +232,77 @@ final class RuleFixtureTest {
         issues::toString);
   }
 
+  @Test
+  void rejectsConsistencyProtocolBypassesSyncAdaptersScheduledPoolsAndLegacyHandle()
+      throws Exception {
+    var issues =
+        inspect(
+            feature(
+                "inventory.application.ports.outbound",
+                "FifoHandoffQueuePort",
+                "public interface FifoHandoffQueuePort { void send(); }"),
+            feature(
+                "inventory.application.ports.outbound",
+                "InventoryLaneEnginePort",
+                "public interface InventoryLaneEnginePort { void executeCommit(); }"),
+            feature(
+                "inventory.application.commands.bypasscommit",
+                "BypassCommitHandler",
+                """
+            import fixture.service.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
+            import fixture.service.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+            public final class BypassCommitHandler {
+              private final InventoryLaneEnginePort engine;
+              private final FifoHandoffQueuePort queue;
+              public BypassCommitHandler(InventoryLaneEnginePort e, FifoHandoffQueuePort q) {
+                this.engine = e;
+                this.queue = q;
+              }
+              public void handle() { engine.executeCommit(); queue.send(); }
+            }
+            """),
+            feature(
+                "inventory.infrastructure.dynamodb",
+                "SynchronizedJournalAdapter",
+                """
+            public final class SynchronizedJournalAdapter {
+              private final Object monitor = new Object();
+              public synchronized void applyMethod() {}
+              public void applyBlock() { synchronized (monitor) {} }
+            }
+            """),
+            feature(
+                "inventory.infrastructure.workers",
+                "DirectMutatingWorker",
+                """
+            import java.util.concurrent.Executors;
+            import java.util.concurrent.ScheduledExecutorService;
+            import fixture.service.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+            public final class DirectMutatingWorker {
+              private final InventoryLaneEnginePort engine;
+              public DirectMutatingWorker(InventoryLaneEnginePort engine) { this.engine = engine; }
+              public ScheduledExecutorService pool() { return Executors.newScheduledThreadPool(2); }
+              public void mutateDirectly() { engine.executeCommit(); }
+            }
+            """));
+    expect(issues, "A7 handler must expose public execute() only", "BypassCommitHandler");
+    expect(
+        issues,
+        "A7 command handler must not directly access FifoHandoffQueuePort",
+        "BypassCommitHandler");
+    expect(
+        issues,
+        "A7 mutating command handler must use DurableMutationPublisherPort and LaneOwnershipPort",
+        "BypassCommitHandler");
+    expect(issues, "A7 synchronized distributed adapter method", "SynchronizedJournalAdapter");
+    expect(issues, "A7 synchronized block in distributed adapter", "SynchronizedJournalAdapter");
+    expect(issues, "A6 unbounded executor", "DirectMutatingWorker");
+    expect(
+        issues,
+        "A7 worker must not invoke mutating InventoryLaneEnginePort directly",
+        "DirectMutatingWorker");
+  }
+
   private Set<String> inspect(ArchitectureFixture... fixtures) throws Exception {
     return FixtureRunner.inspect(scratch, fixtures);
   }

@@ -5,6 +5,7 @@ import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.LiteralTree;
 import com.sun.source.tree.MemberSelectTree;
+import com.sun.source.tree.SynchronizedTree;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.Trees;
@@ -21,6 +22,9 @@ final class SourceRules {
           "(?is)^\\s*(select\\s+.+\\s+from|insert\\s+into|update\\s+.+\\s+set|delete\\s+from|"
               + "(?:create|alter|drop)\\s+(?:table|index|schema))\\b.*");
 
+  private static final int MAX_PRODUCTION_FILE_LINES = 450;
+  private static final Set<String> DISTRIBUTED_NO_SYNC_SECTIONS =
+      Set.of("dynamodb", "redis", "publisher", "ownership");
   private final String base;
   private final Path root;
   private final Set<String> violations;
@@ -39,6 +43,20 @@ final class SourceRules {
         || PackageRole.parse(base, pkg).layer() == PackageRole.Layer.UNKNOWN) {
       violations.add("A3 source path or unclassified package: " + root.relativize(file));
     }
+    try {
+      long lineCount = java.nio.file.Files.lines(file).count();
+      if (lineCount > MAX_PRODUCTION_FILE_LINES) {
+        violations.add(
+            "A7 god file exceeds "
+                + MAX_PRODUCTION_FILE_LINES
+                + " lines ("
+                + lineCount
+                + "): "
+                + root.relativize(file));
+      }
+    } catch (java.io.IOException ex) {
+      violations.add("A7 unreadable source file: " + root.relativize(file));
+    }
     var scanner = new SourceScanner(base, pkg, file.getFileName().toString(), trees, violations);
     scanner.scan(unit, null);
   }
@@ -50,6 +68,7 @@ final class SourceRules {
     private final Set<String> violations;
     private final LayerRules layers;
     private final boolean core;
+    private final boolean distributedAdapter;
 
     SourceScanner(String base, String pkg, String file, Trees trees, Set<String> violations) {
       this.pkg = pkg;
@@ -57,7 +76,11 @@ final class SourceRules {
       this.trees = trees;
       this.violations = violations;
       layers = new LayerRules(base);
-      core = PackageRole.parse(base, pkg).isCore();
+      var role = PackageRole.parse(base, pkg);
+      core = role.isCore();
+      distributedAdapter =
+          role.layer() == PackageRole.Layer.INFRASTRUCTURE
+              && DISTRIBUTED_NO_SYNC_SECTIONS.contains(role.section());
     }
 
     @Override
@@ -91,6 +114,14 @@ final class SourceRules {
         violations.add("A6 SQL literal in " + file);
       }
       return super.visitLiteral(node, unused);
+    }
+
+    @Override
+    public Void visitSynchronized(SynchronizedTree node, Void unused) {
+      if (distributedAdapter) {
+        violations.add("A7 synchronized block in distributed adapter " + file);
+      }
+      return super.visitSynchronized(node, unused);
     }
 
     private void checkReference(Element referenced) {

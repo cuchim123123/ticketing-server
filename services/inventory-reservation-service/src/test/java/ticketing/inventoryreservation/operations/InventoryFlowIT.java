@@ -101,7 +101,7 @@ final class InventoryFlowIT {
 
     // 2. Activate effective offer policy
     Instant now = clock.instant();
-    configurePolicyHandler.handle(
+    configurePolicyHandler.execute(
         new ConfigurePolicyCommand(
             "act-it-1",
             "ACTIVATE_POLICY",
@@ -167,7 +167,7 @@ final class InventoryFlowIT {
 
     // 5. Async persistence worker persists DynamoDB journal -> operation status shows
     // durableJournaled=true
-    processHandoffHandler.handle(new ProcessHandoffCommand(32));
+    processHandoffHandler.execute(new ProcessHandoffCommand(32));
     ResponseEntity<JsonNode> opResp =
         restTemplate.exchange(
             "/api/v1/reservations/operations/" + operationId,

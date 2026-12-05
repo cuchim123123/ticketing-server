@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -60,6 +62,9 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Tran
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.Sha256HashAdapter;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.UuidInventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.InMemoryInventoryJournalStore;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.ownership.LeaseOwnershipCoordinator;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.publisher.OrderedLaneMutationPublisher;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.recovery.DeterministicLaneStateReconstructor;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.InMemoryLuaLaneEngine;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptRegistry;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.sqs.InMemoryFifoHandoffQueue;
@@ -98,39 +103,56 @@ final class InventoryProtocolAndFaultTest {
   }
 
   private static final class TestHarness {
+    final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
     final MutableClock clock = new MutableClock(Instant.parse("2026-12-01T10:00:00Z"));
     final Sha256HashAdapter hash = new Sha256HashAdapter();
     final UuidInventoryIdGenerator ids = new UuidInventoryIdGenerator();
-    final InMemoryLuaLaneEngine engine = new InMemoryLuaLaneEngine(hash);
+    final InMemoryLuaLaneEngine engine = new InMemoryLuaLaneEngine(hash, mapper);
     final InMemoryFifoHandoffQueue queue = new InMemoryFifoHandoffQueue();
-    final InMemoryInventoryJournalStore journal = new InMemoryInventoryJournalStore();
+    final InMemoryInventoryJournalStore journal = new InMemoryInventoryJournalStore(hash, mapper);
+    final LeaseOwnershipCoordinator ownership = new LeaseOwnershipCoordinator(journal, "node-1");
+    final OrderedLaneMutationPublisher publisher =
+        new OrderedLaneMutationPublisher(engine, queue, ownership, hash, clock);
+    final DeterministicLaneStateReconstructor reconstructor =
+        new DeterministicLaneStateReconstructor(hash, mapper);
 
     final InitializeInventoryHandler init =
-        new InitializeInventoryHandler(engine, queue, journal, "node-1", 60, clock);
-    final ConfigurePolicyHandler policy = new ConfigurePolicyHandler(engine, queue, journal, clock);
+        new InitializeInventoryHandler(engine, publisher, ownership, 60, clock);
+    final ConfigurePolicyHandler policy =
+        new ConfigurePolicyHandler(engine, publisher, ownership, clock);
     final ReserveInventoryHandler reserve =
-        new ReserveInventoryHandler(engine, queue, journal, hash, ids, clock);
+        new ReserveInventoryHandler(engine, publisher, ownership, hash, ids, clock);
     final CommitReservationHandler commit =
-        new CommitReservationHandler(engine, queue, journal, clock);
+        new CommitReservationHandler(engine, publisher, ownership, clock);
     final ReleaseReservationHandler release =
-        new ReleaseReservationHandler(engine, queue, journal, clock);
+        new ReleaseReservationHandler(engine, publisher, ownership, clock);
     final FinalizeGuardHandler finalizeGuard =
-        new FinalizeGuardHandler(engine, queue, journal, clock);
+        new FinalizeGuardHandler(engine, publisher, ownership, clock);
     final RestoreOrRetireHandler restoreOrRetire =
-        new RestoreOrRetireHandler(engine, queue, journal, clock);
+        new RestoreOrRetireHandler(engine, publisher, ownership, clock);
     final ExecuteEscrowTransferHandler transfer =
-        new ExecuteEscrowTransferHandler(engine, queue, journal, clock);
-    final ManageGrantBindingHandler binding = new ManageGrantBindingHandler(engine, journal, clock);
+        new ExecuteEscrowTransferHandler(engine, publisher, ownership, journal, clock);
+    final ManageGrantBindingHandler binding =
+        new ManageGrantBindingHandler(engine, publisher, ownership, clock);
     final ProcessHandoffHandler worker =
-        new ProcessHandoffHandler(queue, journal, engine, ids, clock);
+        new ProcessHandoffHandler(queue, journal, reconstructor, ids, clock);
     final RecoverLaneHandler recover =
-        new RecoverLaneHandler(engine, queue, journal, worker, ids, clock);
+        new RecoverLaneHandler(
+            engine,
+            queue,
+            journal,
+            worker,
+            reconstructor,
+            publisher,
+            ids,
+            ownership.clockSkewMargin(),
+            clock);
     final GetPerformanceInventoryHandler inspect =
         new GetPerformanceInventoryHandler(engine, journal, clock);
 
     void drainAll() {
       while (queue.pendingDepth() > 0) {
-        worker.handle(new ProcessHandoffCommand(64));
+        worker.execute(new ProcessHandoffCommand(64));
       }
     }
   }
@@ -138,9 +160,14 @@ final class InventoryProtocolAndFaultTest {
   @Test
   void loadsAllBundledRedisClusterLuaScripts() {
     RedisLuaScriptRegistry registry = new RedisLuaScriptRegistry();
-    assertEquals(11, registry.allScripts().size());
+    assertEquals(14, registry.allScripts().size());
     assertTrue(registry.script("reserve.lua").contains("CHECKOUT_EXCEEDS_CHECKIN_CLOSE"));
     assertTrue(registry.script("release.lua").contains("MISSING_RELEASE_PROOF"));
+    assertTrue(registry.script("ack_outbox_prefix.lua").contains("NON_CONTIGUOUS_ACK_PREFIX"));
+    assertTrue(
+        registry
+            .script("complete_transfer_in_transit.lua")
+            .contains("COMPLETE_TRANSFER_IN_TRANSIT"));
   }
 
   @Test
@@ -151,8 +178,8 @@ final class InventoryProtocolAndFaultTest {
     UUID campId = UUID.randomUUID();
     UUID offerId = UUID.randomUUID();
 
-    h.init.handle(new InitializeInventoryCommand("init-1", perfId, 4, Map.of(catId, 20)));
-    h.policy.handle(
+    h.init.execute(new InitializeInventoryCommand("init-1", perfId, 4, Map.of(catId, 20)));
+    h.policy.execute(
         new ConfigurePolicyCommand(
             "act-1",
             "ACTIVATE_POLICY",
@@ -183,7 +210,7 @@ final class InventoryProtocolAndFaultTest {
                 try {
                   start.await();
                   ReserveInventoryResult res =
-                      h.reserve.handle(
+                      h.reserve.execute(
                           new ReserveInventoryCommand(
                               new UUID(0L, idx + 1L),
                               campId,
@@ -213,7 +240,7 @@ final class InventoryProtocolAndFaultTest {
     assertEquals(20, heldCount.get());
     var cat =
         h.inspect
-            .handle(new GetPerformanceInventoryQuery(perfId))
+            .execute(new GetPerformanceInventoryQuery(perfId))
             .inventory()
             .categories()
             .get(catId);
@@ -233,24 +260,26 @@ final class InventoryProtocolAndFaultTest {
     UUID offerA = UUID.randomUUID();
     UUID offerB = UUID.randomUUID();
 
-    h.init.handle(new InitializeInventoryCommand("init-2", perfId, 1, Map.of(catA, 10, catB, 1)));
+    h.init.execute(new InitializeInventoryCommand("init-2", perfId, 1, Map.of(catA, 10, catB, 1)));
     Instant t0 = h.clock.instant();
-    h.policy.handle(
+    h.policy.execute(
         new ConfigurePolicyCommand(
             "act-a",
             "ACTIVATE_POLICY",
             perfId,
             campId,
-            activeOffer(offerA, campId, perfId, catA, InventorySourceType.GENERAL, null, false, t0),
+            activeOffer(
+                offerA, campId, perfId, catA, InventorySourceType.GENERAL, null, false, t0, 10),
             null,
             null));
-    h.policy.handle(
+    h.policy.execute(
         new ConfigurePolicyCommand(
             "act-b",
             "ACTIVATE_POLICY",
             perfId,
             campId,
-            activeOffer(offerB, campId, perfId, catB, InventorySourceType.GENERAL, null, false, t0),
+            activeOffer(
+                offerB, campId, perfId, catB, InventorySourceType.GENERAL, null, false, t0, 10),
             null,
             null));
 
@@ -258,7 +287,7 @@ final class InventoryProtocolAndFaultTest {
         assertThrows(
             InventoryDomainException.class,
             () ->
-                h.reserve.handle(
+                h.reserve.execute(
                     new ReserveInventoryCommand(
                         UUID.randomUUID(),
                         campId,
@@ -270,7 +299,7 @@ final class InventoryProtocolAndFaultTest {
                         null)));
     assertEquals(InventoryErrorCode.INSUFFICIENT_STOCK, ex.code());
 
-    var cats = h.inspect.handle(new GetPerformanceInventoryQuery(perfId)).inventory().categories();
+    var cats = h.inspect.execute(new GetPerformanceInventoryQuery(perfId)).inventory().categories();
     assertEquals(10, cats.get(catA).generalAvailable());
     assertEquals(0, cats.get(catA).held());
     assertEquals(1, cats.get(catB).generalAvailable());
@@ -286,9 +315,9 @@ final class InventoryProtocolAndFaultTest {
     UUID offerId = UUID.randomUUID();
     UUID customerId = UUID.randomUUID();
 
-    h.init.handle(new InitializeInventoryCommand("init-3", perfId, 1, Map.of(catId, 10)));
+    h.init.execute(new InitializeInventoryCommand("init-3", perfId, 1, Map.of(catId, 10)));
     Instant t0 = h.clock.instant();
-    h.policy.handle(
+    h.policy.execute(
         new ConfigurePolicyCommand(
             "act-3",
             "ACTIVATE_POLICY",
@@ -303,7 +332,7 @@ final class InventoryProtocolAndFaultTest {
     // 1. Lost SQS ACK after enqueue -> MUST return PROCESSING (never HELD!)
     h.queue.injectLoseNextAckAfterEnqueue();
     ReserveInventoryResult ambiguous =
-        h.reserve.handle(
+        h.reserve.execute(
             new ReserveInventoryCommand(
                 customerId,
                 campId,
@@ -320,7 +349,7 @@ final class InventoryProtocolAndFaultTest {
     // HELD!
     h.clock.advanceSeconds(30);
     ReserveInventoryResult replayed =
-        h.reserve.handle(
+        h.reserve.execute(
             new ReserveInventoryCommand(
                 customerId,
                 campId,
@@ -340,7 +369,7 @@ final class InventoryProtocolAndFaultTest {
         assertThrows(
             InventoryDomainException.class,
             () ->
-                h.reserve.handle(
+                h.reserve.execute(
                     new ReserveInventoryCommand(
                         customerId,
                         campId,
@@ -365,50 +394,55 @@ final class InventoryProtocolAndFaultTest {
     InventoryDomainException premature =
         assertThrows(
             InventoryDomainException.class,
-            () -> h.recover.handle(new RecoverLaneCommand(perfId, 0, "node-2", 60)));
+            () -> h.recover.execute(new RecoverLaneCommand(perfId, 0, "node-2", 60)));
     assertEquals(InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH, premature.code());
 
-    // Advance past old lease expiry -> SEAL closes epoch 1, rebuilds & activates epoch 2!
+    // Advance past old lease expiry + clock skew -> SEAL closes epoch 1, rebuilds & activates
+    // epoch 2!
     h.clock.advanceSeconds(45);
-    var recovered = h.recover.handle(new RecoverLaneCommand(perfId, 0, "node-2", 60));
+    var recovered = h.recover.execute(new RecoverLaneCommand(perfId, 0, "node-2", 60));
     assertEquals(LaneLifecycleState.ACTIVE, recovered.finalState());
     assertEquals(1L, recovered.oldEpoch());
     assertEquals(2L, recovered.newEpoch());
 
     // 5. Delayed stale old-epoch batch arriving AFTER SEAL is REJECTED & staged in poison table!
+    long staleSeq = recovered.sealedThroughSeq() + 1L;
+    String stalePh = h.hash.sha256Hex("stale-op");
+    String staleEnd = h.hash.chainHashHex("GENESIS|1|" + staleSeq + "|" + stalePh);
     MutationRecord staleRec =
         new MutationRecord(
             1L,
-            recovered.sealedThroughSeq() + 1L,
+            staleSeq,
             "stale-op",
             MutationType.RESERVE,
-            "ph",
+            stalePh,
             "GENESIS",
-            "eh",
+            staleEnd,
             h.clock.instant(),
             UUID.randomUUID(),
             "{}");
+    String batchPh = h.hash.sha256Hex(staleSeq + ":" + stalePh + ":" + staleEnd + "|");
     MutationBatch staleBatch =
         new MutationBatch(
             lane0,
             1L,
             "zombie-node-1",
             UUID.randomUUID(),
-            staleRec.sequence(),
-            staleRec.sequence(),
+            staleSeq,
+            staleSeq,
             "GENESIS",
-            "eh",
-            "bph",
+            staleEnd,
+            batchPh,
             List.of(staleRec));
     h.queue.injectRawBatch(staleBatch, h.clock.instant());
-    var workerRes = h.worker.handle(new ProcessHandoffCommand(10));
+    var workerRes = h.worker.execute(new ProcessHandoffCommand(10));
     assertEquals(1, workerRes.poisonStaged());
     assertEquals(1, h.journal.listPoisonMessages(lane0).size());
 
     // 6. Rebuilt epoch-2 lane preserved exact held count (2), general (8), idempotency, and guard!
     var afterRebuild =
         h.inspect
-            .handle(new GetPerformanceInventoryQuery(perfId))
+            .execute(new GetPerformanceInventoryQuery(perfId))
             .inventory()
             .categories()
             .get(catId);
@@ -426,7 +460,7 @@ final class InventoryProtocolAndFaultTest {
     UUID offerId = UUID.randomUUID();
     UUID cust1 = UUID.randomUUID();
 
-    h.init.handle(new InitializeInventoryCommand("init-6", perfId, 1, Map.of(catId, 10)));
+    h.init.execute(new InitializeInventoryCommand("init-6", perfId, 1, Map.of(catId, 10)));
     Instant t0 = h.clock.instant();
     OfferPolicy dedOffer =
         new OfferPolicy(
@@ -448,9 +482,9 @@ final class InventoryProtocolAndFaultTest {
             4,
             true,
             true);
-    h.policy.handle(
+    h.policy.execute(
         new ConfigurePolicyCommand("prep-6", "PREPARE_ALLOCATION", perfId, campId, dedOffer, 5, 4));
-    h.policy.handle(
+    h.policy.execute(
         new ConfigurePolicyCommand(
             "act-6", "ACTIVATE_POLICY", perfId, campId, dedOffer, null, null));
 
@@ -459,7 +493,7 @@ final class InventoryProtocolAndFaultTest {
         assertThrows(
             InventoryDomainException.class,
             () ->
-                h.reserve.handle(
+                h.reserve.execute(
                     new ReserveInventoryCommand(
                         cust1,
                         campId,
@@ -475,10 +509,10 @@ final class InventoryProtocolAndFaultTest {
     assertEquals(
         "INSTALLED",
         h.binding
-            .handle(new ManageGrantBindingCommand("b-inst", perfId, 0, false, "grant-1:gen-1"))
+            .execute(new ManageGrantBindingCommand("b-inst", perfId, 0, false, "grant-1:gen-1"))
             .outcome());
     ReserveInventoryResult r1 =
-        h.reserve.handle(
+        h.reserve.execute(
             new ReserveInventoryCommand(
                 cust1,
                 campId,
@@ -492,16 +526,16 @@ final class InventoryProtocolAndFaultTest {
     assertEquals(
         "ALREADY_CONSUMED",
         h.binding
-            .handle(new ManageGrantBindingCommand("b-rev", perfId, 0, true, "grant-1:gen-1"))
+            .execute(new ManageGrantBindingCommand("b-rev", perfId, 0, true, "grant-1:gen-1"))
             .outcome());
 
     // Close campaign early: uncommitted DEDICATED (3) returns to GENERAL (5 -> 8), HELD (2) stays
     // intact!
-    h.policy.handle(
+    h.policy.execute(
         new ConfigurePolicyCommand("close-6", "CLOSE_CAMPAIGN", perfId, campId, null, null, null));
     var afterClose =
         h.inspect
-            .handle(new GetPerformanceInventoryQuery(perfId))
+            .execute(new GetPerformanceInventoryQuery(perfId))
             .inventory()
             .categories()
             .get(catId);
@@ -514,27 +548,28 @@ final class InventoryProtocolAndFaultTest {
     assertThrows(
         InventoryDomainException.class,
         () ->
-            h.release.handle(
+            h.release.execute(
                 new ReleaseReservationCommand("rel-bad", perfId, 0, r1.reservationId(), "", true)));
 
     // Commit wins exclusively -> subsequent release fails with EXCLUSIVE_STATE_CONFLICT
-    h.commit.handle(new CommitReservationCommand("com-1", perfId, 0, r1.reservationId()));
-    h.finalizeGuard.handle(new FinalizeGuardCommand("fin-1", perfId, 0, cust1, r1.reservationId()));
+    h.commit.execute(new CommitReservationCommand("com-1", perfId, 0, r1.reservationId()));
+    h.finalizeGuard.execute(
+        new FinalizeGuardCommand("fin-1", perfId, 0, cust1, r1.reservationId()));
     InventoryDomainException excl =
         assertThrows(
             InventoryDomainException.class,
             () ->
-                h.release.handle(
+                h.release.execute(
                     new ReleaseReservationCommand(
                         "rel-late", perfId, 0, r1.reservationId(), "auth-1", true)));
     assertEquals(InventoryErrorCode.EXCLUSIVE_STATE_CONFLICT, excl.code());
 
     // Non-resellable paid refund moves SOLD(2) -> RETIRED(2) and stays conserved
-    h.restoreOrRetire.handle(
+    h.restoreOrRetire.execute(
         new RestoreOrRetireCommand("ret-1", perfId, 0, r1.reservationId(), false));
     var afterRetire =
         h.inspect
-            .handle(new GetPerformanceInventoryQuery(perfId))
+            .execute(new GetPerformanceInventoryQuery(perfId))
             .inventory()
             .categories()
             .get(catId);
@@ -565,17 +600,17 @@ final class InventoryProtocolAndFaultTest {
     UUID catId = UUID.randomUUID();
     UUID xferId = UUID.randomUUID();
 
-    h.init.handle(new InitializeInventoryCommand("init-x", perfId, 2, Map.of(catId, 20)));
+    h.init.execute(new InitializeInventoryCommand("init-x", perfId, 2, Map.of(catId, 20)));
     // Lane 0 has 10, Lane 1 has 10. Transfer 4 GENERAL from lane 0 -> lane 1.
     var r1 =
-        h.transfer.handle(
+        h.transfer.execute(
             new ExecuteEscrowTransferCommand(
                 xferId, perfId, 0, 1, catId, null, InventorySourceType.GENERAL, 4, 0));
     assertEquals(TransferStatus.COMPLETED, r1.status());
 
     // Replay same transferId -> idempotent no-op!
     var r2 =
-        h.transfer.handle(
+        h.transfer.execute(
             new ExecuteEscrowTransferCommand(
                 xferId, perfId, 0, 1, catId, null, InventorySourceType.GENERAL, 4, 0));
     assertEquals(TransferStatus.COMPLETED, r2.status());
@@ -601,6 +636,19 @@ final class InventoryProtocolAndFaultTest {
       Integer cap,
       boolean requiresPermit,
       Instant now) {
+    return activeOffer(offerId, campId, perfId, catId, sourceType, cap, requiresPermit, now, 4);
+  }
+
+  private static OfferPolicy activeOffer(
+      UUID offerId,
+      UUID campId,
+      UUID perfId,
+      UUID catId,
+      InventorySourceType sourceType,
+      Integer cap,
+      boolean requiresPermit,
+      Instant now,
+      int customerLimit) {
     return new OfferPolicy(
         offerId,
         campId,
@@ -616,7 +664,7 @@ final class InventoryProtocolAndFaultTest {
         now.plusSeconds(3600),
         now.plusSeconds(7200),
         600,
-        4,
+        customerLimit,
         requiresPermit,
         true);
   }

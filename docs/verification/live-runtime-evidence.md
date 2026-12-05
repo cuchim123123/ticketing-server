@@ -139,3 +139,40 @@ Running real multi-container distributed E2E and k6 load suites uncovered and fi
 5. **Active-Lane Lease Expiry Without Heartbeat:** Added ADR-01 periodic active-lane lease renewal (`renewOwnedActiveLeases` every 30s, strictly refusing to extend `FENCING`/`SEALING`/`QUARANTINED` lanes).
 6. **Edge Gateway & Payment Egress Wire Mismatches:** Fixed `api-gateway` route policy (`/api/v1/bookings/*/payment-attempts`, `/api/v1/payment-sessions*`, `/api/v1/admin/ticket-categories*`, `/api/v1/admin/campaign-offers*`), stripped HTTP/1.1 restricted request headers (`expect`, `connection`, `upgrade`, `transfer-encoding`), and aligned `StripePaymentProviderAdapter` with `payment-egress-gateway`'s JSON forwarding envelope.
 7. **`ticketing-web` Live Contract Mismatches:** Fixed `/api/v1/users/me`, `/api/v1/waiting-rooms/{id}/status`, `ReserveInventoryRequest` `items[]`, real `/api/v1/events/{id}/campaigns` discovery with `campaign.revision` as `offerVersion`, async `bookingId` materialization resolution, and payment-session preparation retry.
+
+---
+
+## 7. Pass 1 Inventory Remediation (`C01–C06`, `P01–P03`, `Q01`) — Live Infra, 2-JVM Fencing & Honest Single-Hot-SKU Benchmarks
+
+Executed after remediating the `b4e3cbe` audit findings in `services/inventory-reservation-service` against live Docker infrastructure (**6-node Redis Cluster `7001..7006` (`3x2`, ACL `inventory_app`, `--cluster-replica-no-failover yes --cluster-require-full-coverage no`) + DynamoDB Local `:8000` (6 tables) + LocalStack SQS FIFO `:4566` (`inventory-persistence.fifo`, no auto-DLQ)** on single-host WSL2 Docker Engine `29.4.0`):
+
+### 7.1 Real-Infrastructure Protocol, Conservation, Policy, Poison & Wipe-Recovery (`RealInfraInventoryVerificationIT` — `2/2 PASS`, `2.17s`)
+
+- **Real Lua Script Execution:** All **14** bundled Redis Lua scripts preloaded once (`scriptLoads = 14`) and invoked via `EVALSHA` on live 6-node Redis Cluster.
+- **Conservation, Quotas & Authoritative Lua Policy Checks:** Verified repeated-offer aggregation, shared general source contention, cross-campaign performance-wide customer ceiling (`5`), deterministic `permitBindingKey` tracking, authoritative Redis Lua policy-version check (`v1 -> v2` rejects stale `v1` with `STALE_OFFER_VERSION`), and closed-campaign dedicated release returning stock to `GENERAL` via Lua reading `{tag}:policies` directly.
+- **Real Malformed SQS FIFO Quarantine:** Real malformed payload sent to `inventory-persistence.fifo` was staged with raw payload and broker metadata into real DynamoDB `inventory_poison_staging` and transitioned the lane to `QUARANTINED`.
+- **Real Redis Wipe + Deterministic Journal Rebuild + Multi-Epoch Replay:** After wiping live Redis Cluster keys, `RecoverLaneHandler` executed `FENCING -> SEALING -> REBUILDING -> VERIFYING -> ACTIVE(oldEpoch+1)` from paginated DynamoDB journal + certified snapshot (`oldEpoch = 1 -> newEpoch = 2`, `sealedSeq = 9`, full state read-back verified before activation) in **`238.85 ms`**, and replaying an `epoch = 1` idempotency key in `epoch = 2` returned `HELD` immediately with original `reservationId` and `checkoutDeadline`.
+- **Two-Instance Fencing & Epoch Handover:** Verified `node-alpha` vs `node-beta` conditional DynamoDB lease takeover and rejection of stale owner mutations.
+
+### 7.2 Live Two-OS-JVM Cross-Process Ownership Fencing
+
+Two independent Spring Boot JAR processes (`jvm-alpha` on `:18081` and `jvm-beta` on `:18082`) booted simultaneously (`200 UP`) against the shared 6-node Redis Cluster, DynamoDB Local, and LocalStack SQS FIFO:
+
+- `jvm-alpha` initialized capacity (`200 OK`, `batchesHandedOff = 1`) and passed ownership fencing into Redis (`404 RESERVATION_NOT_FOUND` on unknown commit).
+- `jvm-beta` attempting commit and reserve on `jvm-alpha`'s active lane was rejected fail-closed with **`503 LANE_FENCED_OR_STALE_EPOCH`** (`Active lease owned by jvm-beta-... unavailable on lane ...:0`), while read-only inspection remained `200 OK` (`effectiveCapacity = 25, generalAvailable = 25`).
+- Prometheus `/actuator/prometheus` exposed live `ticketing_inventory_publisher_avg_batch_size`, `ticketing_inventory_publisher_batches`, and `ticketing_inventory_publisher_failures`.
+
+### 7.3 Honest Single-Hot-SKU Concurrent-Consumer Benchmark (`RealInfraHotSkuBenchmarkIT` — `1/1 PASS`, `43.62s`)
+
+Every request below was a **fresh distinct-buyer `201 HELD` reservation** on a **single hot ticket offer** with **4 concurrent live persistence consumer threads** draining SQS FIFO into DynamoDB Local simultaneously (**`1,520 / 1,520 HELD`, `0` failures, `0` rejections, `0` poison, `0` pending outbox, `maxSeqLag = 0`**):
+
+| Lanes | Fresh Holds (`Conc` / `Cons`) | Accept RPS | Live Journal Muts/s | Burst-End Backlog (`Catchup`) | p50 / p95 / p99 | Redis (`evalSha` + `nonLua` = `total`)/res | SQS Batches (`Avg Batch`) | DDB (`tx`, `tx/mut`, `leaseReads`, `cpReads`) | Component Latency ms (`evalSha` / `sqsSend` / `ddbVerify` / `ackLua` / `ddbTx` / `sqsRecv` / `sqsDel`) |
+| ---: | --- | ---: | ---: | --- | --- | --- | --- | --- | --- |
+| **1** | `240` (`24` / `4`) | **63.4** | **36.9** | `146` (`2,727 ms`) | `158.5 / 947.8 / 950.2 ms` | `1.05 + 0.11 = 1.16` | `13` (**18.46**) | `13`, **0.054**, `20`, `13` | `17.0 / 47.3 / 169.8 / 4.7 / 344.1 / 9.9 / 18.1` |
+| **4** | `480` (`32` / `4`) | **88.0** | **44.8** | `283` (`5,266 ms`) | `312.0 / 602.9 / 673.2 ms` | `1.21 + 0.43 = 1.64` | `102` (**4.71**) | `102`, **0.213**, `302`, `102` | `3.5 / 28.0 / 153.2 / 2.9 / 199.6 / 6.8 / 6.9` |
+| **16** | `800` (`48` / `4`) | **154.9** | **44.2** | `684` (`12,914 ms`) | `299.6 / 526.1 / 600.4 ms` | `1.50 + 0.99 = 2.49` | `397` (**2.02**) | `397`, **0.496**, `785`, `397` | `4.0 / 20.6 / 135.3 / 3.5 / 95.0 / 9.1 / 7.3` |
+
+> **Measured Bottleneck Attribution (Not Speculation):** Component timings prove **DynamoDB** — not LocalStack SQS (`20.6–47.3 ms` send) or Redis Lua (`3.5–4.0 ms` warm `EVALSHA`) — is the dominant bottleneck in this run:
+> 1. **Hot-path publish latency (`ddbVerify = 135.3–169.8 ms`):** Synchronous strongly consistent `GetItem` against `inventory_lane_control` before `ack_outbox_prefix.lua` accounts for **72–85%** of batch publish time, contending with `TransactWriteItems` on DynamoDB Local's single-writer SQLite engine (`ddbTx = 95.0–344.1 ms`).
+> 2. **Sustained Journal Deficit (`154.9 RPS` accepted vs `44.2 muts/s` applied at 16 lanes):** Even with 4 concurrent persistence consumers and `DeleteMessageBatch`, DynamoDB Local's SQLite lock caps total `TransactWriteItems` throughput at `~44–45 muts/s`, accumulating `684` queued mutations (`12.9s` catchup).
+> 3. **Architectural Amplification Remaining:** At low per-lane concurrency (`48 threads / 16 lanes = 3`), `avgBatch` drops from `18.46 -> 2.02`, raising `ddbTx/mut` `9.2x` (`0.054 -> 0.496`) and total DynamoDB ops (`3N+2` items per transaction + `leaseReads`). Production sustained throughput (`500 RPS` at `p99 <= 500ms` with bounded journal lag) remains **UNVERIFIED** pending managed AWS ElastiCache + SQS FIFO + DynamoDB staging benchmarks.
