@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.UUID;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
@@ -35,6 +36,7 @@ public final class DynamoDbRecoveryStore {
   static final String TBL_CONTROL = "inventory_lane_control";
   static final String TBL_JOURNAL = "inventory_lane_journal";
   static final String TBL_RESERVATIONS = "inventory_reservations";
+  static final String GSI_PERFORMANCE_RESERVATIONS = "gsi_performance_reservations";
   static final String TBL_OPERATIONS = "inventory_operations";
   static final String TBL_POISON = "inventory_poison_staging";
 
@@ -157,6 +159,39 @@ public final class DynamoDbRecoveryStore {
   }
 
   public List<ReservationSnapshot> enumeratePerformanceReservations(UUID performanceId) {
+    try {
+      return queryPerformanceReservationsByGsi(performanceId);
+    } catch (DynamoDbException ex) {
+      return scanPerformanceReservationsFallback(performanceId);
+    }
+  }
+
+  private List<ReservationSnapshot> queryPerformanceReservationsByGsi(UUID performanceId) {
+    List<ReservationSnapshot> list = new ArrayList<>();
+    Map<String, AttributeValue> lastKey = null;
+    do {
+      QueryRequest.Builder req =
+          QueryRequest.builder()
+              .tableName(TBL_RESERVATIONS)
+              .indexName(GSI_PERFORMANCE_RESERVATIONS)
+              .keyConditionExpression("performance_id = :pid")
+              .expressionAttributeValues(Map.of(":pid", s(performanceId.toString())));
+      if (lastKey != null && !lastKey.isEmpty()) {
+        req.exclusiveStartKey(lastKey);
+      }
+      QueryResponse resp = dynamoDb.query(req.build());
+      for (Map<String, AttributeValue> item : resp.items()) {
+        if (item.containsKey("payload_json")) {
+          list.add(fromJson(item.get("payload_json").s(), ReservationSnapshot.class));
+        }
+      }
+      lastKey = resp.hasLastEvaluatedKey() ? resp.lastEvaluatedKey() : null;
+    } while (lastKey != null && !lastKey.isEmpty());
+    list.sort(Comparator.comparing(ReservationSnapshot::acceptedAt));
+    return List.copyOf(list);
+  }
+
+  private List<ReservationSnapshot> scanPerformanceReservationsFallback(UUID performanceId) {
     List<ReservationSnapshot> list = new ArrayList<>();
     Map<String, AttributeValue> lastKey = null;
     do {

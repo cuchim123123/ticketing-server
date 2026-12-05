@@ -9,17 +9,28 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.time.Clock;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import org.springframework.web.filter.OncePerRequestFilter;
+import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.CallerContextPort;
 
-public final class BearerAuthFilter extends OncePerRequestFilter {
+public final class BearerAuthFilter extends OncePerRequestFilter implements CallerContextPort {
+  private static final ThreadLocal<AuthenticatedCaller> CURRENT_CALLER = new ThreadLocal<>();
+
   private final RsaJwtVerifier jwtVerifier;
   private final Clock clock;
 
   public BearerAuthFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
     this.jwtVerifier = Objects.requireNonNull(jwtVerifier, "jwtVerifier required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+  }
+
+  @Override
+  public Optional<AuthenticatedCaller> currentCaller() {
+    return Optional.ofNullable(CURRENT_CALLER.get());
   }
 
   @Override
@@ -32,7 +43,12 @@ public final class BearerAuthFilter extends OncePerRequestFilter {
   protected void doFilterInternal(
       HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
       throws ServletException, IOException {
-    String header = request.getHeader("Authorization");
+    List<String> authHeaders = Collections.list(request.getHeaders("Authorization"));
+    if (authHeaders.size() != 1) {
+      writeError(response, 401, "UNAUTHORIZED", "Single Bearer Authorization header required");
+      return;
+    }
+    String header = authHeaders.getFirst();
     if (header == null || !header.startsWith("Bearer ")) {
       writeError(response, 401, "UNAUTHORIZED", "Bearer token required");
       return;
@@ -53,8 +69,15 @@ public final class BearerAuthFilter extends OncePerRequestFilter {
       writeError(response, 403, "FORBIDDEN", "ORGANIZER_ADMIN role required");
       return;
     }
+    AuthenticatedCaller caller =
+        new AuthenticatedCaller(actor.userId(), actor.roles(), actor.expiresAt());
     Principal principal = () -> actor.userId().toString();
-    filterChain.doFilter(new PrincipalRequestWrapper(request, principal), response);
+    CURRENT_CALLER.set(caller);
+    try {
+      filterChain.doFilter(new PrincipalRequestWrapper(request, principal), response);
+    } finally {
+      CURRENT_CALLER.remove();
+    }
   }
 
   private static final class PrincipalRequestWrapper extends HttpServletRequestWrapper {

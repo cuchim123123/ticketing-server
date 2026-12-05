@@ -6,11 +6,14 @@ import java.util.Comparator;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
 import ticketing.inventoryreservation.modules.inventory.application.models.DurablePublishOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.models.LuaReserveExecution;
 import ticketing.inventoryreservation.modules.inventory.application.models.RequestedItem;
 import ticketing.inventoryreservation.modules.inventory.application.models.ReservationLineView;
 import ticketing.inventoryreservation.modules.inventory.application.models.ReserveOutcome;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.AuthorizationLeaseVerifierPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.CallerContextPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
@@ -39,12 +42,16 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Rese
  * </ol>
  */
 public final class ReserveInventoryHandler {
+  private static final long MAX_SERVER_AUTH_LEASE_SECONDS = 15L;
+
   private final InventoryLaneEnginePort laneEngine;
   private final DurableMutationPublisherPort publisher;
   private final LaneOwnershipPort ownership;
   private final HashPort hashPort;
   private final InventoryIdGenerator idGenerator;
   private final Clock clock;
+  private final AuthorizationLeaseVerifierPort leaseVerifier;
+  private final CallerContextPort callerContext;
 
   public ReserveInventoryHandler(
       InventoryLaneEnginePort laneEngine,
@@ -53,16 +60,32 @@ public final class ReserveInventoryHandler {
       HashPort hashPort,
       InventoryIdGenerator idGenerator,
       Clock clock) {
+    this(laneEngine, publisher, ownership, hashPort, idGenerator, clock, null, null);
+  }
+
+  public ReserveInventoryHandler(
+      InventoryLaneEnginePort laneEngine,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
+      HashPort hashPort,
+      InventoryIdGenerator idGenerator,
+      Clock clock,
+      AuthorizationLeaseVerifierPort leaseVerifier,
+      CallerContextPort callerContext) {
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
     this.publisher = Objects.requireNonNull(publisher, "publisher required");
     this.ownership = Objects.requireNonNull(ownership, "ownership required");
     this.hashPort = Objects.requireNonNull(hashPort, "hashPort required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.leaseVerifier = leaseVerifier;
+    this.callerContext = callerContext;
   }
 
   public ReserveInventoryResult execute(ReserveInventoryCommand command) {
     Objects.requireNonNull(command, "command required");
+    Instant opNow = clock.instant();
+    Instant authoritativeAuthExpiry = resolveAuthoritativeAuthExpiry(command, opNow);
     int laneCount = laneEngine.configuredLaneCount(command.performanceId());
     if (laneCount <= 0) {
       throw new InventoryDomainException(
@@ -76,7 +99,6 @@ public final class ReserveInventoryHandler {
     String operationId = "OP-" + hashPort.sha256Hex(scopedIdemKey).substring(0, 24);
     UUID candidateReservationId = idGenerator.nextId();
 
-    Instant opNow = clock.instant();
     LaneLease activeLease = ownership.requireOwnedActiveLease(laneKey, opNow);
     publisher.checkBackpressure(laneKey);
 
@@ -91,7 +113,7 @@ public final class ReserveInventoryHandler {
             operationId,
             candidateReservationId,
             command.items(),
-            command.authLeaseExpiresAt(),
+            authoritativeAuthExpiry,
             command.permitBindingKey(),
             command.permitExpiresAt(),
             opNow);
@@ -113,6 +135,47 @@ public final class ReserveInventoryHandler {
       return toResult(ReserveOutcome.HELD, exec.replayed(), reservation);
     }
     return toResult(ReserveOutcome.PROCESSING, exec.replayed(), reservation);
+  }
+
+  private Instant resolveAuthoritativeAuthExpiry(ReserveInventoryCommand command, Instant now) {
+    if (command.authorizationLeaseJwt() != null && !command.authorizationLeaseJwt().isBlank()) {
+      if (leaseVerifier == null) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+            "Authorization lease verifier is not configured");
+      }
+      var lease =
+          leaseVerifier.verifyAuthorizationLease(command.authorizationLeaseJwt().trim(), now);
+      if (lease.isEmpty() || !command.customerId().equals(lease.get().userId())) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+            "Invalid, expired, or mismatched RS256 authorization lease");
+      }
+      Instant leaseExp = lease.get().tokenExpiresAt();
+      Instant maxAllowed = now.plusSeconds(MAX_SERVER_AUTH_LEASE_SECONDS);
+      return (leaseExp != null && leaseExp.isBefore(maxAllowed)) ? leaseExp : maxAllowed;
+    }
+
+    AuthenticatedCaller caller =
+        command.caller() != null
+            ? command.caller()
+            : (callerContext != null ? callerContext.currentCaller().orElse(null) : null);
+    if (caller == null) {
+      return command.authLeaseExpiresAt();
+    }
+    // Never trust arbitrary client-supplied future deadlines: bound strictly to server-verified
+    // token expiry and max 15s ADR-005 authorization lease ceiling.
+    Instant serverBound = now.plusSeconds(MAX_SERVER_AUTH_LEASE_SECONDS);
+    if (caller.tokenExpiresAt() != null
+        && caller.tokenExpiresAt().isAfter(Instant.EPOCH)
+        && caller.tokenExpiresAt().isBefore(serverBound)) {
+      serverBound = caller.tokenExpiresAt();
+    }
+    if (command.authLeaseExpiresAt() != null
+        && command.authLeaseExpiresAt().isBefore(serverBound)) {
+      return command.authLeaseExpiresAt();
+    }
+    return serverBound;
   }
 
   private String canonicalFingerprint(ReserveInventoryCommand command) {

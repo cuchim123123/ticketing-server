@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
 import ticketing.inventoryreservation.modules.inventory.application.models.RequestedItem;
 
 public record ReserveInventoryCommand(
@@ -14,7 +15,31 @@ public record ReserveInventoryCommand(
     List<RequestedItem> items,
     Instant authLeaseExpiresAt,
     String permitBindingKey,
-    Instant permitExpiresAt) {
+    Instant permitExpiresAt,
+    AuthenticatedCaller caller,
+    String authorizationLeaseJwt) {
+  public ReserveInventoryCommand(
+      UUID customerId,
+      UUID campaignId,
+      UUID performanceId,
+      String idempotencyKey,
+      List<RequestedItem> items,
+      Instant authLeaseExpiresAt,
+      String permitBindingKey,
+      Instant permitExpiresAt) {
+    this(
+        customerId,
+        campaignId,
+        performanceId,
+        idempotencyKey,
+        items,
+        authLeaseExpiresAt,
+        permitBindingKey,
+        permitExpiresAt,
+        null,
+        null);
+  }
+
   public ReserveInventoryCommand {
     Objects.requireNonNull(customerId, "customerId required");
     Objects.requireNonNull(campaignId, "campaignId required");

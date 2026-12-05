@@ -3,14 +3,18 @@ package ticketing.inventoryreservation.configuration;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
 import java.util.UUID;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.AuthorizationLeaseVerifierPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.Sha256HashAdapter;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.UuidInventoryIdGenerator;
@@ -40,8 +44,39 @@ public class InventoryCoreConfiguration {
   }
 
   @Bean
+  AuthorizationLeaseVerifierPort authorizationLeaseVerifierPort(RsaJwtVerifier jwtVerifier) {
+    return (leaseToken, now) ->
+        jwtVerifier
+            .verifyWithAudience(leaseToken, "ticketing-inventory", now)
+            .map(p -> new AuthenticatedCaller(p.userId(), p.roles(), p.expiresAt()));
+  }
+
+  @Bean
   BearerAuthFilter bearerAuthFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
     return new BearerAuthFilter(jwtVerifier, clock);
+  }
+
+  @Bean
+  FilterRegistrationBean<BearerAuthFilter> bearerAuthFilterRegistration(
+      BearerAuthFilter bearerAuthFilter) {
+    FilterRegistrationBean<BearerAuthFilter> reg = new FilterRegistrationBean<>(bearerAuthFilter);
+    reg.setOrder(1);
+    return reg;
+  }
+
+  @Bean
+  FilterRegistrationBean<LaneOwnerForwardingFilter> laneOwnerForwardingFilterRegistration(
+      InventoryLaneEnginePort laneEngine,
+      InventoryJournalStorePort journalStore,
+      LaneOwnershipPort ownership,
+      ObjectMapper objectMapper,
+      Clock clock) {
+    FilterRegistrationBean<LaneOwnerForwardingFilter> reg =
+        new FilterRegistrationBean<>(
+            new LaneOwnerForwardingFilter(
+                laneEngine, journalStore, ownership, objectMapper, clock));
+    reg.setOrder(2);
+    return reg;
   }
 
   @Bean

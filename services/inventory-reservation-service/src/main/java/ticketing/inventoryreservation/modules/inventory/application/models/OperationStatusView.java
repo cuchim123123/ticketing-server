@@ -7,6 +7,7 @@ import java.util.UUID;
 public record OperationStatusView(
     String operationId,
     UUID reservationId,
+    UUID customerId,
     UUID performanceId,
     int laneId,
     long epoch,

@@ -6,13 +6,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantLock;
 import ticketing.inventoryreservation.modules.inventory.application.models.DurablePublishOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxPublishRecord;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
@@ -38,6 +34,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
   public static final int DEFAULT_MAX_BATCH_SIZE = 24;
   public static final int DEFAULT_MAX_BATCH_BYTES = 180_000;
   public static final int DEFAULT_MAX_PENDING_PER_LANE = 256;
+  public static final int DEFAULT_MAX_JOURNAL_LAG_PER_LANE = 512;
   public static final long DEFAULT_WAIT_TIMEOUT_MS = 2_000L;
 
   private final InventoryLaneEnginePort laneEngine;
@@ -47,29 +44,12 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
   private final Clock clock;
   private final int maxBatchSize;
   private final int maxPendingPerLane;
+  private final int maxJournalLagPerLane;
   private final long waitTimeoutMs;
 
   private final ConcurrentHashMap<LaneKey, LanePublisherState> laneStates =
       new ConcurrentHashMap<>();
-  private final AtomicLong totalBatchesPublished = new AtomicLong();
-  private final AtomicLong totalRecordsPublished = new AtomicLong();
-  private final AtomicLong totalPublishFailures = new AtomicLong();
-  private final AtomicLong totalSqsLatencyNanos = new AtomicLong();
-  private final AtomicLong totalVerifyLatencyNanos = new AtomicLong();
-  private final AtomicLong totalAckLuaLatencyNanos = new AtomicLong();
-
-  private static final class LanePublisherState {
-    final ReentrantLock publishLock = new ReentrantLock();
-    final CopyOnWriteArrayList<PendingWaiter> waiters = new CopyOnWriteArrayList<>();
-    final AtomicInteger activeWaiterCount = new AtomicInteger();
-    final AtomicLong knownEpoch = new AtomicLong(0L);
-    final AtomicLong knownAckedSeq = new AtomicLong(-1L);
-    final AtomicLong highestTargetSeq = new AtomicLong(0L);
-    volatile MutationBatch inflightBatch;
-  }
-
-  private record PendingWaiter(
-      long epoch, long targetSeq, CompletableFuture<DurablePublishOutcome> future) {}
+  private final PublisherMetrics metrics = new PublisherMetrics();
 
   public OrderedLaneMutationPublisher(
       InventoryLaneEnginePort laneEngine,
@@ -99,6 +79,30 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
       int maxBatchBytes,
       int maxPendingPerLane,
       long waitTimeoutMs) {
+    this(
+        laneEngine,
+        fifoQueue,
+        ownership,
+        hashPort,
+        clock,
+        maxBatchSize,
+        maxBatchBytes,
+        maxPendingPerLane,
+        DEFAULT_MAX_JOURNAL_LAG_PER_LANE,
+        waitTimeoutMs);
+  }
+
+  public OrderedLaneMutationPublisher(
+      InventoryLaneEnginePort laneEngine,
+      FifoHandoffQueuePort fifoQueue,
+      LaneOwnershipPort ownership,
+      HashPort hashPort,
+      Clock clock,
+      int maxBatchSize,
+      int maxBatchBytes,
+      int maxPendingPerLane,
+      int maxJournalLagPerLane,
+      long waitTimeoutMs) {
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
     this.fifoQueue = Objects.requireNonNull(fifoQueue, "fifoQueue required");
     this.ownership = Objects.requireNonNull(ownership, "ownership required");
@@ -109,6 +113,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     this.clock = Objects.requireNonNull(clock, "clock required");
     this.maxBatchSize = Math.max(1, Math.min(maxBatchSize, 32));
     this.maxPendingPerLane = Math.max(1, maxPendingPerLane);
+    this.maxJournalLagPerLane = Math.max(1, maxJournalLagPerLane);
     this.waitTimeoutMs = Math.max(100L, waitTimeoutMs);
   }
 
@@ -119,23 +124,53 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     if (waiting >= maxPendingPerLane) {
       throw backpressureExceeded(laneKey, waiting, waiting);
     }
-    long estimatedPending =
-        state == null || state.knownAckedSeq.get() < 0L
-            ? -1L
-            : Math.max(0L, state.highestTargetSeq.get() - state.knownAckedSeq.get());
-    if (estimatedPending >= maxPendingPerLane) {
-      long actualPending = laneEngine.pendingOutboxCount(laneKey);
-      if (actualPending >= maxPendingPerLane) {
-        throw backpressureExceeded(laneKey, actualPending, waiting);
+    if (state != null) {
+      long lag = state.journalLag();
+      if (lag >= maxJournalLagPerLane) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+            "Journal lag backpressure saturated on "
+                + laneKey.fifoGroupId()
+                + " (lag="
+                + lag
+                + "/"
+                + maxJournalLagPerLane
+                + ")");
       }
-      return;
     }
+    long estimatedPending = state == null ? -1L : state.estimatedPendingOutbox();
     if (estimatedPending < 0L || estimatedPending >= Math.max(1, maxPendingPerLane / 2)) {
       long actualPending = laneEngine.pendingOutboxCount(laneKey);
       if (actualPending >= maxPendingPerLane) {
         throw backpressureExceeded(laneKey, actualPending, waiting);
       }
     }
+  }
+
+  @Override
+  public void onJournalApplied(LaneKey laneKey, long epoch, long appliedSeq) {
+    laneStates
+        .computeIfAbsent(laneKey, k -> new LanePublisherState())
+        .recordJournalApplied(epoch, appliedSeq);
+  }
+
+  public long maxObservedJournalLag() {
+    long maxLag = 0L;
+    for (LanePublisherState s : laneStates.values()) {
+      maxLag = Math.max(maxLag, s.journalLag());
+    }
+    return maxLag;
+  }
+
+  public long totalEstimatedPendingOutbox() {
+    long sum = 0L;
+    for (LanePublisherState s : laneStates.values()) {
+      long p = s.estimatedPendingOutbox();
+      if (p > 0L) {
+        sum += p;
+      }
+    }
+    return sum;
   }
 
   @Override
@@ -151,7 +186,8 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     state.highestTargetSeq.accumulateAndGet(targetSequence, Math::max);
 
     CompletableFuture<DurablePublishOutcome> future = new CompletableFuture<>();
-    PendingWaiter waiter = new PendingWaiter(epoch, targetSequence, future);
+    LanePublisherState.PendingWaiter waiter =
+        new LanePublisherState.PendingWaiter(epoch, targetSequence, future);
     state.waiters.add(waiter);
     state.activeWaiterCount.incrementAndGet();
 
@@ -228,40 +264,36 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     LanePublisherState state = laneStates.remove(laneKey);
     if (state != null) {
       state.inflightBatch = null;
-      failWaiters(state, 0L, 0L, "Lane reset");
+      state.failWaiters(0L, 0L, "Lane reset");
     }
   }
 
   public long totalBatchesPublished() {
-    return totalBatchesPublished.get();
+    return metrics.totalBatchesPublished();
   }
 
   public long totalRecordsPublished() {
-    return totalRecordsPublished.get();
+    return metrics.totalRecordsPublished();
   }
 
   public long totalPublishFailures() {
-    return totalPublishFailures.get();
+    return metrics.totalPublishFailures();
   }
 
   public double averageBatchSize() {
-    long batches = totalBatchesPublished.get();
-    return batches == 0 ? 0.0 : (double) totalRecordsPublished.get() / batches;
+    return metrics.averageBatchSize();
   }
 
   public double averageSqsAckMillis() {
-    long batches = totalBatchesPublished.get();
-    return batches == 0 ? 0.0 : (totalSqsLatencyNanos.get() / 1_000_000.0) / batches;
+    return metrics.averageSqsAckMillis();
   }
 
   public double averageVerifyMillis() {
-    long batches = totalBatchesPublished.get();
-    return batches == 0 ? 0.0 : (totalVerifyLatencyNanos.get() / 1_000_000.0) / batches;
+    return metrics.averageVerifyMillis();
   }
 
   public double averageAckLuaMillis() {
-    long batches = totalBatchesPublished.get();
-    return batches == 0 ? 0.0 : (totalAckLuaLatencyNanos.get() / 1_000_000.0) / batches;
+    return metrics.averageAckLuaMillis();
   }
 
   private void drainUntilCoveredOrBlocked(
@@ -269,14 +301,13 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     long epoch = expectedLease.epoch();
     long ackedSeq = ensureKnownAckedSeq(laneKey, epoch, state);
     if (ackedSeq >= targetSeq) {
-      completeCoveredWaiters(state, epoch, ackedSeq);
+      state.completeCoveredWaiters(epoch, ackedSeq);
       return;
     }
     while (ackedSeq < targetSeq) {
       int step = publishNextContiguousBatch(laneKey, expectedLease, state);
       if (step < 0) {
-        failWaiters(
-            state,
+        state.failWaiters(
             epoch,
             Math.max(0L, state.knownAckedSeq.get()),
             "Ordered prefix publish unacknowledged");
@@ -285,15 +316,14 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
       if (step == 0) {
         ackedSeq = refreshAckedSeq(laneKey, epoch, state);
         if (ackedSeq >= targetSeq) {
-          completeCoveredWaiters(state, epoch, ackedSeq);
+          state.completeCoveredWaiters(epoch, ackedSeq);
         } else {
-          failWaiters(
-              state, epoch, ackedSeq, "Outbox record missing before targetSeq=" + targetSeq);
+          state.failWaiters(epoch, ackedSeq, "Outbox record missing before targetSeq=" + targetSeq);
         }
         return;
       }
       ackedSeq = state.knownAckedSeq.get();
-      completeCoveredWaiters(state, epoch, ackedSeq);
+      state.completeCoveredWaiters(epoch, ackedSeq);
     }
   }
 
@@ -337,7 +367,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     boolean sqsAcked = fifoQueue.sendMutationBatch(batch, beforeSend);
     long sendNanos = System.nanoTime() - sendStart;
     if (!sqsAcked) {
-      totalPublishFailures.incrementAndGet();
+      metrics.recordFailure();
       return -1;
     }
 
@@ -346,7 +376,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     boolean stillOwned = ownership.verifyOwnedAndValid(laneKey, epoch, afterSend);
     long verifyNanos = System.nanoTime() - verifyStart;
     if (!stillOwned) {
-      totalPublishFailures.incrementAndGet();
+      metrics.recordFailure();
       return -1;
     }
 
@@ -362,18 +392,14 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     long ackNanos = System.nanoTime() - ackStart;
     if (!prefixAcked) {
       state.knownAckedSeq.set(-1L);
-      totalPublishFailures.incrementAndGet();
+      metrics.recordFailure();
       return -1;
     }
 
     state.inflightBatch = null;
     state.knownEpoch.set(epoch);
     state.knownAckedSeq.set(batch.toSeq());
-    totalBatchesPublished.incrementAndGet();
-    totalRecordsPublished.addAndGet(batch.records().size());
-    totalSqsLatencyNanos.addAndGet(sendNanos);
-    totalVerifyLatencyNanos.addAndGet(verifyNanos);
-    totalAckLuaLatencyNanos.addAndGet(ackNanos);
+    metrics.recordSuccess(batch.records().size(), sendNanos, verifyNanos, ackNanos);
     return batch.records().size();
   }
 
@@ -402,24 +428,6 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
             + ", waiting="
             + waiting
             + ")");
-  }
-
-  private void completeCoveredWaiters(LanePublisherState state, long epoch, long ackedSeq) {
-    for (PendingWaiter w : state.waiters) {
-      if (w.epoch() == epoch && w.targetSeq() <= ackedSeq) {
-        w.future().complete(DurablePublishOutcome.acked(epoch, ackedSeq));
-      }
-    }
-  }
-
-  private void failWaiters(
-      LanePublisherState state, long epoch, long ackedSeq, String failureReason) {
-    for (PendingWaiter w : state.waiters) {
-      if (epoch == 0L || w.epoch() == epoch) {
-        w.future()
-            .complete(DurablePublishOutcome.unacknowledged(w.epoch(), ackedSeq, failureReason));
-      }
-    }
   }
 
   private long safeReadAcked(LaneKey laneKey, long epoch) {

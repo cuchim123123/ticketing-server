@@ -165,8 +165,8 @@ final class InventoryFlowIT {
         reserveResp.getBody().get("checkoutDeadline").asText(),
         replayResp.getBody().get("checkoutDeadline").asText());
 
-    // 5. Async persistence worker persists DynamoDB journal -> operation status shows
-    // durableJournaled=true
+    // 5. Async persistence worker persists DynamoDB journal -> owner gets 200 OK, outsider gets 403
+    // FORBIDDEN (object-level authorization), admin gets 200 OK!
     processHandoffHandler.execute(new ProcessHandoffCommand(32));
     ResponseEntity<JsonNode> opResp =
         restTemplate.exchange(
@@ -176,6 +176,29 @@ final class InventoryFlowIT {
             JsonNode.class);
     assertEquals(HttpStatus.OK, opResp.getStatusCode());
     assertTrue(opResp.getBody().get("durableJournaled").asBoolean());
+
+    String outsiderToken = signToken(UUID.randomUUID(), List.of("CUSTOMER"));
+    ResponseEntity<JsonNode> outsiderResp =
+        restTemplate.exchange(
+            "/api/v1/reservations/operations/" + operationId,
+            HttpMethod.GET,
+            entity(null, outsiderToken, null),
+            JsonNode.class);
+    assertEquals(HttpStatus.FORBIDDEN, outsiderResp.getStatusCode());
+
+    // Invalid X-Authorization-Lease header MUST be rejected fail-closed with 403!
+    HttpHeaders forgedHeaders = new HttpHeaders();
+    forgedHeaders.setContentType(MediaType.APPLICATION_JSON);
+    forgedHeaders.setBearerAuth(outsiderToken);
+    forgedHeaders.set("Idempotency-Key", "forged-lease-attempt");
+    forgedHeaders.set("X-Authorization-Lease", "not.a.valid.jwt");
+    ResponseEntity<JsonNode> forgedLeaseResp =
+        restTemplate.exchange(
+            "/api/v1/reservations",
+            HttpMethod.POST,
+            new HttpEntity<>(reserveBody, forgedHeaders),
+            JsonNode.class);
+    assertEquals(HttpStatus.FORBIDDEN, forgedLeaseResp.getStatusCode());
 
     // 6. Commit reservation -> admin inventory view proves C = G(8) + S(2) = 10 conserved!
     ResponseEntity<JsonNode> commitResp =

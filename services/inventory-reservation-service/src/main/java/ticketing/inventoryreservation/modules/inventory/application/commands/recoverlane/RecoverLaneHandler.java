@@ -224,6 +224,7 @@ public final class RecoverLaneHandler {
             oldEpoch,
             lease.version(),
             command.newOwnerInstanceId(),
+            command.newOwnerEndpoint(),
             clock.instant(),
             command.newLeaseSeconds());
     laneEngine.activateRebuiltLane(

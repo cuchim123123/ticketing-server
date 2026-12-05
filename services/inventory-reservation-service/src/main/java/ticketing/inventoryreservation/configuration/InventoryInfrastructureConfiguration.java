@@ -1,6 +1,8 @@
 package ticketing.inventoryreservation.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.util.LinkedHashMap;
@@ -217,30 +219,39 @@ public class InventoryInfrastructureConfiguration {
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
-      Clock clock) {
-    return new InventoryRuntimeWorkers(
-        props.workersEnabled(),
-        processHandoffHandler,
-        initializeInventoryHandler,
-        configurePolicyHandler,
-        commitReservationHandler,
-        finalizeGuardHandler,
-        releaseReservationHandler,
-        restoreOrRetireHandler,
-        executeEscrowTransferHandler,
-        recoverLaneHandler,
-        laneEngine,
-        journalStore,
-        ownership,
-        sqsClient,
-        kafkaTemplate,
-        objectMapper,
-        clock,
-        props.commandsQueueName(),
-        props.bookingCommandsQueueName(),
-        props.catalogRepliesQueueName(),
-        props.campaignRepliesQueueName(),
-        props.eventsTopic(),
-        props.effectiveLeaseSeconds());
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    InventoryRuntimeWorkers workers =
+        new InventoryRuntimeWorkers(
+            props.workersEnabled(),
+            processHandoffHandler,
+            initializeInventoryHandler,
+            configurePolicyHandler,
+            commitReservationHandler,
+            finalizeGuardHandler,
+            releaseReservationHandler,
+            restoreOrRetireHandler,
+            executeEscrowTransferHandler,
+            recoverLaneHandler,
+            laneEngine,
+            journalStore,
+            ownership,
+            sqsClient,
+            kafkaTemplate,
+            objectMapper,
+            clock,
+            props.commandsQueueName(),
+            props.effectiveRecoveryQueueName(),
+            props.bookingCommandsQueueName(),
+            props.catalogRepliesQueueName(),
+            props.campaignRepliesQueueName(),
+            props.eventsTopic(),
+            props.effectiveLeaseSeconds());
+    Gauge.builder(
+            "ticketing_inventory_poison_staged_total",
+            workers,
+            InventoryRuntimeWorkers::totalPoisonStagedCount)
+        .register(meterRegistry);
+    return workers;
   }
 }

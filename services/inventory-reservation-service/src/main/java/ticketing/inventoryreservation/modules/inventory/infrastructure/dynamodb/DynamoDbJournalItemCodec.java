@@ -273,6 +273,7 @@ final class DynamoDbJournalItemCodec {
     Map<String, AttributeValue> item = new LinkedHashMap<>();
     item.put("outbox_id", s(eventId.toString()));
     item.put("published_flag", s("NO"));
+    item.put("occurred_at", s(now.toString() + "#" + eventId));
     item.put("payload_json", s(toJson(outboxRecord)));
     return TransactWriteItem.builder()
         .put(

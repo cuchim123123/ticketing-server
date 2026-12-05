@@ -1,6 +1,7 @@
 package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,6 +32,15 @@ final class InMemoryLeaseTable {
 
   LaneLease acquireInitialLease(
       LaneKey laneKey, String ownerInstanceId, Instant now, int leaseSeconds) {
+    return acquireInitialLease(laneKey, ownerInstanceId, "", now, leaseSeconds);
+  }
+
+  LaneLease acquireInitialLease(
+      LaneKey laneKey,
+      String ownerInstanceId,
+      String ownerEndpoint,
+      Instant now,
+      int leaseSeconds) {
     ReentrantLock lock = lockFor(laneKey);
     lock.lock();
     try {
@@ -55,7 +65,8 @@ final class InMemoryLeaseTable {
               ownerInstanceId,
               LaneLifecycleState.ACTIVE,
               now.plusSeconds(leaseSeconds),
-              1L);
+              1L,
+              ownerEndpoint);
       leases.put(laneKey, fresh);
       return fresh;
     } finally {
@@ -65,6 +76,10 @@ final class InMemoryLeaseTable {
 
   Optional<LaneLease> findLeaseFresh(LaneKey laneKey) {
     return Optional.ofNullable(leases.get(laneKey));
+  }
+
+  List<LaneLease> listAllLeases() {
+    return List.copyOf(leases.values());
   }
 
   Optional<LaneLease> renewOwnedLease(LaneLease currentLease, Instant now, int leaseSeconds) {
@@ -87,7 +102,8 @@ final class InMemoryLeaseTable {
               stored.ownerInstanceId(),
               LaneLifecycleState.ACTIVE,
               now.plusSeconds(leaseSeconds),
-              stored.version() + 1L);
+              stored.version() + 1L,
+              stored.ownerEndpoint());
       leases.put(stored.laneKey(), renewed);
       return Optional.of(renewed);
     } finally {
@@ -119,7 +135,8 @@ final class InMemoryLeaseTable {
               cur.ownerInstanceId(),
               nextState,
               cur.leaseNotAfter(),
-              cur.version() + 1L));
+              cur.version() + 1L,
+              cur.ownerEndpoint()));
       return true;
     } finally {
       lock.unlock();
@@ -131,6 +148,18 @@ final class InMemoryLeaseTable {
       long oldEpoch,
       long expectedVersion,
       String newOwnerInstanceId,
+      Instant now,
+      int leaseSeconds) {
+    return activateNewEpochLease(
+        laneKey, oldEpoch, expectedVersion, newOwnerInstanceId, "", now, leaseSeconds);
+  }
+
+  LaneLease activateNewEpochLease(
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      String newOwnerEndpoint,
       Instant now,
       int leaseSeconds) {
     ReentrantLock lock = lockFor(laneKey);
@@ -150,7 +179,8 @@ final class InMemoryLeaseTable {
               newOwnerInstanceId,
               LaneLifecycleState.ACTIVE,
               now.plusSeconds(leaseSeconds),
-              expectedVersion + 1L);
+              expectedVersion + 1L,
+              newOwnerEndpoint);
       leases.put(laneKey, next);
       return next;
     } finally {

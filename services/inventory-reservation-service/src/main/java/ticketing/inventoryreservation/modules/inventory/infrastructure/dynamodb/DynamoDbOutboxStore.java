@@ -11,7 +11,10 @@ import java.util.Objects;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
@@ -23,6 +26,7 @@ import ticketing.inventoryreservation.modules.inventory.application.models.Outbo
  */
 public final class DynamoDbOutboxStore {
   static final String TBL_OUTBOX = "inventory_outbox";
+  static final String GSI_UNPUBLISHED = "gsi_unpublished_outbox";
 
   private final DynamoDbClient dynamoDb;
   private final ObjectMapper objectMapper;
@@ -52,6 +56,39 @@ public final class DynamoDbOutboxStore {
 
   public List<OutboxEventRecord> listUnpublished(int limit) {
     int cap = Math.max(1, limit);
+    try {
+      List<OutboxEventRecord> indexed = queryUnpublishedByGsi(cap);
+      return indexed;
+    } catch (DynamoDbException ex) {
+      return scanUnpublishedFallback(cap);
+    }
+  }
+
+  private List<OutboxEventRecord> queryUnpublishedByGsi(int cap) {
+    List<OutboxEventRecord> list = new ArrayList<>(cap);
+    Map<String, AttributeValue> lastKey = null;
+    do {
+      QueryRequest.Builder req =
+          QueryRequest.builder()
+              .tableName(TBL_OUTBOX)
+              .indexName(GSI_UNPUBLISHED)
+              .keyConditionExpression("published_flag = :p")
+              .expressionAttributeValues(Map.of(":p", s("NO")))
+              .scanIndexForward(true)
+              .limit(cap - list.size());
+      if (lastKey != null && !lastKey.isEmpty()) {
+        req.exclusiveStartKey(lastKey);
+      }
+      QueryResponse resp = dynamoDb.query(req.build());
+      for (Map<String, AttributeValue> item : resp.items()) {
+        list.add(fromJson(item.get("payload_json").s(), OutboxEventRecord.class));
+      }
+      lastKey = resp.hasLastEvaluatedKey() ? resp.lastEvaluatedKey() : null;
+    } while (lastKey != null && !lastKey.isEmpty() && list.size() < cap);
+    return List.copyOf(list);
+  }
+
+  private List<OutboxEventRecord> scanUnpublishedFallback(int cap) {
     List<OutboxEventRecord> list = new ArrayList<>();
     Map<String, AttributeValue> lastKey = null;
     do {
@@ -78,6 +115,7 @@ public final class DynamoDbOutboxStore {
     Map<String, AttributeValue> item = new LinkedHashMap<>();
     item.put("outbox_id", s(record.eventId().toString()));
     item.put("published_flag", s("YES"));
+    item.put("occurred_at", s(record.occurredAt().toString() + "#" + record.eventId()));
     item.put("payload_json", s(toJson(record)));
     try {
       dynamoDb.putItem(

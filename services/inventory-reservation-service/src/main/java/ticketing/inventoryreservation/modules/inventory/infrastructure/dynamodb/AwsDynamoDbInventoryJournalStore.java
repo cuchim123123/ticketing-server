@@ -48,8 +48,24 @@ public final class AwsDynamoDbInventoryJournalStore implements InventoryJournalS
   }
 
   @Override
+  public LaneLease acquireInitialLease(
+      LaneKey laneKey,
+      String ownerInstanceId,
+      String ownerEndpoint,
+      Instant now,
+      int leaseSeconds) {
+    return leaseStore.acquireInitialLease(
+        laneKey, ownerInstanceId, ownerEndpoint, now, leaseSeconds);
+  }
+
+  @Override
   public Optional<LaneLease> findLeaseFresh(LaneKey laneKey) {
     return leaseStore.findLeaseFresh(laneKey);
+  }
+
+  @Override
+  public List<LaneLease> listAllLeases() {
+    return leaseStore.listAllLeases();
   }
 
   @Override
@@ -80,6 +96,25 @@ public final class AwsDynamoDbInventoryJournalStore implements InventoryJournalS
       int leaseSeconds) {
     return leaseStore.activateNewEpochLease(
         laneKey, oldEpoch, expectedVersion, newOwnerInstanceId, now, leaseSeconds);
+  }
+
+  @Override
+  public LaneLease activateNewEpochLease(
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      String newOwnerEndpoint,
+      Instant now,
+      int leaseSeconds) {
+    return leaseStore.activateNewEpochLease(
+        laneKey,
+        oldEpoch,
+        expectedVersion,
+        newOwnerInstanceId,
+        newOwnerEndpoint,
+        now,
+        leaseSeconds);
   }
 
   @Override

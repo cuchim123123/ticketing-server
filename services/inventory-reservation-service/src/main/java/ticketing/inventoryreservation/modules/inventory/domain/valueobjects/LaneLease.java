@@ -10,7 +10,8 @@ public record LaneLease(
     String ownerInstanceId,
     LaneLifecycleState state,
     Instant leaseNotAfter,
-    long version) {
+    long version,
+    String ownerEndpoint) {
   public LaneLease {
     Objects.requireNonNull(laneKey, "laneKey required");
     Objects.requireNonNull(ownerInstanceId, "ownerInstanceId required");
@@ -25,6 +26,19 @@ public record LaneLease(
     if (version < 1) {
       version = 1L;
     }
+    if (ownerEndpoint == null) {
+      ownerEndpoint = "";
+    }
+  }
+
+  public LaneLease(
+      LaneKey laneKey,
+      long epoch,
+      String ownerInstanceId,
+      LaneLifecycleState state,
+      Instant leaseNotAfter,
+      long version) {
+    this(laneKey, epoch, ownerInstanceId, state, leaseNotAfter, version, "");
   }
 
   public LaneLease(
@@ -33,7 +47,7 @@ public record LaneLease(
       String ownerInstanceId,
       LaneLifecycleState state,
       Instant leaseNotAfter) {
-    this(laneKey, epoch, ownerInstanceId, state, leaseNotAfter, 1L);
+    this(laneKey, epoch, ownerInstanceId, state, leaseNotAfter, 1L, "");
   }
 
   public boolean isValidAt(Instant now) {

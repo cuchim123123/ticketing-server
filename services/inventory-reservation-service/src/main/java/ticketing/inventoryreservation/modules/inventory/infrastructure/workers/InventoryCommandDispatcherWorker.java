@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
-import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +34,6 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.InventorySourceType;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
-import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.OfferPolicy;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.ReservationSnapshot;
 
@@ -60,14 +58,12 @@ final class InventoryCommandDispatcherWorker {
   private final LaneOwnershipPort ownership;
   private final SqsQueueEnvelopeSupport sqsSupport;
   private final ObjectMapper objectMapper;
-  private final Clock clock;
   private final InventoryCommandPayloadMapper payloadMapper;
+  private final InventoryBarrierCoordinator barrierCoordinator;
   private final String commandsQueueName;
-  private final String bookingCommandsQueueName;
   private final String catalogRepliesQueueName;
   private final String campaignRepliesQueueName;
   private final int leaseSeconds;
-  private final Runnable drainPersistenceAction;
 
   InventoryCommandDispatcherWorker(
       InitializeInventoryHandler initializeInventoryHandler,
@@ -103,25 +99,38 @@ final class InventoryCommandDispatcherWorker {
     this.ownership = Objects.requireNonNull(ownership);
     this.sqsSupport = Objects.requireNonNull(sqsSupport);
     this.objectMapper = Objects.requireNonNull(objectMapper).copy();
-    this.clock = Objects.requireNonNull(clock);
-    this.payloadMapper = new InventoryCommandPayloadMapper(this.clock);
+    this.payloadMapper = new InventoryCommandPayloadMapper(Objects.requireNonNull(clock));
+    this.barrierCoordinator =
+        new InventoryBarrierCoordinator(
+            configurePolicyHandler,
+            laneEngine,
+            journalStore,
+            ownership,
+            sqsSupport,
+            this.objectMapper,
+            clock,
+            bookingCommandsQueueName,
+            catalogRepliesQueueName,
+            drainPersistenceAction);
     this.commandsQueueName = Objects.requireNonNull(commandsQueueName);
-    this.bookingCommandsQueueName = Objects.requireNonNull(bookingCommandsQueueName);
     this.catalogRepliesQueueName = Objects.requireNonNull(catalogRepliesQueueName);
     this.campaignRepliesQueueName = Objects.requireNonNull(campaignRepliesQueueName);
     this.leaseSeconds = leaseSeconds;
-    this.drainPersistenceAction = Objects.requireNonNull(drainPersistenceAction);
   }
 
   void runCommandsStep() {
+    runQueueStep(commandsQueueName);
+  }
+
+  void runQueueStep(String queueName) {
     try {
-      for (Message msg : sqsSupport.receiveMessages(commandsQueueName, 10, 1)) {
+      for (Message msg : sqsSupport.receiveMessages(queueName, 10, 1)) {
         if (handleCommandMessage(msg.body())) {
-          sqsSupport.deleteMessage(commandsQueueName, msg.receiptHandle());
+          sqsSupport.deleteMessage(queueName, msg.receiptHandle());
         }
       }
     } catch (Throwable ex) {
-      LOGGER.warn("Inventory commands consumer cycle error: {}", ex.getMessage());
+      LOGGER.warn("Inventory SQS consumer cycle error queue={}: {}", queueName, ex.getMessage());
     }
   }
 
@@ -156,8 +165,15 @@ final class InventoryCommandDispatcherWorker {
         handleInitialize(opId, payload);
         return true;
       }
-      case "ActivateCampaignOffers", "CampaignActivationRequested", "PrepareCampaignAllocation" -> {
+      case "ActivateCampaignOffers",
+          "CampaignActivationRequested",
+          "PrepareCampaignAllocation",
+          "AdjustCampaignAllocation" -> {
         handleCampaignOfferCommand(opId, type, payload);
+        return true;
+      }
+      case "PreparePerformancePolicyRevision" -> {
+        barrierCoordinator.handlePerformancePolicyRevision(opId, payload);
         return true;
       }
       case "CloseCampaign", "CloseCampaignAllocation" -> {
@@ -231,11 +247,12 @@ final class InventoryCommandDispatcherWorker {
                 UUID.fromString(payload.path("performanceId").asText()),
                 payload.path("laneId").asInt(),
                 payload.path("newOwnerInstanceId").asText(ownership.ownerInstanceId()),
-                payload.path("newLeaseSeconds").asInt(leaseSeconds)));
+                payload.path("newLeaseSeconds").asInt(leaseSeconds),
+                payload.path("newOwnerEndpoint").asText(ownership.ownerEndpoint())));
         return true;
       }
       case "PerformanceCancellationBarrier", "FreezeAndEnumeratePerformance" -> {
-        handleCancellationBarrier(opId, payload);
+        barrierCoordinator.handleCancellationBarrier(opId, payload);
         return true;
       }
       default -> {
@@ -342,54 +359,13 @@ final class InventoryCommandDispatcherWorker {
         idx++;
       }
     }
-    sqsSupport.sendFifoOrThrow(
-        campaignRepliesQueueName,
-        campId.toString(),
-        "camp-ack-" + campId + "-" + opId,
-        sqsSupport.buildCampaignReplyJson(
-            "CampaignActivationAck", campId.toString(), "INVENTORY", opId, revision));
-  }
-
-  private void handleCancellationBarrier(String opId, JsonNode payload)
-      throws JsonProcessingException {
-    UUID perfId = UUID.fromString(payload.path("performanceId").asText());
-    int lanes = laneEngine.configuredLaneCount(perfId);
-    Instant now = clock.instant();
-    for (int l = 0; l < lanes; l++) {
-      LaneKey lk = new LaneKey(perfId, l);
-      journalStore
-          .findLeaseFresh(lk)
-          .ifPresent(
-              lease -> {
-                if (lease.state() == LaneLifecycleState.ACTIVE) {
-                  journalStore.transitionLaneState(
-                      lk,
-                      lease.epoch(),
-                      lease.version(),
-                      LaneLifecycleState.ACTIVE,
-                      LaneLifecycleState.FENCING,
-                      now);
-                }
-                ownership.invalidateLocalLease(lk);
-                laneEngine.fenceLane(lk, lease.epoch(), now);
-              });
-    }
-    drainPersistenceAction.run();
-    List<ReservationSnapshot> sealed = journalStore.enumeratePerformanceReservations(perfId);
-    List<String> reservationIds = sealed.stream().map(r -> r.reservationId().toString()).toList();
-    sqsSupport.sendFifoOrThrow(
-        catalogRepliesQueueName,
-        perfId.toString(),
-        "cancel-ack-inv-" + perfId,
-        sqsSupport.buildReplyJson(
-            "CancellationBarrierAck", perfId.toString(), "INVENTORY", opId, reservationIds));
-    for (ReservationSnapshot res : sealed) {
+    if (!"AdjustCampaignAllocation".equals(type)) {
       sqsSupport.sendFifoOrThrow(
-          bookingCommandsQueueName,
-          res.reservationId().toString(),
-          "org-cancel-" + perfId + "-" + res.reservationId(),
-          sqsSupport.buildCommandJson(
-              "HandleOrganizerCancellation", objectMapper.writeValueAsString(res), opId));
+          campaignRepliesQueueName,
+          campId.toString(),
+          "camp-ack-" + campId + "-" + opId,
+          sqsSupport.buildCampaignReplyJson(
+              "CampaignActivationAck", campId.toString(), "INVENTORY", opId, revision));
     }
   }
 

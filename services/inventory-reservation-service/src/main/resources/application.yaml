@@ -25,6 +25,9 @@ management:
   metrics:
     tags:
       service: inventory-reservation-service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   tracing:
     sampling:
       probability: ${OTEL_TRACING_SAMPLE_PROBABILITY:1.0}
@@ -56,11 +59,13 @@ ticketing:
     jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}
   inventory:
     instance-id: ${INVENTORY_INSTANCE_ID:inventory-node-1}
+    advertised-url: ${INVENTORY_ADVERTISED_URL:}
     lease-seconds: ${INVENTORY_LEASE_SECONDS:300}
+    max-journal-lag-per-lane: ${INVENTORY_MAX_JOURNAL_LAG_PER_LANE:512}
     redis-cluster-nodes: ${INVENTORY_REDIS_NODES:127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003,127.0.0.1:7004,127.0.0.1:7005,127.0.0.1:7006}
     redis-username: ${INVENTORY_REDIS_USER:inventory_app}
     redis-password: ${INVENTORY_REDIS_PASSWORD:local-inventory-redis-pass}
-    redis-host-override: ${INVENTORY_REDIS_HOST_OVERRIDE:127.0.0.1}
+    redis-host-override: ${INVENTORY_REDIS_HOST_OVERRIDE:}
     aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
     sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
     dynamodb-endpoint: ${AWS_DYNAMODB_ENDPOINT:http://127.0.0.1:8000}
@@ -68,6 +73,7 @@ ticketing:
     aws-secret-key: ${AWS_SECRET_ACCESS_KEY:local}
     persistence-queue-name: ${INVENTORY_PERSISTENCE_QUEUE:inventory-persistence.fifo}
     commands-queue-name: ${INVENTORY_COMMANDS_QUEUE:inventory-commands.fifo}
+    recovery-queue-name: ${INVENTORY_RECOVERY_QUEUE:inventory-recovery.fifo}
     booking-commands-queue-name: ${BOOKING_COMMANDS_QUEUE:booking-commands.fifo}
     catalog-replies-queue-name: ${CATALOG_REPLIES_QUEUE:catalog-replies.fifo}
     campaign-replies-queue-name: ${CAMPAIGN_REPLIES_QUEUE:campaign-replies.fifo}

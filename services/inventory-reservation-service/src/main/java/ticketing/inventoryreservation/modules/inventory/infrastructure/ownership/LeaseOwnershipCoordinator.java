@@ -23,6 +23,7 @@ public final class LeaseOwnershipCoordinator implements LaneOwnershipPort {
 
   private final InventoryJournalStorePort journalStore;
   private final String ownerInstanceId;
+  private final String ownerEndpoint;
   private final Duration clockSkewMargin;
   private final long localCacheTtlNanos;
   private final ConcurrentHashMap<LaneKey, CachedOwnership> ownedLeases = new ConcurrentHashMap<>();
@@ -30,7 +31,22 @@ public final class LeaseOwnershipCoordinator implements LaneOwnershipPort {
   private record CachedOwnership(LaneLease lease, long fetchedNanos) {}
 
   public LeaseOwnershipCoordinator(InventoryJournalStorePort journalStore, String ownerInstanceId) {
-    this(journalStore, ownerInstanceId, DEFAULT_CLOCK_SKEW_MARGIN, DEFAULT_LOCAL_CACHE_TTL_NANOS);
+    this(
+        journalStore,
+        ownerInstanceId,
+        "",
+        DEFAULT_CLOCK_SKEW_MARGIN,
+        DEFAULT_LOCAL_CACHE_TTL_NANOS);
+  }
+
+  public LeaseOwnershipCoordinator(
+      InventoryJournalStorePort journalStore, String ownerInstanceId, String ownerEndpoint) {
+    this(
+        journalStore,
+        ownerInstanceId,
+        ownerEndpoint,
+        DEFAULT_CLOCK_SKEW_MARGIN,
+        DEFAULT_LOCAL_CACHE_TTL_NANOS);
   }
 
   public LeaseOwnershipCoordinator(
@@ -38,11 +54,21 @@ public final class LeaseOwnershipCoordinator implements LaneOwnershipPort {
       String ownerInstanceId,
       Duration clockSkewMargin,
       long localCacheTtlNanos) {
+    this(journalStore, ownerInstanceId, "", clockSkewMargin, localCacheTtlNanos);
+  }
+
+  public LeaseOwnershipCoordinator(
+      InventoryJournalStorePort journalStore,
+      String ownerInstanceId,
+      String ownerEndpoint,
+      Duration clockSkewMargin,
+      long localCacheTtlNanos) {
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.ownerInstanceId = Objects.requireNonNull(ownerInstanceId, "ownerInstanceId required");
     if (ownerInstanceId.isBlank()) {
       throw new IllegalArgumentException("ownerInstanceId must not be blank");
     }
+    this.ownerEndpoint = ownerEndpoint == null ? "" : ownerEndpoint.trim();
     this.clockSkewMargin = Objects.requireNonNull(clockSkewMargin, "clockSkewMargin required");
     this.localCacheTtlNanos = Math.max(0L, localCacheTtlNanos);
   }
@@ -53,13 +79,20 @@ public final class LeaseOwnershipCoordinator implements LaneOwnershipPort {
   }
 
   @Override
+  public String ownerEndpoint() {
+    return ownerEndpoint;
+  }
+
+  @Override
   public Duration clockSkewMargin() {
     return clockSkewMargin;
   }
 
   @Override
   public LaneLease acquireInitialLease(LaneKey laneKey, Instant now, int leaseSeconds) {
-    LaneLease lease = journalStore.acquireInitialLease(laneKey, ownerInstanceId, now, leaseSeconds);
+    LaneLease lease =
+        journalStore.acquireInitialLease(
+            laneKey, ownerInstanceId, ownerEndpoint, now, leaseSeconds);
     if (!lease.isOwnedAndValidAt(ownerInstanceId, now, clockSkewMargin)) {
       ownedLeases.remove(laneKey);
       throw new InventoryDomainException(
@@ -104,8 +137,22 @@ public final class LeaseOwnershipCoordinator implements LaneOwnershipPort {
 
   @Override
   public boolean verifyOwnedAndValid(LaneKey laneKey, long expectedEpoch, Instant now) {
-    // Always verify against authoritative strongly consistent store at publish/ACK boundary so
-    // stale local caches cannot conceal fencing or ownership transfer!
+    // Fast bounded verification when the cached lease is fresh (< localCacheTtlNanos) and well
+    // inside safe lease bounds (now < leaseNotAfter - 2*clockSkewMargin). Redis ack_outbox_prefix
+    // still atomically checks status==ACTIVE && epoch==expectedEpoch && owner==expectedOwner, and
+    // recovery cannot SEAL before leaseNotAfter + clockSkewMargin.
+    long nowNanos = System.nanoTime();
+    CachedOwnership cached = ownedLeases.get(laneKey);
+    if (cached != null
+        && localCacheTtlNanos > 0L
+        && (nowNanos - cached.fetchedNanos()) < localCacheTtlNanos
+        && cached.lease().epoch() == expectedEpoch
+        && cached
+            .lease()
+            .isOwnedAndValidAt(ownerInstanceId, now, clockSkewMargin.multipliedBy(2))) {
+      return true;
+    }
+
     Optional<LaneLease> freshOpt = journalStore.findLeaseFresh(laneKey);
     if (freshOpt.isEmpty()) {
       ownedLeases.remove(laneKey);

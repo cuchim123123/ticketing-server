@@ -3,7 +3,9 @@ package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -14,6 +16,8 @@ import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedExce
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
+import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
@@ -42,6 +46,15 @@ public final class DynamoDbLeaseStore {
 
   public LaneLease acquireInitialLease(
       LaneKey laneKey, String ownerInstanceId, Instant now, int leaseSeconds) {
+    return acquireInitialLease(laneKey, ownerInstanceId, "", now, leaseSeconds);
+  }
+
+  public LaneLease acquireInitialLease(
+      LaneKey laneKey,
+      String ownerInstanceId,
+      String ownerEndpoint,
+      Instant now,
+      int leaseSeconds) {
     Optional<LaneLease> existing = findLeaseFresh(laneKey);
     if (existing.isPresent()) {
       LaneLease cur = existing.get();
@@ -65,7 +78,8 @@ public final class DynamoDbLeaseStore {
             ownerInstanceId,
             LaneLifecycleState.ACTIVE,
             now.plusSeconds(leaseSeconds),
-            1L);
+            1L,
+            ownerEndpoint);
     try {
       dynamoDb.putItem(
           PutItemRequest.builder()
@@ -108,6 +122,30 @@ public final class DynamoDbLeaseStore {
     return Optional.of(fromJson(resp.item().get("payload_json").s(), LaneLease.class));
   }
 
+  public List<LaneLease> listAllLeases() {
+    List<LaneLease> result = new ArrayList<>();
+    Map<String, AttributeValue> lastKey = null;
+    do {
+      ScanRequest.Builder req =
+          ScanRequest.builder()
+              .tableName(TBL_CONTROL)
+              .filterExpression("begins_with(lane_key, :pref)")
+              .expressionAttributeValues(Map.of(":pref", s("LEASE#")))
+              .consistentRead(true);
+      if (lastKey != null && !lastKey.isEmpty()) {
+        req.exclusiveStartKey(lastKey);
+      }
+      ScanResponse resp = dynamoDb.scan(req.build());
+      for (Map<String, AttributeValue> item : resp.items()) {
+        if (item.containsKey("payload_json")) {
+          result.add(fromJson(item.get("payload_json").s(), LaneLease.class));
+        }
+      }
+      lastKey = resp.hasLastEvaluatedKey() ? resp.lastEvaluatedKey() : null;
+    } while (lastKey != null && !lastKey.isEmpty());
+    return List.copyOf(result);
+  }
+
   public Optional<LaneLease> renewOwnedLease(
       LaneLease currentLease, Instant now, int leaseSeconds) {
     if (currentLease.state() != LaneLifecycleState.ACTIVE
@@ -121,7 +159,8 @@ public final class DynamoDbLeaseStore {
             currentLease.ownerInstanceId(),
             LaneLifecycleState.ACTIVE,
             now.plusSeconds(leaseSeconds),
-            currentLease.version() + 1L);
+            currentLease.version() + 1L,
+            currentLease.ownerEndpoint());
     try {
       dynamoDb.putItem(
           PutItemRequest.builder()
@@ -173,7 +212,8 @@ public final class DynamoDbLeaseStore {
             cur.ownerInstanceId(),
             nextState,
             cur.leaseNotAfter(),
-            cur.version() + 1L);
+            cur.version() + 1L,
+            cur.ownerEndpoint());
     try {
       dynamoDb.putItem(
           PutItemRequest.builder()
@@ -203,6 +243,18 @@ public final class DynamoDbLeaseStore {
       String newOwnerInstanceId,
       Instant now,
       int leaseSeconds) {
+    return activateNewEpochLease(
+        laneKey, oldEpoch, expectedVersion, newOwnerInstanceId, "", now, leaseSeconds);
+  }
+
+  public LaneLease activateNewEpochLease(
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      String newOwnerEndpoint,
+      Instant now,
+      int leaseSeconds) {
     LaneLease cur =
         findLeaseFresh(laneKey)
             .orElseThrow(
@@ -230,7 +282,8 @@ public final class DynamoDbLeaseStore {
             newOwnerInstanceId,
             LaneLifecycleState.ACTIVE,
             now.plusSeconds(leaseSeconds),
-            cur.version() + 1L);
+            cur.version() + 1L,
+            newOwnerEndpoint);
     try {
       dynamoDb.putItem(
           PutItemRequest.builder()

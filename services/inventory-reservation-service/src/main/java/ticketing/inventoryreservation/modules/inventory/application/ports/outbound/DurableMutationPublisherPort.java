@@ -19,5 +19,7 @@ public interface DurableMutationPublisherPort {
 
   int flushPending(LaneKey laneKey, LaneLease expectedLease, Instant now);
 
+  default void onJournalApplied(LaneKey laneKey, long epoch, long appliedSeq) {}
+
   void resetLane(LaneKey laneKey);
 }

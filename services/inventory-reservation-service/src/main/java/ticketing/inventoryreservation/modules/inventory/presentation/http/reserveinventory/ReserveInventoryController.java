@@ -28,6 +28,7 @@ public final class ReserveInventoryController {
   public ResponseEntity<ReserveInventoryResponse> reserve(
       Principal principal,
       @RequestHeader("Idempotency-Key") String idempotencyKey,
+      @RequestHeader(value = "X-Authorization-Lease", required = false) String authLeaseJwt,
       @Valid @RequestBody ReserveInventoryRequest request) {
     UUID customerId = UUID.fromString(principal.getName());
     var items =
@@ -44,7 +45,9 @@ public final class ReserveInventoryController {
                 items,
                 request.authLeaseExpiresAt(),
                 request.permitBindingKey(),
-                request.permitExpiresAt()));
+                request.permitExpiresAt(),
+                null,
+                authLeaseJwt));
     var lines =
         result.lines().stream()
             .map(

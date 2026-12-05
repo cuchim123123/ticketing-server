@@ -2,8 +2,10 @@ package ticketing.inventoryreservation.modules.inventory.application.queries.get
 
 import java.util.Objects;
 import java.util.Optional;
+import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
 import ticketing.inventoryreservation.modules.inventory.application.models.OperationStatusView;
 import ticketing.inventoryreservation.modules.inventory.application.models.ReservationLineView;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.CallerContextPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
@@ -13,11 +15,20 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Rese
 public final class GetReservationOperationHandler {
   private final InventoryJournalStorePort journalStore;
   private final InventoryLaneEnginePort laneEngine;
+  private final CallerContextPort callerContext;
 
   public GetReservationOperationHandler(
       InventoryJournalStorePort journalStore, InventoryLaneEnginePort laneEngine) {
+    this(journalStore, laneEngine, null);
+  }
+
+  public GetReservationOperationHandler(
+      InventoryJournalStorePort journalStore,
+      InventoryLaneEnginePort laneEngine,
+      CallerContextPort callerContext) {
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
+    this.callerContext = callerContext;
   }
 
   public GetReservationOperationResult execute(GetReservationOperationQuery query) {
@@ -25,6 +36,7 @@ public final class GetReservationOperationHandler {
     Optional<ReservationSnapshot> journaled =
         journalStore.findJournaledOperation(query.operationId());
     if (journaled.isPresent()) {
+      enforceObjectAuthorization(query, journaled.get());
       return new GetReservationOperationResult(toView(journaled.get(), true));
     }
     ReservationSnapshot live =
@@ -35,7 +47,24 @@ public final class GetReservationOperationHandler {
                     new InventoryDomainException(
                         InventoryErrorCode.RESERVATION_NOT_FOUND,
                         "Operation not found: " + query.operationId()));
+    enforceObjectAuthorization(query, live);
     return new GetReservationOperationResult(toView(live, false));
+  }
+
+  private void enforceObjectAuthorization(
+      GetReservationOperationQuery query, ReservationSnapshot reservation) {
+    AuthenticatedCaller caller =
+        query.caller() != null
+            ? query.caller()
+            : (callerContext != null ? callerContext.currentCaller().orElse(null) : null);
+    if (caller == null || caller.hasPrivilegedAccess()) {
+      return;
+    }
+    if (!caller.userId().equals(reservation.customerId())) {
+      throw new InventoryDomainException(
+          InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+          "Caller is not authorized to inspect another customer's reservation operation");
+    }
   }
 
   private static OperationStatusView toView(ReservationSnapshot r, boolean durable) {
@@ -54,6 +83,7 @@ public final class GetReservationOperationHandler {
     return new OperationStatusView(
         r.operationId(),
         r.reservationId(),
+        r.customerId(),
         r.performanceId(),
         r.laneId(),
         r.epoch(),

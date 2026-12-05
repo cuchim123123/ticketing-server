@@ -5,7 +5,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties(prefix = "ticketing.inventory")
 public record InventoryInfrastructureProperties(
     String instanceId,
+    String advertisedUrl,
     int leaseSeconds,
+    int maxJournalLagPerLane,
     String redisClusterNodes,
     String redisUsername,
     String redisPassword,
@@ -17,6 +19,7 @@ public record InventoryInfrastructureProperties(
     String awsSecretKey,
     String persistenceQueueName,
     String commandsQueueName,
+    String recoveryQueueName,
     String bookingCommandsQueueName,
     String catalogRepliesQueueName,
     String campaignRepliesQueueName,
@@ -25,18 +28,28 @@ public record InventoryInfrastructureProperties(
     int grpcPort,
     boolean workersEnabled) {
 
-  /**
-   * Produces a process-unique incarnation identity so multiple instances or restarts never share a
-   * static owner ID.
-   */
   public String effectiveInstanceId(String processIncarnationToken) {
     String prefix =
         (instanceId == null || instanceId.isBlank()) ? "inventory-node" : instanceId.trim();
     return prefix + "-" + processIncarnationToken;
   }
 
+  public String effectiveAdvertisedUrl() {
+    return advertisedUrl == null ? "" : advertisedUrl.trim();
+  }
+
   public int effectiveLeaseSeconds() {
     return leaseSeconds > 0 ? leaseSeconds : 60;
+  }
+
+  public int effectiveMaxJournalLagPerLane() {
+    return maxJournalLagPerLane > 0 ? maxJournalLagPerLane : 512;
+  }
+
+  public String effectiveRecoveryQueueName() {
+    return (recoveryQueueName == null || recoveryQueueName.isBlank())
+        ? "inventory-recovery.fifo"
+        : recoveryQueueName.trim();
   }
 
   public int effectiveGrpcPort() {

@@ -3,17 +3,22 @@ package ticketing.inventoryreservation.modules.inventory.application.commands.pr
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 import ticketing.inventoryreservation.modules.inventory.application.models.HandoffEnvelope;
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalApplyOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneGroupParallelRunnerPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
@@ -36,6 +41,17 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Muta
  */
 public final class ProcessHandoffHandler {
   public static final int DEFAULT_SNAPSHOT_INTERVAL = 50;
+  private static final LaneGroupParallelRunnerPort SEQUENTIAL_RUNNER =
+      new LaneGroupParallelRunnerPort() {
+        @Override
+        public <T> List<T> runAll(List<Supplier<T>> tasks) {
+          List<T> out = new ArrayList<>(tasks.size());
+          for (Supplier<T> task : tasks) {
+            out.add(task.get());
+          }
+          return out;
+        }
+      };
 
   private final FifoHandoffQueuePort fifoQueue;
   private final InventoryJournalStorePort journalStore;
@@ -43,6 +59,8 @@ public final class ProcessHandoffHandler {
   private final InventoryIdGenerator idGenerator;
   private final Clock clock;
   private final int snapshotInterval;
+  private final DurableMutationPublisherPort lagObserver;
+  private final LaneGroupParallelRunnerPort laneGroupRunner;
 
   public ProcessHandoffHandler(
       FifoHandoffQueuePort fifoQueue,
@@ -50,7 +68,15 @@ public final class ProcessHandoffHandler {
       LaneStateReconstructorPort reconstructor,
       InventoryIdGenerator idGenerator,
       Clock clock) {
-    this(fifoQueue, journalStore, reconstructor, idGenerator, clock, DEFAULT_SNAPSHOT_INTERVAL);
+    this(
+        fifoQueue,
+        journalStore,
+        reconstructor,
+        idGenerator,
+        clock,
+        DEFAULT_SNAPSHOT_INTERVAL,
+        null,
+        SEQUENTIAL_RUNNER);
   }
 
   public ProcessHandoffHandler(
@@ -60,25 +86,85 @@ public final class ProcessHandoffHandler {
       InventoryIdGenerator idGenerator,
       Clock clock,
       int snapshotInterval) {
+    this(
+        fifoQueue,
+        journalStore,
+        reconstructor,
+        idGenerator,
+        clock,
+        snapshotInterval,
+        null,
+        SEQUENTIAL_RUNNER);
+  }
+
+  public ProcessHandoffHandler(
+      FifoHandoffQueuePort fifoQueue,
+      InventoryJournalStorePort journalStore,
+      LaneStateReconstructorPort reconstructor,
+      InventoryIdGenerator idGenerator,
+      Clock clock,
+      int snapshotInterval,
+      DurableMutationPublisherPort lagObserver,
+      LaneGroupParallelRunnerPort laneGroupRunner) {
     this.fifoQueue = Objects.requireNonNull(fifoQueue, "fifoQueue required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.reconstructor = Objects.requireNonNull(reconstructor, "reconstructor required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.clock = Objects.requireNonNull(clock, "clock required");
     this.snapshotInterval = Math.max(1, snapshotInterval);
+    this.lagObserver = lagObserver;
+    this.laneGroupRunner = laneGroupRunner == null ? SEQUENTIAL_RUNNER : laneGroupRunner;
   }
+
+  private record GroupOutcome(
+      int applied, int duplicates, int seals, int poison, List<String> handlesToDelete) {}
 
   public ProcessHandoffResult execute(ProcessHandoffCommand command) {
     Objects.requireNonNull(command, "command required");
     List<HandoffEnvelope> envelopes = fifoQueue.receive(command.maxMessages());
+    if (envelopes.isEmpty()) {
+      return new ProcessHandoffResult(0, 0, 0, 0);
+    }
+
+    Map<String, List<HandoffEnvelope>> byGroup = new LinkedHashMap<>();
+    for (HandoffEnvelope env : envelopes) {
+      byGroup.computeIfAbsent(env.fifoGroupId(), k -> new ArrayList<>()).add(env);
+    }
+
+    List<Supplier<GroupOutcome>> groupTasks = new ArrayList<>(byGroup.size());
+    for (List<HandoffEnvelope> group : byGroup.values()) {
+      groupTasks.add(() -> processGroupSequentially(group));
+    }
+
+    List<GroupOutcome> outcomes = laneGroupRunner.runAll(groupTasks);
     int applied = 0;
     int duplicates = 0;
     int seals = 0;
     int poison = 0;
-    List<String> handlesToDelete = new ArrayList<>(envelopes.size());
+    List<String> allDeletes = new ArrayList<>(envelopes.size());
+    for (GroupOutcome g : outcomes) {
+      applied += g.applied();
+      duplicates += g.duplicates();
+      seals += g.seals();
+      poison += g.poison();
+      allDeletes.addAll(g.handlesToDelete());
+    }
+    if (!allDeletes.isEmpty()) {
+      fifoQueue.deleteMessages(allDeletes);
+    }
+    return new ProcessHandoffResult(applied, duplicates, seals, poison);
+  }
 
+  private GroupOutcome processGroupSequentially(List<HandoffEnvelope> group) {
+    int applied = 0;
+    int duplicates = 0;
+    int seals = 0;
+    int poison = 0;
+    List<String> handlesToDelete = new ArrayList<>(group.size());
+
+    boolean completed = false;
     try {
-      for (HandoffEnvelope env : envelopes) {
+      for (HandoffEnvelope env : group) {
         Instant now = clock.instant();
         if (env.malformed()) {
           LaneKey laneKey = env.laneKey();
@@ -114,11 +200,17 @@ public final class ProcessHandoffHandler {
         JournalApplyOutcome outcome = journalStore.applyOrderedBatch(batch, now);
         switch (outcome) {
           case APPLIED -> {
+            if (lagObserver != null) {
+              lagObserver.onJournalApplied(batch.laneKey(), batch.epoch(), batch.toSeq());
+            }
             maybePersistPeriodicCertifiedSnapshot(batch, now);
             handlesToDelete.add(env.receiptHandle());
             applied++;
           }
           case DUPLICATE -> {
+            if (lagObserver != null) {
+              lagObserver.onJournalApplied(batch.laneKey(), batch.epoch(), batch.toSeq());
+            }
             handlesToDelete.add(env.receiptHandle());
             duplicates++;
           }
@@ -169,12 +261,13 @@ public final class ProcessHandoffHandler {
           }
         }
       }
+      completed = true;
+      return new GroupOutcome(applied, duplicates, seals, poison, handlesToDelete);
     } finally {
-      if (!handlesToDelete.isEmpty()) {
+      if (!completed && !handlesToDelete.isEmpty()) {
         fifoQueue.deleteMessages(handlesToDelete);
       }
     }
-    return new ProcessHandoffResult(applied, duplicates, seals, poison);
   }
 
   private void maybePersistPeriodicCertifiedSnapshot(MutationBatch batch, Instant now) {

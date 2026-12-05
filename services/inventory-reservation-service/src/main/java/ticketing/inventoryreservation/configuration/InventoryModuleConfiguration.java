@@ -16,18 +16,23 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.rec
 import ticketing.inventoryreservation.modules.inventory.application.commands.releasereservation.ReleaseReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.reserveinventory.ReserveInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.AuthorizationLeaseVerifierPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.CallerContextPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneGroupParallelRunnerPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getreservationoperation.GetReservationOperationHandler;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.ownership.LeaseOwnershipCoordinator;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.publisher.OrderedLaneMutationPublisher;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.BoundedLaneGroupParallelRunner;
 
 /** Application-layer wiring for ownership, ordered publisher telemetry, and use-case handlers. */
 @Configuration
@@ -38,7 +43,14 @@ public class InventoryModuleConfiguration {
       InventoryInfrastructureProperties props,
       String processIncarnationToken) {
     return new LeaseOwnershipCoordinator(
-        journalStore, props.effectiveInstanceId(processIncarnationToken));
+        journalStore,
+        props.effectiveInstanceId(processIncarnationToken),
+        props.effectiveAdvertisedUrl());
+  }
+
+  @Bean(destroyMethod = "close")
+  BoundedLaneGroupParallelRunner laneGroupParallelRunner() {
+    return new BoundedLaneGroupParallelRunner(4);
   }
 
   @Bean
@@ -47,10 +59,21 @@ public class InventoryModuleConfiguration {
       FifoHandoffQueuePort fifoQueue,
       LaneOwnershipPort ownership,
       HashPort hashPort,
+      InventoryInfrastructureProperties props,
       Clock clock,
       MeterRegistry meterRegistry) {
     OrderedLaneMutationPublisher publisher =
-        new OrderedLaneMutationPublisher(laneEngine, fifoQueue, ownership, hashPort, clock);
+        new OrderedLaneMutationPublisher(
+            laneEngine,
+            fifoQueue,
+            ownership,
+            hashPort,
+            clock,
+            OrderedLaneMutationPublisher.DEFAULT_MAX_BATCH_SIZE,
+            OrderedLaneMutationPublisher.DEFAULT_MAX_BATCH_BYTES,
+            OrderedLaneMutationPublisher.DEFAULT_MAX_PENDING_PER_LANE,
+            props.effectiveMaxJournalLagPerLane(),
+            OrderedLaneMutationPublisher.DEFAULT_WAIT_TIMEOUT_MS);
     Gauge.builder(
             "ticketing_inventory_publisher_avg_batch_size",
             publisher,
@@ -65,6 +88,16 @@ public class InventoryModuleConfiguration {
             "ticketing_inventory_publisher_failures_total",
             publisher,
             OrderedLaneMutationPublisher::totalPublishFailures)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_journal_lag_max",
+            publisher,
+            OrderedLaneMutationPublisher::maxObservedJournalLag)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_outbox_pending",
+            publisher,
+            OrderedLaneMutationPublisher::totalEstimatedPendingOutbox)
         .register(meterRegistry);
     return publisher;
   }
@@ -96,9 +129,18 @@ public class InventoryModuleConfiguration {
       LaneOwnershipPort ownership,
       HashPort hashPort,
       InventoryIdGenerator idGenerator,
+      AuthorizationLeaseVerifierPort leaseVerifier,
+      CallerContextPort callerContext,
       Clock clock) {
     return new ReserveInventoryHandler(
-        laneEngine, publisher, ownership, hashPort, idGenerator, clock);
+        laneEngine,
+        publisher,
+        ownership,
+        hashPort,
+        idGenerator,
+        clock,
+        leaseVerifier,
+        callerContext);
   }
 
   @Bean
@@ -162,8 +204,29 @@ public class InventoryModuleConfiguration {
       InventoryJournalStorePort journalStore,
       LaneStateReconstructorPort reconstructor,
       InventoryIdGenerator idGenerator,
-      Clock clock) {
-    return new ProcessHandoffHandler(fifoQueue, journalStore, reconstructor, idGenerator, clock);
+      DurableMutationPublisherPort publisher,
+      LaneGroupParallelRunnerPort laneGroupParallelRunner,
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    ProcessHandoffHandler handler =
+        new ProcessHandoffHandler(
+            fifoQueue,
+            journalStore,
+            reconstructor,
+            idGenerator,
+            clock,
+            ProcessHandoffHandler.DEFAULT_SNAPSHOT_INTERVAL,
+            publisher,
+            laneGroupParallelRunner);
+    Gauge.builder(
+            "ticketing_inventory_lanes_quarantined",
+            journalStore,
+            store ->
+                store.listAllLeases().stream()
+                    .filter(l -> l.state() == LaneLifecycleState.QUARANTINED)
+                    .count())
+        .register(meterRegistry);
+    return handler;
   }
 
   @Bean
@@ -191,8 +254,10 @@ public class InventoryModuleConfiguration {
 
   @Bean
   GetReservationOperationHandler getReservationOperationHandler(
-      InventoryJournalStorePort journalStore, InventoryLaneEnginePort laneEngine) {
-    return new GetReservationOperationHandler(journalStore, laneEngine);
+      InventoryJournalStorePort journalStore,
+      InventoryLaneEnginePort laneEngine,
+      CallerContextPort callerContext) {
+    return new GetReservationOperationHandler(journalStore, laneEngine, callerContext);
   }
 
   @Bean

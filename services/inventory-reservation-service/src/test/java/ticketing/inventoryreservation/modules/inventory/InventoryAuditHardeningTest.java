@@ -486,4 +486,70 @@ final class InventoryAuditHardeningTest {
     var snap = h.journal.findLatestCertifiedSnapshot(lane0).orElseThrow();
     assertEquals(6L, snap.sequence());
   }
+
+  @Test
+  void journalLagBackpressureThrottlesProducerWhenConsumerFallsBehindAndRecoversAfterDrain() {
+    Harness h = new Harness();
+    // Create a tight journal-lag publisher (maxJournalLagPerLane = 2) wired to worker lag observer!
+    OrderedLaneMutationPublisher tightPub =
+        new OrderedLaneMutationPublisher(
+            h.engine, h.queue, h.ownership, h.hash, h.clock, 16, 180_000, 64, 2, 2_000L);
+    var init = new InitializeInventoryHandler(h.engine, tightPub, h.ownership, 60, h.clock);
+    var pol = new ConfigurePolicyHandler(h.engine, tightPub, h.ownership, h.clock);
+    var res = new ReserveInventoryHandler(h.engine, tightPub, h.ownership, h.hash, h.ids, h.clock);
+    var worker =
+        new ProcessHandoffHandler(
+            h.queue, h.journal, h.reconstructor, h.ids, h.clock, 50, tightPub, null);
+
+    UUID perfId = UUID.randomUUID();
+    UUID catId = UUID.randomUUID();
+    UUID campId = UUID.randomUUID();
+    UUID offerId = UUID.randomUUID();
+    Instant t0 = h.clock.instant();
+
+    init.execute(new InitializeInventoryCommand("lag-init", perfId, 1, Map.of(catId, 20)));
+    pol.execute(
+        new ConfigurePolicyCommand(
+            "lag-act",
+            "ACTIVATE_POLICY",
+            perfId,
+            campId,
+            activeOffer(offerId, campId, perfId, catId, 1L, t0),
+            null,
+            null));
+    // Now ackedSeq=2, observedJournalAppliedSeq=0 -> journalLag=2 >= maxJournalLagPerLane(2)!
+    InventoryDomainException throttled =
+        assertThrows(
+            InventoryDomainException.class,
+            () ->
+                res.execute(
+                    new ReserveInventoryCommand(
+                        UUID.randomUUID(),
+                        campId,
+                        perfId,
+                        "lag-blocked",
+                        List.of(new RequestedItem(offerId, 1L, 1)),
+                        t0.plusSeconds(15),
+                        null,
+                        null)));
+    assertEquals(InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE, throttled.code());
+
+    // Once persistence worker drains SQS FIFO and updates lagObserver -> lag drops to 0 -> resumes!
+    while (h.queue.pendingDepth() > 0) {
+      worker.execute(new ProcessHandoffCommand(16));
+    }
+    assertEquals(0L, tightPub.maxObservedJournalLag());
+    ReserveInventoryResult accepted =
+        res.execute(
+            new ReserveInventoryCommand(
+                UUID.randomUUID(),
+                campId,
+                perfId,
+                "lag-ok",
+                List.of(new RequestedItem(offerId, 1L, 1)),
+                t0.plusSeconds(15),
+                null,
+                null));
+    assertEquals(ReserveOutcome.HELD, accepted.outcome());
+  }
 }

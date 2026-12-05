@@ -46,6 +46,7 @@ import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.Red
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptExecutor;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptRegistry;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.sqs.AwsSqsFifoHandoffQueueAdapter;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.BoundedLaneGroupParallelRunner;
 
 /**
  * Reusable real-infrastructure runtime stack connecting production adapters to live 6-node Redis
@@ -109,6 +110,7 @@ final class RealInfraNodeStack implements AutoCloseable {
   final AwsSqsFifoHandoffQueueAdapter fifoQueue;
   final LeaseOwnershipCoordinator ownership;
   final OrderedLaneMutationPublisher publisher;
+  final BoundedLaneGroupParallelRunner laneGroupRunner;
 
   final InitializeInventoryHandler init;
   final ConfigurePolicyHandler policy;
@@ -166,6 +168,7 @@ final class RealInfraNodeStack implements AutoCloseable {
         new LeaseOwnershipCoordinator(
             journal, instanceId, Duration.ofSeconds(3), leaseCacheTtlNanos);
     this.publisher = new OrderedLaneMutationPublisher(engine, fifoQueue, ownership, hash, clock);
+    this.laneGroupRunner = new BoundedLaneGroupParallelRunner(4);
     var reconstructor = new DeterministicLaneStateReconstructor(hash, mapper);
 
     this.init = new InitializeInventoryHandler(engine, publisher, ownership, leaseSeconds, clock);
@@ -175,7 +178,9 @@ final class RealInfraNodeStack implements AutoCloseable {
     this.release = new ReleaseReservationHandler(engine, publisher, ownership, clock);
     this.finalizeGuard = new FinalizeGuardHandler(engine, publisher, ownership, clock);
     this.binding = new ManageGrantBindingHandler(engine, publisher, ownership, clock);
-    this.worker = new ProcessHandoffHandler(fifoQueue, journal, reconstructor, ids, clock, 50);
+    this.worker =
+        new ProcessHandoffHandler(
+            fifoQueue, journal, reconstructor, ids, clock, 50, publisher, laneGroupRunner);
     this.recover =
         new RecoverLaneHandler(
             engine,
@@ -245,6 +250,7 @@ final class RealInfraNodeStack implements AutoCloseable {
 
   @Override
   public void close() {
+    laneGroupRunner.close();
     redisConn.close();
     dynamoDb.close();
     sqs.close();

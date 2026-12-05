@@ -4,11 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -20,28 +22,36 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.fin
 import ticketing.inventoryreservation.modules.inventory.application.commands.initializeinventory.InitializeInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.processhandoff.ProcessHandoffCommand;
 import ticketing.inventoryreservation.modules.inventory.application.commands.processhandoff.ProcessHandoffHandler;
+import ticketing.inventoryreservation.modules.inventory.application.commands.recoverlane.RecoverLaneCommand;
 import ticketing.inventoryreservation.modules.inventory.application.commands.recoverlane.RecoverLaneHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.releasereservation.ReleaseReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLease;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 
 /**
  * Thin lifecycle coordinator scheduling bounded background inventory workers: persistence handoff,
- * durable outbox relay, incoming SQS command dispatcher, and conditional lease heartbeats.
+ * durable outbox relay, incoming SQS command & recovery dispatchers, conditional lease heartbeats,
+ * and autonomous expired-lane recovery detection.
  */
 public final class InventoryRuntimeWorkers {
   private static final Logger LOGGER = LoggerFactory.getLogger(InventoryRuntimeWorkers.class);
 
   private final boolean enabled;
   private final ProcessHandoffHandler processHandoffHandler;
+  private final RecoverLaneHandler recoverLaneHandler;
+  private final InventoryJournalStorePort journalStore;
   private final InventoryOutboxRelayWorker outboxRelayWorker;
   private final InventoryCommandDispatcherWorker commandDispatcherWorker;
   private final LaneOwnershipPort ownership;
   private final Clock clock;
+  private final String recoveryQueueName;
   private final int leaseSeconds;
   private final ScheduledThreadPoolExecutor executor;
+  private final AtomicLong totalPoisonStaged = new AtomicLong();
 
   public InventoryRuntimeWorkers(
       boolean enabled,
@@ -62,6 +72,7 @@ public final class InventoryRuntimeWorkers {
       ObjectMapper objectMapper,
       Clock clock,
       String commandsQueueName,
+      String recoveryQueueName,
       String bookingCommandsQueueName,
       String catalogRepliesQueueName,
       String campaignRepliesQueueName,
@@ -70,8 +81,15 @@ public final class InventoryRuntimeWorkers {
     this.enabled = enabled;
     this.processHandoffHandler =
         Objects.requireNonNull(processHandoffHandler, "processHandoffHandler required");
+    this.recoverLaneHandler =
+        Objects.requireNonNull(recoverLaneHandler, "recoverLaneHandler required");
+    this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.ownership = Objects.requireNonNull(ownership, "ownership required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.recoveryQueueName =
+        (recoveryQueueName == null || recoveryQueueName.isBlank())
+            ? "inventory-recovery.fifo"
+            : recoveryQueueName.trim();
     this.leaseSeconds = Math.max(30, leaseSeconds);
 
     SqsQueueEnvelopeSupport sqsSupport = new SqsQueueEnvelopeSupport(sqsClient, objectMapper);
@@ -105,7 +123,7 @@ public final class InventoryRuntimeWorkers {
             campaignRepliesQueueName,
             this.leaseSeconds,
             this::runPersistenceStep);
-    this.executor = new ScheduledThreadPoolExecutor(8, new WorkerThreadFactory());
+    this.executor = new ScheduledThreadPoolExecutor(10, new WorkerThreadFactory());
     this.executor.setRemoveOnCancelPolicy(true);
   }
 
@@ -121,11 +139,14 @@ public final class InventoryRuntimeWorkers {
     executor.scheduleWithFixedDelay(this::runPersistenceStep, 80, 15, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runOutboxRelayStep, 150, 50, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runCommandsConsumerStep, 200, 100, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(this::runRecoveryQueueStep, 250, 250, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(this::runAutonomousRecoveryStep, 5, 5, TimeUnit.SECONDS);
     executor.scheduleWithFixedDelay(
         this::runLeaseHeartbeatStep, heartbeatSec, heartbeatSec, TimeUnit.SECONDS);
     LOGGER.info(
-        "InventoryRuntimeWorkers started (owner={}, heartbeat={}s)",
+        "InventoryRuntimeWorkers started (owner={}, endpoint={}, heartbeat={}s)",
         ownership.ownerInstanceId(),
+        ownership.ownerEndpoint(),
         heartbeatSec);
   }
 
@@ -150,10 +171,54 @@ public final class InventoryRuntimeWorkers {
     }
   }
 
+  public void runAutonomousRecoveryStep() {
+    try {
+      Instant now = clock.instant();
+      for (LaneLease lease : journalStore.listAllLeases()) {
+        if (lease.state() == LaneLifecycleState.QUARANTINED) {
+          continue;
+        }
+        Instant safeTakeoverAt = lease.leaseNotAfter().plus(ownership.clockSkewMargin());
+        if (!now.isBefore(safeTakeoverAt)) {
+          try {
+            var res =
+                recoverLaneHandler.execute(
+                    new RecoverLaneCommand(
+                        lease.laneKey().performanceId(),
+                        lease.laneKey().laneId(),
+                        ownership.ownerInstanceId(),
+                        leaseSeconds,
+                        ownership.ownerEndpoint()));
+            LOGGER.info(
+                "Autonomous lane recovery completed lane={} oldEpoch={} newEpoch={} state={}",
+                lease.laneKey().fifoGroupId(),
+                res.oldEpoch(),
+                res.newEpoch(),
+                res.finalState());
+          } catch (RuntimeException laneEx) {
+            LOGGER.debug(
+                "Autonomous lane recovery deferred on {}: {}",
+                lease.laneKey().fifoGroupId(),
+                laneEx.getMessage());
+          }
+        }
+      }
+    } catch (Throwable ex) {
+      LOGGER.warn("Autonomous recovery monitor cycle error: {}", ex.getMessage());
+    }
+  }
+
+  public long totalPoisonStagedCount() {
+    return totalPoisonStaged.get();
+  }
+
   public void runPersistenceStep() {
     try {
       for (int round = 0; round < 20; round++) {
         var res = processHandoffHandler.execute(new ProcessHandoffCommand(10));
+        if (res.poisonStaged() > 0) {
+          totalPoisonStaged.addAndGet(res.poisonStaged());
+        }
         int total =
             res.appliedBatches()
                 + res.duplicateBatches()
@@ -174,6 +239,10 @@ public final class InventoryRuntimeWorkers {
 
   public void runCommandsConsumerStep() {
     commandDispatcherWorker.runCommandsStep();
+  }
+
+  public void runRecoveryQueueStep() {
+    commandDispatcherWorker.runQueueStep(recoveryQueueName);
   }
 
   private static final class WorkerThreadFactory implements ThreadFactory {

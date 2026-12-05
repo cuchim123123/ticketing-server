@@ -20,6 +20,7 @@ public final class GetReservationOperationController {
   public ResponseEntity<GetReservationOperationResponse> getOperation(
       @PathVariable("operationId") String operationId) {
     var op = handler.execute(new GetReservationOperationQuery(operationId)).operation();
+
     var lines =
         op.lines().stream()
             .map(

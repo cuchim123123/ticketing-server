@@ -25,7 +25,20 @@ public interface InventoryJournalStorePort {
   LaneLease acquireInitialLease(
       LaneKey laneKey, String ownerInstanceId, Instant now, int leaseSeconds);
 
+  default LaneLease acquireInitialLease(
+      LaneKey laneKey,
+      String ownerInstanceId,
+      String ownerEndpoint,
+      Instant now,
+      int leaseSeconds) {
+    return acquireInitialLease(laneKey, ownerInstanceId, now, leaseSeconds);
+  }
+
   Optional<LaneLease> findLeaseFresh(LaneKey laneKey);
+
+  default List<LaneLease> listAllLeases() {
+    return List.of();
+  }
 
   Optional<LaneLease> renewOwnedLease(LaneLease currentLease, Instant now, int leaseSeconds);
 
@@ -44,6 +57,18 @@ public interface InventoryJournalStorePort {
       String newOwnerInstanceId,
       Instant now,
       int leaseSeconds);
+
+  default LaneLease activateNewEpochLease(
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      String newOwnerEndpoint,
+      Instant now,
+      int leaseSeconds) {
+    return activateNewEpochLease(
+        laneKey, oldEpoch, expectedVersion, newOwnerInstanceId, now, leaseSeconds);
+  }
 
   void saveCertifiedSnapshot(LaneStateSnapshot snapshot);
 

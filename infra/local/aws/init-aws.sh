@@ -102,9 +102,33 @@ create_ddb() {
 
 create_ddb "inventory_lane_control" "lane_key" ""
 create_ddb "inventory_lane_journal" "lane_key" "epoch_seq"
-create_ddb "inventory_reservations" "reservation_id" "item_key"
 create_ddb "inventory_operations" "operation_key" ""
-create_ddb "inventory_outbox" "outbox_id" ""
 create_ddb "inventory_poison_staging" "lane_key" "staged_key"
+
+if ! aws --endpoint-url="$DYNAMO_ENDPOINT" dynamodb describe-table --table-name "inventory_reservations" >/dev/null 2>&1; then
+  aws --endpoint-url="$DYNAMO_ENDPOINT" dynamodb create-table \
+    --table-name "inventory_reservations" \
+    --attribute-definitions \
+      "AttributeName=reservation_id,AttributeType=S" \
+      "AttributeName=item_key,AttributeType=S" \
+      "AttributeName=performance_id,AttributeType=S" \
+    --key-schema "AttributeName=reservation_id,KeyType=HASH" "AttributeName=item_key,KeyType=RANGE" \
+    --global-secondary-indexes '[{"IndexName":"gsi_performance_reservations","KeySchema":[{"AttributeName":"performance_id","KeyType":"HASH"},{"AttributeName":"reservation_id","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}]' \
+    --billing-mode PAY_PER_REQUEST >/dev/null
+  echo "Provisioned DynamoDB table with GSI: inventory_reservations"
+fi
+
+if ! aws --endpoint-url="$DYNAMO_ENDPOINT" dynamodb describe-table --table-name "inventory_outbox" >/dev/null 2>&1; then
+  aws --endpoint-url="$DYNAMO_ENDPOINT" dynamodb create-table \
+    --table-name "inventory_outbox" \
+    --attribute-definitions \
+      "AttributeName=outbox_id,AttributeType=S" \
+      "AttributeName=published_flag,AttributeType=S" \
+      "AttributeName=occurred_at,AttributeType=S" \
+    --key-schema "AttributeName=outbox_id,KeyType=HASH" \
+    --global-secondary-indexes '[{"IndexName":"gsi_unpublished_outbox","KeySchema":[{"AttributeName":"published_flag","KeyType":"HASH"},{"AttributeName":"occurred_at","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}]' \
+    --billing-mode PAY_PER_REQUEST >/dev/null
+  echo "Provisioned DynamoDB table with GSI: inventory_outbox"
+fi
 
 echo "AWS Local SQS FIFO, S3, and DynamoDB bootstrap complete."

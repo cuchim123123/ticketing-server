@@ -9,6 +9,10 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Lane
 public interface LaneOwnershipPort {
   String ownerInstanceId();
 
+  default String ownerEndpoint() {
+    return "";
+  }
+
   Duration clockSkewMargin();
 
   LaneLease acquireInitialLease(LaneKey laneKey, Instant now, int leaseSeconds);

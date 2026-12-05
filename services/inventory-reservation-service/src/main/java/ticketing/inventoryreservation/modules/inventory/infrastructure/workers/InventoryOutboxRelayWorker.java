@@ -83,14 +83,29 @@ final class InventoryOutboxRelayWorker {
     Map<String, Object> flat = new LinkedHashMap<>();
     node.properties().forEach(e -> flat.put(e.getKey(), e.getValue()));
     JsonNode lines = node.path("lines");
-    if (lines.isArray() && !lines.isEmpty()) {
-      JsonNode first = lines.get(0);
-      flat.putIfAbsent("offerId", first.path("offerId").asText());
-      flat.putIfAbsent("categoryId", first.path("categoryId").asText());
-      flat.putIfAbsent("quantity", first.path("quantity").asInt(1));
-      flat.putIfAbsent("unitPriceMinor", first.path("unitPriceMinorUnits").asLong(100_000L));
-      flat.putIfAbsent("currency", first.path("currency").asText("VND"));
+    if (!lines.isArray() || lines.isEmpty()) {
+      throw new IllegalStateException(
+          "ReservationAccepted snapshot missing commercial lines: " + snapshotJson);
     }
+    long totalAmountMinorUnits = 0L;
+    String currency = null;
+    for (JsonNode line : lines) {
+      int qty = line.path("quantity").asInt(0);
+      long unitPrice = line.path("unitPriceMinorUnits").asLong(-1L);
+      String lineCurrency = line.path("currency").asText("");
+      if (qty <= 0 || unitPrice < 0L || lineCurrency.isBlank()) {
+        throw new IllegalStateException("Invalid commercial reservation line: " + line);
+      }
+      if (currency == null) {
+        currency = lineCurrency;
+      } else if (!currency.equals(lineCurrency)) {
+        throw new IllegalStateException("Mixed currencies in reservation lines: " + lines);
+      }
+      totalAmountMinorUnits =
+          Math.addExact(totalAmountMinorUnits, Math.multiplyExact((long) qty, unitPrice));
+    }
+    flat.put("totalAmountMinorUnits", totalAmountMinorUnits);
+    flat.put("currency", currency);
     return objectMapper.writeValueAsString(flat);
   }
 }
