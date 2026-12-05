@@ -1,6 +1,7 @@
 -- Atomic multi-category all-or-none reservation within co-located lane {perf:P:lane:L}.
--- Enforces ADR-01 (logical decision time t, fixed checkoutDeadline = t + D <= K, leaseNotAfter, epoch, chained hash, pending append)
--- and ADR-02 (escrow stock conservation C = G + sum(D) + H + S + X + T, caps, per-customer limit, one unresolved guard, permit consumption).
+-- Enforces ADR-01/02: owner+epoch fencing, millisecond cutoff precision, aggregated basket demand
+-- across repeated offers and shared stock sources, campaign + performance customer ceilings,
+-- one unresolved guard, permit binding, idempotency, and atomic transactional outbox write.
 -- KEYS[1]:  meta hash           {perf:P:lane:L}:meta
 -- KEYS[2]:  general stock       {perf:P:lane:L}:stock:general
 -- KEYS[3]:  dedicated stock     {perf:P:lane:L}:stock:dedicated
@@ -11,49 +12,80 @@
 -- KEYS[8]:  permit bindings     {perf:P:lane:L}:permits
 -- KEYS[9]:  idempotency store   {perf:P:lane:L}:idem
 -- KEYS[10]: reservations hash   {perf:P:lane:L}:reservations
--- KEYS[11]: pending handoff     {perf:P:lane:L}:pending
--- ARGV[1]: expectedEpoch, ARGV[2]: nowEpochSec (t), ARGV[3]: leaseNotAfterSec,
--- ARGV[4]: salesStartsAtSec, ARGV[5]: salesEndsAtSec, ARGV[6]: lastSellableAtSec,
--- ARGV[7]: checkInClosesAtSec (K), ARGV[8]: checkoutDurationSec (D),
--- ARGV[9]: authLeaseExpSec, ARGV[10]: requiresPermit ("1"/"0"), ARGV[11]: permitBindingKey, ARGV[12]: permitExpSec,
--- ARGV[13]: customerId, ARGV[14]: campaignId, ARGV[15]: customerLimit,
--- ARGV[16]: idemKey, ARGV[17]: fingerprint, ARGV[18]: reservationId, ARGV[19]: operationId, ARGV[20]: payloadHash,
--- ARGV[21..N]: quads of (offerId, categoryId, sourceType[GENERAL|DEDICATED], quantity)
+-- KEYS[11]: res_detail hash     {perf:P:lane:L}:res_detail
+-- KEYS[12]: outbox hash         {perf:P:lane:L}:outbox
+-- KEYS[13]: seq_res hash        {perf:P:lane:L}:seq_res
+-- KEYS[14]: policies hash       {perf:P:lane:L}:policies
+-- ARGV[1]:  expectedEpoch
+-- ARGV[2]:  expectedOwner
+-- ARGV[3]:  nowMs (t)
+-- ARGV[4]:  leaseNotAfterMs
+-- ARGV[5]:  salesStartsAtMs
+-- ARGV[6]:  salesEndsAtMs
+-- ARGV[7]:  lastSellableAtMs
+-- ARGV[8]:  checkInClosesAtMs (K)
+-- ARGV[9]:  checkoutDurationMs (D)
+-- ARGV[10]: authLeaseExpMs
+-- ARGV[11]: requiresPermit ("1"/"0")
+-- ARGV[12]: permitBindingKey
+-- ARGV[13]: permitExpMs
+-- ARGV[14]: customerId
+-- ARGV[15]: campaignId
+-- ARGV[16]: campaignCustomerLimit
+-- ARGV[17]: performanceCustomerLimit
+-- ARGV[18]: idemKey
+-- ARGV[19]: fingerprint
+-- ARGV[20]: reservationId
+-- ARGV[21]: operationId
+-- ARGV[22]: payloadHash
+-- ARGV[23]: resDetailTemplateJson
+-- ARGV[24..N]: quintuples of (offerId, categoryId, sourceType[GENERAL|DEDICATED], quantity, offerVersion)
 
 local expectedEpoch = tonumber(ARGV[1])
-local nowSec = tonumber(ARGV[2])
-local leaseNotAfter = tonumber(ARGV[3])
-local salesStart = tonumber(ARGV[4])
-local salesEnd = tonumber(ARGV[5])
-local lastSellable = tonumber(ARGV[6])
-local checkInCloses = tonumber(ARGV[7])
-local checkoutDur = tonumber(ARGV[8])
-local authLeaseExp = tonumber(ARGV[9])
-local requiresPermit = ARGV[10] == "1"
-local permitKey = ARGV[11]
-local permitExp = tonumber(ARGV[12])
-local customerId = ARGV[13]
-local campaignId = ARGV[14]
-local customerLimit = tonumber(ARGV[15])
-local idemKey = ARGV[16]
-local fingerprint = ARGV[17]
-local reservationId = ARGV[18]
-local opId = ARGV[19]
-local payloadHash = ARGV[20]
+local expectedOwner = ARGV[2]
+local nowMs = tonumber(ARGV[3])
+local leaseNotAfterMs = tonumber(ARGV[4])
+local salesStartMs = tonumber(ARGV[5])
+local salesEndMs = tonumber(ARGV[6])
+local lastSellableMs = tonumber(ARGV[7])
+local checkInClosesMs = tonumber(ARGV[8])
+local checkoutDurMs = tonumber(ARGV[9])
+local authLeaseExpMs = tonumber(ARGV[10])
+local requiresPermit = ARGV[11] == "1"
+local permitKey = ARGV[12]
+local permitExpMs = tonumber(ARGV[13])
+local customerId = ARGV[14]
+local campaignId = ARGV[15]
+local campaignLimit = tonumber(ARGV[16])
+local perfLimit = tonumber(ARGV[17])
+local idemKey = ARGV[18]
+local fingerprint = ARGV[19]
+local reservationId = ARGV[20]
+local opId = ARGV[21]
+local payloadHash = ARGV[22]
+local resDetailTemplateJson = ARGV[23]
 
--- 1. Pre-validate all arguments before any state access/mutation
-if not expectedEpoch or not nowSec or not leaseNotAfter or not salesStart or not salesEnd
-   or not lastSellable or not checkInCloses or not checkoutDur or not authLeaseExp or not customerLimit then
+-- 1. Pre-validate all scalar and item arguments before any state read/write
+if not expectedEpoch or expectedEpoch < 1 or not expectedOwner or expectedOwner == ""
+   or not nowMs or not leaseNotAfterMs or not salesStartMs or not salesEndMs
+   or not lastSellableMs or not checkInClosesMs or not checkoutDurMs or checkoutDurMs <= 0
+   or not authLeaseExpMs or not campaignLimit or campaignLimit <= 0
+   or not perfLimit or perfLimit <= 0
+   or not customerId or customerId == "" or not campaignId or campaignId == ""
+   or not idemKey or idemKey == "" or not fingerprint or fingerprint == ""
+   or not reservationId or reservationId == "" or not opId or opId == ""
+   or not resDetailTemplateJson or resDetailTemplateJson == "" then
   return {"ERR", "INVALID_ARGUMENTS"}
 end
-if (#ARGV - 20) < 4 or ((#ARGV - 20) % 4) ~= 0 then
+if (#ARGV - 23) < 5 or ((#ARGV - 23) % 5) ~= 0 then
   return {"ERR", "INVALID_ITEMS"}
 end
 
--- 2. Check lane active & epoch fencing
+-- 2. Check lane ACTIVE, exact epoch, and exact owner incarnation
 local status = redis.call("HGET", KEYS[1], "status")
 local currentEpoch = tonumber(redis.call("HGET", KEYS[1], "epoch") or "0")
-if status ~= "ACTIVE" or currentEpoch ~= expectedEpoch then
+local currentOwner = redis.call("HGET", KEYS[1], "owner") or ""
+if status ~= "ACTIVE" or currentEpoch ~= expectedEpoch or currentOwner ~= expectedOwner then
   return {"ERR", "LANE_FENCED_OR_STALE_EPOCH"}
 end
 
@@ -66,25 +98,29 @@ if existingIdem then
   if storedFp ~= fingerprint then
     return {"ERR", "IDEMPOTENCY_CONFLICT"}
   end
-  return {"OK", "REPLAY", storedPayload}
+  local sep2 = string.find(storedPayload, "|", 1, true)
+  local existingResId = string.sub(storedPayload, 1, sep2 - 1)
+  local existingDetail = redis.call("HGET", KEYS[11], existingResId) or ""
+  local curAcked = redis.call("HGET", KEYS[1], "ackedSeq") or "0"
+  return {"OK", "REPLAY", storedPayload, existingDetail, curAcked}
 end
 
--- 4. Cutoff validation at logical acceptance time t (ADR-01 + COR-004)
-if nowSec < salesStart then
+-- 4. Cutoff validation at logical acceptance time t (ADR-01 + COR-004, millisecond precision)
+if nowMs < salesStartMs then
   return {"ERR", "SALES_WINDOW_CLOSED"}
 end
-local effectiveCutoff = math.min(salesEnd, lastSellable, authLeaseExp, leaseNotAfter)
+local effectiveCutoffMs = math.min(salesEndMs, lastSellableMs, authLeaseExpMs, leaseNotAfterMs)
 if requiresPermit then
-  if not permitExp then
+  if not permitExpMs then
     return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
   end
-  effectiveCutoff = math.min(effectiveCutoff, permitExp)
+  effectiveCutoffMs = math.min(effectiveCutoffMs, permitExpMs)
 end
-if nowSec >= effectiveCutoff then
+if nowMs >= effectiveCutoffMs then
   return {"ERR", "SALES_WINDOW_CLOSED"}
 end
-local checkoutDeadline = nowSec + checkoutDur
-if checkoutDeadline > checkInCloses then
+local checkoutDeadlineMs = nowMs + checkoutDurMs
+if checkoutDeadlineMs > checkInClosesMs then
   return {"ERR", "CHECKOUT_EXCEEDS_CHECKIN_CLOSE"}
 end
 
@@ -102,61 +138,121 @@ if requiresPermit then
   end
 end
 
--- 7. Multi-category all-or-none validation (ZERO mutations yet!)
+-- 7. Aggregate basket demand across repeated offers and shared sources BEFORE any validation/mutation!
 local totalQty = 0
-local items = {}
-for i = 21, #ARGV, 4 do
+local generalDemand = {}
+local dedicatedDemand = {}
+local quotaDemand = {}
+local heldDemand = {}
+local offerVersionReq = {}
+local offerOrder = {}
+local catOrder = {}
+
+for i = 24, #ARGV, 5 do
   local offerId = ARGV[i]
   local catId = ARGV[i + 1]
   local srcType = ARGV[i + 2]
   local qty = tonumber(ARGV[i + 3])
-  if not qty or qty <= 0 then
+  local reqOfferVer = tonumber(ARGV[i + 4])
+  if not offerId or offerId == "" or not catId or catId == ""
+     or not qty or qty <= 0 or math.floor(qty) ~= qty
+     or not reqOfferVer or reqOfferVer < 1 then
     return {"ERR", "INVALID_QUANTITY"}
   end
   totalQty = totalQty + qty
-  local available = 0
+  if heldDemand[catId] == nil then
+    heldDemand[catId] = 0
+    table.insert(catOrder, catId)
+  end
+  heldDemand[catId] = heldDemand[catId] + qty
+
   if srcType == "GENERAL" then
-    available = tonumber(redis.call("HGET", KEYS[2], catId) or "0")
+    generalDemand[catId] = (generalDemand[catId] or 0) + qty
   elseif srcType == "DEDICATED" then
-    available = tonumber(redis.call("HGET", KEYS[3], offerId) or "0")
+    dedicatedDemand[offerId] = (dedicatedDemand[offerId] or 0) + qty
   else
     return {"ERR", "INVALID_SOURCE_TYPE"}
   end
-  if available < qty then
-    return {"ERR", "INSUFFICIENT_STOCK"}
+
+  if quotaDemand[offerId] == nil then
+    quotaDemand[offerId] = 0
+    offerVersionReq[offerId] = reqOfferVer
+    table.insert(offerOrder, offerId)
+  elseif offerVersionReq[offerId] ~= reqOfferVer then
+    return {"ERR", "STALE_OFFER_VERSION"}
+  end
+  quotaDemand[offerId] = quotaDemand[offerId] + qty
+end
+
+-- 8. Validate authoritative Redis policy state + ALL aggregated stock, quota, and customer ceilings (ZERO writes have occurred!)
+for _, offerId in ipairs(offerOrder) do
+  local rawPolicy = redis.call("HGET", KEYS[14], offerId)
+  if not rawPolicy or rawPolicy == "" then
+    return {"ERR", "STALE_OFFER_VERSION"}
+  end
+  local pol = cjson.decode(rawPolicy)
+  if not pol or pol["active"] ~= true or tonumber(pol["offerVersion"]) ~= offerVersionReq[offerId]
+     or pol["campaignId"] ~= campaignId then
+    return {"ERR", "STALE_OFFER_VERSION"}
+  end
+end
+for _, catId in ipairs(catOrder) do
+  local needGen = generalDemand[catId]
+  if needGen and needGen > 0 then
+    local availGen = tonumber(redis.call("HGET", KEYS[2], catId) or "0")
+    if availGen < needGen then
+      return {"ERR", "INSUFFICIENT_STOCK"}
+    end
+  end
+end
+
+for _, offerId in ipairs(offerOrder) do
+  local needDed = dedicatedDemand[offerId]
+  if needDed and needDed > 0 then
+    local availDed = tonumber(redis.call("HGET", KEYS[3], offerId) or "0")
+    if availDed < needDed then
+      return {"ERR", "INSUFFICIENT_STOCK"}
+    end
   end
   local remQuotaRaw = redis.call("HGET", KEYS[5], offerId)
   if remQuotaRaw and remQuotaRaw ~= "UNBOUNDED" then
     local remQuota = tonumber(remQuotaRaw)
-    if not remQuota or remQuota < qty then
+    if not remQuota or remQuota < quotaDemand[offerId] then
       return {"ERR", "OFFER_CAP_EXCEEDED"}
     end
   end
-  table.insert(items, {offerId, catId, srcType, qty})
 end
 
-local allowanceKey = campaignId .. ":" .. customerId
-local usedAllowance = tonumber(redis.call("HGET", KEYS[6], allowanceKey) or "0")
-if (usedAllowance + totalQty) > customerLimit then
+local campAllowanceKey = campaignId .. ":" .. customerId
+local perfAllowanceKey = "PERF:" .. customerId
+local usedCamp = tonumber(redis.call("HGET", KEYS[6], campAllowanceKey) or "0")
+local usedPerf = tonumber(redis.call("HGET", KEYS[6], perfAllowanceKey) or "0")
+if (usedCamp + totalQty) > campaignLimit or (usedPerf + totalQty) > perfLimit then
   return {"ERR", "CUSTOMER_LIMIT_EXCEEDED"}
 end
 
--- 8. All checks passed -> apply atomic conserved mutations
-for _, it in ipairs(items) do
-  local offerId, catId, srcType, qty = it[1], it[2], it[3], it[4]
-  if srcType == "GENERAL" then
-    redis.call("HINCRBY", KEYS[2], catId, -qty)
-  else
-    redis.call("HINCRBY", KEYS[3], offerId, -qty)
+-- 9. All checks passed -> apply atomic conserved mutations + full transactional outbox record!
+for _, catId in ipairs(catOrder) do
+  local needGen = generalDemand[catId]
+  if needGen and needGen > 0 then
+    redis.call("HINCRBY", KEYS[2], catId, -needGen)
   end
-  redis.call("HINCRBY", KEYS[4], catId, qty)
+  redis.call("HINCRBY", KEYS[4], catId, heldDemand[catId])
+end
+
+for _, offerId in ipairs(offerOrder) do
+  local needDed = dedicatedDemand[offerId]
+  if needDed and needDed > 0 then
+    redis.call("HINCRBY", KEYS[3], offerId, -needDed)
+  end
   local remQuotaRaw = redis.call("HGET", KEYS[5], offerId)
   if remQuotaRaw and remQuotaRaw ~= "UNBOUNDED" then
-    redis.call("HINCRBY", KEYS[5], offerId, -qty)
+    redis.call("HINCRBY", KEYS[5], offerId, -quotaDemand[offerId])
   end
 end
 
-redis.call("HINCRBY", KEYS[6], allowanceKey, totalQty)
+redis.call("HINCRBY", KEYS[6], campAllowanceKey, totalQty)
+redis.call("HINCRBY", KEYS[6], perfAllowanceKey, totalQty)
 redis.call("HSET", KEYS[7], customerId, reservationId)
 if requiresPermit then
   redis.call("HSET", KEYS[8], permitKey, "CONSUMED:" .. reservationId)
@@ -170,13 +266,33 @@ redis.call("HSET", KEYS[1],
   "seq", tostring(seq),
   "priorHash", priorHash,
   "endHash", endHash,
-  "updatedAt", tostring(nowSec))
+  "updatedAt", tostring(nowMs))
 
-local resPayload = reservationId .. "|" .. tostring(currentEpoch) .. "|" .. tostring(seq) .. "|" .. tostring(nowSec) .. "|" .. tostring(checkoutDeadline) .. "|PROVISIONAL"
+local snap = cjson.decode(resDetailTemplateJson)
+snap["epoch"] = currentEpoch
+snap["sequence"] = seq
+snap["status"] = "PROVISIONAL"
+local detailJson = cjson.encode(snap)
+
+local resPayload = reservationId .. "|" .. tostring(currentEpoch) .. "|" .. tostring(seq) .. "|" .. tostring(nowMs) .. "|" .. tostring(checkoutDeadlineMs) .. "|PROVISIONAL"
 redis.call("HSET", KEYS[10], reservationId, resPayload)
+redis.call("HSET", KEYS[11], reservationId, detailJson)
 redis.call("HSET", KEYS[9], idemKey, fingerprint .. "|" .. resPayload)
+redis.call("HSET", KEYS[13], tostring(seq), reservationId)
 
-local pendingRec = tostring(currentEpoch) .. "|" .. tostring(seq) .. "|RESERVE|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec) .. "|" .. reservationId
-redis.call("RPUSH", KEYS[11], pendingRec)
+local outboxJson = cjson.encode({
+  epoch = currentEpoch,
+  sequence = seq,
+  ownerInstanceId = expectedOwner,
+  operationId = opId,
+  mutationType = "RESERVE",
+  payloadHash = payloadHash,
+  priorHash = priorHash,
+  endHash = endHash,
+  logicalTimeMillis = nowMs,
+  reservationId = reservationId,
+  detailJson = detailJson
+})
+redis.call("HSET", KEYS[12], tostring(seq), outboxJson)
 
-return {"OK", "RESERVED", reservationId, tostring(currentEpoch), tostring(seq), tostring(nowSec), tostring(checkoutDeadline), priorHash, endHash}
+return {"OK", "RESERVED", reservationId, tostring(currentEpoch), tostring(seq), tostring(nowMs), tostring(checkoutDeadlineMs), priorHash, endHash, detailJson}

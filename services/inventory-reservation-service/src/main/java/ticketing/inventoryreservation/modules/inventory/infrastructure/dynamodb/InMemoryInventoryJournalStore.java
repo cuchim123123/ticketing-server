@@ -1,18 +1,26 @@
 package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import ticketing.inventoryreservation.modules.inventory.application.models.JournalApplyOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.EscrowTransfer;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
@@ -20,90 +28,113 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Lane
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationRecord;
-import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationType;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.ReservationSnapshot;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.SealMarker;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.MutationChainVerifier;
 
 /**
- * In-memory DynamoDB-semantics journal, epoch control plane, outbox, and poison staging store.
- * Enforces ADR-01 conditional epoch fencing, contiguous sequence/hash verification, SEAL closure,
- * and durable poison staging prior to SQS deletion.
+ * In-memory DynamoDB-semantics journal, transactional batch applier, poison staging, and
+ * deterministic outbox store for {@code @Profile("test")} execution (per-lane locks, zero global
+ * JVM synchronization).
  */
 public final class InMemoryInventoryJournalStore implements InventoryJournalStorePort {
-  private final Map<LaneKey, LaneLease> leases = new ConcurrentHashMap<>();
+  private final MutationChainVerifier chainVerifier;
+  private final DynamoDbJournalItemCodec codec;
+  private final InMemoryLeaseTable leaseTable = new InMemoryLeaseTable();
+
+  private final Map<LaneKey, ReentrantLock> laneLocks = new ConcurrentHashMap<>();
   private final Map<String, JournalCheckpoint> checkpoints = new ConcurrentHashMap<>();
   private final Map<String, List<MutationBatch>> journalByLaneEpoch = new ConcurrentHashMap<>();
+  private final Map<String, Map<Long, MutationRecord>> recordsByLaneEpochSeq =
+      new ConcurrentHashMap<>();
   private final Map<LaneKey, LaneStateSnapshot> certifiedSnapshots = new ConcurrentHashMap<>();
   private final Map<UUID, ReservationSnapshot> reservations = new ConcurrentHashMap<>();
   private final Map<String, ReservationSnapshot> operations = new ConcurrentHashMap<>();
   private final Map<LaneKey, List<PoisonRecord>> poisonStaging = new ConcurrentHashMap<>();
-  private final List<OutboxEventRecord> outbox = new ArrayList<>();
-  private final Set<String> appliedBatchKeys = ConcurrentHashMap.newKeySet();
+  private final Map<UUID, OutboxEventRecord> outboxById = new ConcurrentHashMap<>();
+  private final Set<UUID> publishedOutboxIds = ConcurrentHashMap.newKeySet();
   private final Map<UUID, EscrowTransfer> transfers = new ConcurrentHashMap<>();
 
+  private final AtomicReference<String> failNextBeforeCommitReason = new AtomicReference<>();
+  private final AtomicReference<String> failNextAfterCommitReason = new AtomicReference<>();
+  private final AtomicLong transactionCount = new AtomicLong();
+  private final AtomicLong totalAppliedRecords = new AtomicLong();
+
+  public InMemoryInventoryJournalStore(HashPort hashPort, ObjectMapper objectMapper) {
+    this.chainVerifier = new MutationChainVerifier(Objects.requireNonNull(hashPort, "hashPort"));
+    this.codec = new DynamoDbJournalItemCodec(Objects.requireNonNull(objectMapper, "objectMapper"));
+  }
+
+  public void injectFailNextTransactionBeforeCommit(String reason) {
+    failNextBeforeCommitReason.set(reason == null ? "INJECTED_PRE_COMMIT" : reason);
+  }
+
+  public void injectFailNextTransactionAfterCommit(String reason) {
+    failNextAfterCommitReason.set(reason == null ? "INJECTED_POST_COMMIT" : reason);
+  }
+
+  public void forceReplaceLease(LaneLease replacement) {
+    leaseTable.forceReplaceLease(replacement);
+  }
+
+  public long transactionCount() {
+    return transactionCount.get();
+  }
+
+  public long totalAppliedRecordCount() {
+    return totalAppliedRecords.get();
+  }
+
   @Override
-  public synchronized LaneLease acquireOrGetActiveLease(
+  public LaneLease acquireInitialLease(
       LaneKey laneKey, String ownerInstanceId, Instant now, int leaseSeconds) {
-    LaneLease current = leases.get(laneKey);
-    if (current != null && current.isValidAt(now)) {
-      return current;
-    }
-    long nextEpoch = current == null ? 1L : current.epoch() + 1L;
-    LaneLease fresh =
-        new LaneLease(
-            laneKey,
-            nextEpoch,
-            ownerInstanceId,
-            LaneLifecycleState.ACTIVE,
-            now.plusSeconds(leaseSeconds));
-    leases.put(laneKey, fresh);
-    return fresh;
+    return leaseTable.acquireInitialLease(laneKey, ownerInstanceId, now, leaseSeconds);
   }
 
   @Override
-  public Optional<LaneLease> findLease(LaneKey laneKey) {
-    return Optional.ofNullable(leases.get(laneKey));
+  public Optional<LaneLease> findLeaseFresh(LaneKey laneKey) {
+    return leaseTable.findLeaseFresh(laneKey);
   }
 
   @Override
-  public synchronized boolean transitionLaneState(
+  public Optional<LaneLease> renewOwnedLease(
+      LaneLease currentLease, Instant now, int leaseSeconds) {
+    return leaseTable.renewOwnedLease(currentLease, now, leaseSeconds);
+  }
+
+  @Override
+  public boolean transitionLaneState(
       LaneKey laneKey,
       long expectedEpoch,
+      long expectedVersion,
       LaneLifecycleState expectedCurrentState,
       LaneLifecycleState nextState,
       Instant now) {
-    LaneLease cur = leases.get(laneKey);
-    if (cur == null || cur.epoch() != expectedEpoch || cur.state() != expectedCurrentState) {
-      return false;
-    }
-    leases.put(
-        laneKey,
-        new LaneLease(
-            cur.laneKey(), cur.epoch(), cur.ownerInstanceId(), nextState, cur.leaseNotAfter()));
-    return true;
+    return leaseTable.transitionLaneState(
+        laneKey, expectedEpoch, expectedVersion, expectedCurrentState, nextState);
   }
 
   @Override
-  public synchronized LaneLease activateNewEpochLease(
-      LaneKey laneKey, long oldEpoch, String newOwnerInstanceId, Instant now, int leaseSeconds) {
-    LaneLease cur = leases.get(laneKey);
-    if (cur == null || cur.epoch() != oldEpoch) {
-      throw new IllegalStateException("Conditional epoch transition failed for " + laneKey);
-    }
-    LaneLease next =
-        new LaneLease(
-            laneKey,
-            oldEpoch + 1L,
-            newOwnerInstanceId,
-            LaneLifecycleState.ACTIVE,
-            now.plusSeconds(leaseSeconds));
-    leases.put(laneKey, next);
-    return next;
+  public LaneLease activateNewEpochLease(
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      Instant now,
+      int leaseSeconds) {
+    return leaseTable.activateNewEpochLease(
+        laneKey, oldEpoch, expectedVersion, newOwnerInstanceId, now, leaseSeconds);
   }
 
   @Override
   public void saveCertifiedSnapshot(LaneStateSnapshot snapshot) {
-    certifiedSnapshots.put(snapshot.laneKey(), snapshot);
+    ReentrantLock lock = lockFor(snapshot.laneKey());
+    lock.lock();
+    try {
+      certifiedSnapshots.put(snapshot.laneKey(), snapshot);
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
@@ -112,127 +143,170 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   }
 
   @Override
-  public synchronized JournalCheckpoint getOrInitCheckpoint(
-      LaneKey laneKey, long epoch, Instant now) {
-    String key = laneEpochKey(laneKey, epoch);
-    return checkpoints.computeIfAbsent(
-        key, k -> new JournalCheckpoint(laneKey, epoch, 0L, "GENESIS", false, null, now));
+  public JournalCheckpoint getOrInitCheckpoint(LaneKey laneKey, long epoch, Instant now) {
+    ReentrantLock lock = lockFor(laneKey);
+    lock.lock();
+    try {
+      return checkpoints.computeIfAbsent(
+          laneEpochKey(laneKey, epoch),
+          k -> new JournalCheckpoint(laneKey, epoch, 0L, "GENESIS", false, null, now));
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
-  public synchronized String applyOrderedBatch(
-      MutationBatch batch, LaneStateSnapshot latestSnapshotIfAvailable, Instant now) {
-    String key = laneEpochKey(batch.laneKey(), batch.epoch());
-    JournalCheckpoint cp = getOrInitCheckpoint(batch.laneKey(), batch.epoch(), now);
+  public JournalApplyOutcome applyOrderedBatch(MutationBatch batch, Instant now) {
+    if (!chainVerifier.isBatchIntegrityValid(batch)) {
+      return JournalApplyOutcome.CORRUPT_BATCH;
+    }
+    ReentrantLock lock = lockFor(batch.laneKey());
+    lock.lock();
+    try {
+      String key = laneEpochKey(batch.laneKey(), batch.epoch());
+      JournalCheckpoint cp =
+          checkpoints.computeIfAbsent(
+              key,
+              k ->
+                  new JournalCheckpoint(
+                      batch.laneKey(), batch.epoch(), 0L, "GENESIS", false, null, now));
 
-    String batchDedupeKey =
-        key + ":" + batch.fromSeq() + "-" + batch.toSeq() + ":" + batch.endHash();
-    if (appliedBatchKeys.contains(batchDedupeKey) || batch.toSeq() <= cp.lastAppliedSeq()) {
-      return "DUPLICATE";
-    }
-    // ADR-01: Any unseen batch from an already-sealed old epoch MUST be rejected!
-    if (cp.sealed()) {
-      return "STALE_POST_SEAL_REJECTED";
-    }
-    if (batch.fromSeq() != cp.lastAppliedSeq() + 1L) {
-      return "GAP_DETECTED";
-    }
-    if (!cp.lastAppliedHash().equals(batch.priorHash())) {
-      return "HASH_MISMATCH";
-    }
-
-    appliedBatchKeys.add(batchDedupeKey);
-    journalByLaneEpoch.computeIfAbsent(key, k -> new ArrayList<>()).add(batch);
-    checkpoints.put(
-        key,
-        new JournalCheckpoint(
-            batch.laneKey(), batch.epoch(), batch.toSeq(), batch.endHash(), false, null, now));
-
-    if (latestSnapshotIfAvailable != null) {
-      certifiedSnapshots.put(batch.laneKey(), latestSnapshotIfAvailable);
-      for (ReservationSnapshot res : latestSnapshotIfAvailable.reservations().values()) {
-        reservations.put(res.reservationId(), res);
-        operations.put(res.operationId(), res);
+      if (batch.toSeq() <= cp.lastAppliedSeq()) {
+        return verifyAlreadyAppliedPayload(key, batch);
       }
-    }
-
-    // Emit integration outbox ONLY after durable journal persistence (never from provisional
-    // Redis!)
-    for (MutationRecord rec : batch.records()) {
-      if (rec.mutationType() == MutationType.RESERVE && rec.reservationId() != null) {
-        outbox.add(
-            new OutboxEventRecord(
-                UUID.randomUUID(),
-                "ticketing.inventory.events.v1",
-                batch.laneKey().fifoGroupId(),
-                "ReservationAccepted",
-                rec.reservationId(),
-                rec.epoch(),
-                rec.sequence(),
-                rec.detailJson(),
-                now));
-      } else if (rec.mutationType() == MutationType.COMMIT && rec.reservationId() != null) {
-        outbox.add(
-            new OutboxEventRecord(
-                UUID.randomUUID(),
-                "ticketing.inventory.events.v1",
-                batch.laneKey().fifoGroupId(),
-                "ReservationCommitted",
-                rec.reservationId(),
-                rec.epoch(),
-                rec.sequence(),
-                rec.detailJson(),
-                now));
-      } else if (rec.mutationType() == MutationType.RELEASE && rec.reservationId() != null) {
-        outbox.add(
-            new OutboxEventRecord(
-                UUID.randomUUID(),
-                "ticketing.inventory.events.v1",
-                batch.laneKey().fifoGroupId(),
-                "ReservationReleased",
-                rec.reservationId(),
-                rec.epoch(),
-                rec.sequence(),
-                rec.detailJson(),
-                now));
+      MutationBatch effectiveBatch = batch;
+      if (batch.fromSeq() <= cp.lastAppliedSeq()) {
+        if (cp.sealed()) {
+          return JournalApplyOutcome.STALE_POST_SEAL_REJECTED;
+        }
+        effectiveBatch =
+            chainVerifier.extractVerifiedUncommittedSuffix(
+                batch,
+                recordsByLaneEpochSeq.getOrDefault(key, Map.of()),
+                cp.lastAppliedSeq(),
+                cp.lastAppliedHash());
+        if (effectiveBatch == null) {
+          return JournalApplyOutcome.CONFLICTING_DUPLICATE;
+        }
+      } else {
+        if (cp.sealed()) {
+          return JournalApplyOutcome.STALE_POST_SEAL_REJECTED;
+        }
+        if (batch.fromSeq() != cp.lastAppliedSeq() + 1L) {
+          return JournalApplyOutcome.GAP_DETECTED;
+        }
+        if (!cp.lastAppliedHash().equals(batch.priorHash())) {
+          return JournalApplyOutcome.HASH_MISMATCH;
+        }
       }
+
+      Map<UUID, ReservationSnapshot> resUpdates = new LinkedHashMap<>();
+      Map<String, ReservationSnapshot> opUpdates = new LinkedHashMap<>();
+      List<OutboxEventRecord> outboxUpdates =
+          InMemoryJournalEffectStager.stageEffects(
+              effectiveBatch, codec, resUpdates, opUpdates, now);
+
+      String preCommitFailure = failNextBeforeCommitReason.getAndSet(null);
+      if (preCommitFailure != null) {
+        throw new IllegalStateException(preCommitFailure);
+      }
+
+      journalByLaneEpoch.computeIfAbsent(key, k -> new ArrayList<>()).add(effectiveBatch);
+      Map<Long, MutationRecord> seqMap =
+          recordsByLaneEpochSeq.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
+      for (MutationRecord r : effectiveBatch.records()) {
+        seqMap.put(r.sequence(), r);
+      }
+      checkpoints.put(
+          key,
+          new JournalCheckpoint(
+              effectiveBatch.laneKey(),
+              effectiveBatch.epoch(),
+              effectiveBatch.toSeq(),
+              effectiveBatch.endHash(),
+              false,
+              null,
+              now));
+      reservations.putAll(resUpdates);
+      operations.putAll(opUpdates);
+      for (OutboxEventRecord ev : outboxUpdates) {
+        outboxById.putIfAbsent(ev.eventId(), ev);
+      }
+      transactionCount.incrementAndGet();
+      totalAppliedRecords.addAndGet(effectiveBatch.records().size());
+
+      String postCommitFailure = failNextAfterCommitReason.getAndSet(null);
+      if (postCommitFailure != null) {
+        throw new IllegalStateException(postCommitFailure);
+      }
+      return JournalApplyOutcome.APPLIED;
+    } finally {
+      lock.unlock();
     }
-    return "APPLIED";
   }
 
   @Override
-  public synchronized JournalCheckpoint applySeal(SealMarker seal, Instant now) {
-    String key = laneEpochKey(seal.laneKey(), seal.oldEpoch());
-    JournalCheckpoint cp = getOrInitCheckpoint(seal.laneKey(), seal.oldEpoch(), now);
-    if (cp.sealed()) {
-      return cp;
+  public JournalCheckpoint applySeal(SealMarker seal, Instant now) {
+    ReentrantLock lock = lockFor(seal.laneKey());
+    lock.lock();
+    try {
+      String key = laneEpochKey(seal.laneKey(), seal.oldEpoch());
+      JournalCheckpoint cp =
+          checkpoints.computeIfAbsent(
+              key,
+              k ->
+                  new JournalCheckpoint(
+                      seal.laneKey(), seal.oldEpoch(), 0L, "GENESIS", false, null, now));
+      if (cp.sealed()) {
+        return cp;
+      }
+      JournalCheckpoint sealed =
+          new JournalCheckpoint(
+              cp.laneKey(),
+              cp.epoch(),
+              cp.lastAppliedSeq(),
+              cp.lastAppliedHash(),
+              true,
+              cp.lastAppliedSeq(),
+              now);
+      checkpoints.put(key, sealed);
+      return sealed;
+    } finally {
+      lock.unlock();
     }
-    JournalCheckpoint sealed =
-        new JournalCheckpoint(
-            cp.laneKey(),
-            cp.epoch(),
-            cp.lastAppliedSeq(),
-            cp.lastAppliedHash(),
-            true,
-            cp.lastAppliedSeq(),
-            now);
-    checkpoints.put(key, sealed);
-    return sealed;
   }
 
   @Override
-  public synchronized void stagePoisonMessage(PoisonRecord poison) {
-    poisonStaging.computeIfAbsent(poison.laneKey(), k -> new ArrayList<>()).add(poison);
+  public void stagePoisonMessage(PoisonRecord poison) {
+    ReentrantLock lock = lockFor(poison.laneKey());
+    lock.lock();
+    try {
+      poisonStaging.computeIfAbsent(poison.laneKey(), k -> new ArrayList<>()).add(poison);
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
-  public synchronized List<PoisonRecord> listPoisonMessages(LaneKey laneKey) {
-    return List.copyOf(poisonStaging.getOrDefault(laneKey, List.of()));
+  public List<PoisonRecord> listPoisonMessages(LaneKey laneKey) {
+    ReentrantLock lock = lockFor(laneKey);
+    lock.lock();
+    try {
+      return List.copyOf(poisonStaging.getOrDefault(laneKey, List.of()));
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
-  public synchronized List<MutationBatch> listJournalBatches(LaneKey laneKey, long epoch) {
-    return List.copyOf(journalByLaneEpoch.getOrDefault(laneEpochKey(laneKey, epoch), List.of()));
+  public List<MutationBatch> listJournalBatches(LaneKey laneKey, long epoch) {
+    ReentrantLock lock = lockFor(laneKey);
+    lock.lock();
+    try {
+      return List.copyOf(journalByLaneEpoch.getOrDefault(laneEpochKey(laneKey, epoch), List.of()));
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
@@ -254,8 +328,28 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   }
 
   @Override
-  public synchronized List<OutboxEventRecord> listOutboxEvents() {
-    return List.copyOf(outbox);
+  public List<OutboxEventRecord> listOutboxEvents() {
+    return outboxById.values().stream()
+        .sorted(
+            Comparator.comparing(OutboxEventRecord::occurredAt)
+                .thenComparingLong(OutboxEventRecord::sequence))
+        .toList();
+  }
+
+  @Override
+  public List<OutboxEventRecord> listUnpublishedOutboxEvents(int limit) {
+    return outboxById.values().stream()
+        .filter(ev -> !publishedOutboxIds.contains(ev.eventId()))
+        .sorted(
+            Comparator.comparing(OutboxEventRecord::occurredAt)
+                .thenComparingLong(OutboxEventRecord::sequence))
+        .limit(limit)
+        .toList();
+  }
+
+  @Override
+  public void markOutboxPublished(OutboxEventRecord record) {
+    publishedOutboxIds.add(record.eventId());
   }
 
   @Override
@@ -266,6 +360,44 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   @Override
   public Optional<EscrowTransfer> findTransfer(UUID transferId) {
     return Optional.ofNullable(transfers.get(transferId));
+  }
+
+  public void replaceJournalBatchesForTest(
+      LaneKey laneKey, long epoch, List<MutationBatch> replacement) {
+    ReentrantLock lock = lockFor(laneKey);
+    lock.lock();
+    try {
+      String key = laneEpochKey(laneKey, epoch);
+      journalByLaneEpoch.put(key, new ArrayList<>(replacement));
+      Map<Long, MutationRecord> seqMap = new ConcurrentHashMap<>();
+      for (MutationBatch b : replacement) {
+        for (MutationRecord r : b.records()) {
+          seqMap.put(r.sequence(), r);
+        }
+      }
+      recordsByLaneEpochSeq.put(key, seqMap);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private JournalApplyOutcome verifyAlreadyAppliedPayload(String key, MutationBatch incoming) {
+    Map<Long, MutationRecord> stored = recordsByLaneEpochSeq.getOrDefault(key, Map.of());
+    for (MutationRecord rec : incoming.records()) {
+      MutationRecord existing = stored.get(rec.sequence());
+      if (existing == null
+          || !existing.payloadHash().equals(rec.payloadHash())
+          || !existing.endHash().equals(rec.endHash())
+          || !existing.priorHash().equals(rec.priorHash())
+          || existing.mutationType() != rec.mutationType()) {
+        return JournalApplyOutcome.CONFLICTING_DUPLICATE;
+      }
+    }
+    return JournalApplyOutcome.DUPLICATE;
+  }
+
+  private ReentrantLock lockFor(LaneKey laneKey) {
+    return laneLocks.computeIfAbsent(laneKey, k -> new ReentrantLock());
   }
 
   private static String laneEpochKey(LaneKey key, long epoch) {

@@ -1,69 +1,78 @@
--- Initialize lane capacity atomically within one hash slot {perf:<performanceId>:lane:<laneId>}.
--- KEYS[1]: lane meta hash         {perf:P:lane:L}:meta
--- KEYS[2]: general stock hash     {perf:P:lane:L}:stock:general
--- KEYS[3]: dedicated stock hash   {perf:P:lane:L}:stock:dedicated
--- KEYS[4]: held stock hash        {perf:P:lane:L}:stock:held
--- KEYS[5]: sold stock hash        {perf:P:lane:L}:stock:sold
--- KEYS[6]: retired stock hash     {perf:P:lane:L}:stock:retired
--- KEYS[7]: in-transit stock hash  {perf:P:lane:L}:stock:transit
--- KEYS[8]: operations dedupe hash {perf:P:lane:L}:ops
--- KEYS[9]: pending handoff list   {perf:P:lane:L}:pending
--- ARGV[1]: operationId, ARGV[2]: epoch, ARGV[3]: nowEpochSec, ARGV[4]: payloadHash,
--- ARGV[5..N]: pairs of (categoryId, initialGeneralCapacity)
+-- Initialize lane effective capacity C and general stock G with epoch/owner fencing and atomic outbox write.
+-- Never overwrites an already-initialized lane (idempotent replay by opId only).
+-- KEYS[1]: meta, KEYS[2]: capacity (C), KEYS[3]: general (G), KEYS[4]: ops, KEYS[5]: outbox
+-- ARGV[1]: epoch, ARGV[2]: ownerInstanceId, ARGV[3]: nowMs, ARGV[4]: opId, ARGV[5]: payloadHash,
+-- ARGV[6]: detailJson, ARGV[7..N]: pairs of (categoryId, capacityInt)
 
-local opId = ARGV[1]
-local epoch = tonumber(ARGV[2])
-local nowSec = tonumber(ARGV[3])
-local payloadHash = ARGV[4]
+local epoch = tonumber(ARGV[1])
+local owner = ARGV[2]
+local nowMs = tonumber(ARGV[3])
+local opId = ARGV[4]
+local payloadHash = ARGV[5]
+local detailJson = ARGV[6]
 
-if not opId or opId == "" or not epoch or epoch < 1 or not nowSec then
+if not epoch or epoch < 1 or not owner or owner == "" or not nowMs or not opId or opId == "" then
+  return {"ERR", "INVALID_ARGUMENTS"}
+end
+if (#ARGV - 6) < 2 or ((#ARGV - 6) % 2) ~= 0 then
   return {"ERR", "INVALID_ARGUMENTS"}
 end
 
-local existing = redis.call("HGET", KEYS[8], opId)
-if existing then
-  return {"OK", "REPLAY", existing}
+local existingOp = redis.call("HGET", KEYS[4], opId)
+if existingOp then
+  local curAcked = redis.call("HGET", KEYS[1], "ackedSeq") or "0"
+  return {"OK", "REPLAY", existingOp, curAcked}
 end
 
-if (#ARGV - 4) < 2 or ((#ARGV - 4) % 2) ~= 0 then
-  return {"ERR", "INVALID_CATEGORY_CAPACITY_PAIRS"}
+local existingStatus = redis.call("HGET", KEYS[1], "status")
+if existingStatus then
+  return {"ERR", "LANE_FENCED_OR_STALE_EPOCH"}
 end
 
-for i = 5, #ARGV, 2 do
+local caps = {}
+for i = 7, #ARGV, 2 do
+  local catId = ARGV[i]
   local cap = tonumber(ARGV[i + 1])
-  if not cap or cap < 0 then
-    return {"ERR", "NEGATIVE_CAPACITY"}
+  if not catId or catId == "" or not cap or cap < 0 or math.floor(cap) ~= cap then
+    return {"ERR", "CONSERVATION_VIOLATION"}
   end
+  caps[catId] = cap
 end
 
-local status = redis.call("HGET", KEYS[1], "status")
-if status and status ~= "" and status ~= "ACTIVE" then
-  return {"ERR", "LANE_NOT_ACTIVE"}
+for catId, cap in pairs(caps) do
+  redis.call("HSET", KEYS[2], catId, tostring(cap))
+  redis.call("HSET", KEYS[3], catId, tostring(cap))
 end
 
-local seq = tonumber(redis.call("HGET", KEYS[1], "seq") or "0") + 1
-local priorHash = redis.call("HGET", KEYS[1], "endHash") or "GENESIS"
+local seq = 1
+local priorHash = "GENESIS"
 local endHash = redis.sha1hex(priorHash .. "|" .. tostring(epoch) .. "|" .. tostring(seq) .. "|" .. payloadHash)
 
 redis.call("HSET", KEYS[1],
   "status", "ACTIVE",
   "epoch", tostring(epoch),
+  "owner", owner,
   "seq", tostring(seq),
+  "ackedSeq", "0",
   "priorHash", priorHash,
   "endHash", endHash,
-  "updatedAt", tostring(nowSec))
+  "updatedAt", tostring(nowMs))
 
-for i = 5, #ARGV, 2 do
-  local catId = ARGV[i]
-  local cap = tonumber(ARGV[i + 1])
-  redis.call("HSET", KEYS[2], catId, tostring(cap))
-  redis.call("HSETNX", KEYS[4], catId, "0")
-  redis.call("HSETNX", KEYS[5], catId, "0")
-  redis.call("HSETNX", KEYS[6], catId, "0")
-  redis.call("HSETNX", KEYS[7], catId, "0")
-end
+local opValue = tostring(epoch) .. "|" .. tostring(seq) .. "|INITIALIZED"
+redis.call("HSET", KEYS[4], opId, opValue)
 
-local record = tostring(epoch) .. "|" .. tostring(seq) .. "|INIT_CAPACITY|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec)
-redis.call("RPUSH", KEYS[9], record)
-redis.call("HSET", KEYS[8], opId, tostring(seq))
-return {"OK", "APPLIED", tostring(seq), priorHash, endHash}
+local outboxJson = cjson.encode({
+  epoch = epoch,
+  sequence = seq,
+  ownerInstanceId = owner,
+  operationId = opId,
+  mutationType = "INIT_CAPACITY",
+  payloadHash = payloadHash,
+  priorHash = priorHash,
+  endHash = endHash,
+  logicalTimeMillis = nowMs,
+  detailJson = detailJson
+})
+redis.call("HSET", KEYS[5], tostring(seq), outboxJson)
+
+return {"OK", "INITIALIZED", tostring(epoch), tostring(seq), priorHash, endHash}

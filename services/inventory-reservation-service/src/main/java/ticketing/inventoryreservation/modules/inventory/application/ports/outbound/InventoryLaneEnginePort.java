@@ -5,19 +5,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Supplier;
+import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.LuaReserveExecution;
+import ticketing.inventoryreservation.modules.inventory.application.models.OutboxPublishRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.RequestedItem;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.InventorySourceType;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLease;
-import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.OfferPolicy;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.ReservationSnapshot;
 
 public interface InventoryLaneEnginePort {
-  Optional<MutationBatch> initializeCapacity(
+  LaneMutationReceipt initializeCapacity(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -25,7 +25,7 @@ public interface InventoryLaneEnginePort {
       Map<UUID, Integer> initialGeneralByCategory,
       Instant now);
 
-  Optional<MutationBatch> prepareDedicatedAllocation(
+  LaneMutationReceipt prepareDedicatedAllocation(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -36,7 +36,7 @@ public interface InventoryLaneEnginePort {
       Integer quantityCap,
       Instant now);
 
-  Optional<MutationBatch> activateOfferPolicy(
+  LaneMutationReceipt activateOfferPolicy(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -44,7 +44,7 @@ public interface InventoryLaneEnginePort {
       OfferPolicy policy,
       Instant now);
 
-  Optional<MutationBatch> closeCampaign(
+  LaneMutationReceipt closeCampaign(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -67,7 +67,7 @@ public interface InventoryLaneEnginePort {
       Instant permitExpiresAt,
       Instant now);
 
-  Optional<MutationBatch> executeCommit(
+  LaneMutationReceipt executeCommit(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -75,7 +75,7 @@ public interface InventoryLaneEnginePort {
       UUID reservationId,
       Instant now);
 
-  Optional<MutationBatch> executeRelease(
+  LaneMutationReceipt executeRelease(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -85,7 +85,7 @@ public interface InventoryLaneEnginePort {
       boolean stillSellable,
       Instant now);
 
-  Optional<MutationBatch> executeFinalizeGuard(
+  LaneMutationReceipt executeFinalizeGuard(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -94,7 +94,7 @@ public interface InventoryLaneEnginePort {
       UUID reservationId,
       Instant now);
 
-  Optional<MutationBatch> executeRestoreOrRetire(
+  LaneMutationReceipt executeRestoreOrRetire(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -103,7 +103,7 @@ public interface InventoryLaneEnginePort {
       boolean eligibleForResale,
       Instant now);
 
-  Optional<MutationBatch> executeTransferSourceDebit(
+  LaneMutationReceipt executeTransferSourceDebit(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -115,7 +115,7 @@ public interface InventoryLaneEnginePort {
       int quotaQuantity,
       Instant now);
 
-  Optional<MutationBatch> executeTransferDestinationCredit(
+  LaneMutationReceipt executeTransferDestinationCredit(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -128,10 +128,16 @@ public interface InventoryLaneEnginePort {
       int quotaQuantity,
       Instant now);
 
-  void completeTransferSourceInTransit(
-      LaneKey sourceLaneKey, UUID transferId, UUID categoryId, int quantity);
+  LaneMutationReceipt executeCompleteTransferInTransit(
+      LaneKey sourceLaneKey,
+      long epoch,
+      String ownerInstanceId,
+      UUID transferId,
+      UUID categoryId,
+      int quantity,
+      Instant now);
 
-  String executeManageGrantBinding(
+  LaneMutationReceipt executeManageGrantBinding(
       LaneKey laneKey,
       long epoch,
       String ownerInstanceId,
@@ -142,16 +148,25 @@ public interface InventoryLaneEnginePort {
 
   void fenceLane(LaneKey laneKey, long expectedEpoch, Instant now);
 
-  void markDurableAck(LaneKey laneKey, long epoch, long ackedThroughSeq);
+  long readAckedSequence(LaneKey laneKey, long expectedEpoch);
+
+  long pendingOutboxCount(LaneKey laneKey);
+
+  List<OutboxPublishRecord> readPendingOutboxRange(
+      LaneKey laneKey, long expectedEpoch, long fromSeq, int maxCount);
+
+  boolean acknowledgeOutboxPrefix(
+      LaneKey laneKey,
+      long expectedEpoch,
+      String expectedOwnerInstanceId,
+      long fromSeq,
+      long toSeq,
+      Instant now);
 
   Optional<LaneStateSnapshot> snapshotLane(LaneKey laneKey);
 
   default Optional<LaneStateSnapshot> snapshotLaneCompact(LaneKey laneKey) {
     return snapshotLane(laneKey);
-  }
-
-  default <T> T executeSerialized(LaneKey laneKey, Supplier<T> action) {
-    return action.get();
   }
 
   Optional<ReservationSnapshot> findReservation(LaneKey laneKey, UUID reservationId);
@@ -160,5 +175,11 @@ public interface InventoryLaneEnginePort {
 
   int configuredLaneCount(UUID performanceId);
 
-  void rebuildAndActivateLane(LaneStateSnapshot certifiedSnapshot, long newEpoch, Instant now);
+  void rebuildShadowLane(
+      LaneStateSnapshot certifiedSnapshot, long newEpoch, String newOwnerInstanceId, Instant now);
+
+  boolean verifyRebuiltLane(LaneStateSnapshot expectedSnapshot, long expectedEpoch);
+
+  void activateRebuiltLane(
+      LaneKey laneKey, long expectedEpoch, String newOwnerInstanceId, Instant now);
 }

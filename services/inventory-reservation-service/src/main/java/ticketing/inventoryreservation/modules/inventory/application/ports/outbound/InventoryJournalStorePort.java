@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import ticketing.inventoryreservation.modules.inventory.application.models.JournalApplyOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
@@ -17,24 +18,32 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Rese
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.SealMarker;
 
 /**
- * Inventory-owned DynamoDB control plane, ordered journal, reservation state, outbox, and poison
- * staging.
+ * Inventory-owned DynamoDB control plane, transactional ordered journal, reservation state, poison
+ * staging, and integration outbox.
  */
 public interface InventoryJournalStorePort {
-  LaneLease acquireOrGetActiveLease(
+  LaneLease acquireInitialLease(
       LaneKey laneKey, String ownerInstanceId, Instant now, int leaseSeconds);
 
-  Optional<LaneLease> findLease(LaneKey laneKey);
+  Optional<LaneLease> findLeaseFresh(LaneKey laneKey);
+
+  Optional<LaneLease> renewOwnedLease(LaneLease currentLease, Instant now, int leaseSeconds);
 
   boolean transitionLaneState(
       LaneKey laneKey,
       long expectedEpoch,
+      long expectedVersion,
       LaneLifecycleState expectedCurrentState,
       LaneLifecycleState nextState,
       Instant now);
 
   LaneLease activateNewEpochLease(
-      LaneKey laneKey, long oldEpoch, String newOwnerInstanceId, Instant now, int leaseSeconds);
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      Instant now,
+      int leaseSeconds);
 
   void saveCertifiedSnapshot(LaneStateSnapshot snapshot);
 
@@ -43,20 +52,21 @@ public interface InventoryJournalStorePort {
   JournalCheckpoint getOrInitCheckpoint(LaneKey laneKey, long epoch, Instant now);
 
   /**
-   * Atomically verifies contiguous sequence & hash chain, appends journal records, updates
-   * reservation/operation records, and appends integration outbox events.
+   * Atomically verifies contiguous sequence, hash chain, and payload-aware deduplication, then
+   * commits journal, conditional checkpoint, reservation/operation projections, and deterministic
+   * integration outbox records in a single DynamoDB transaction (zero live Redis sampling).
    */
-  String applyOrderedBatch(
-      MutationBatch batch, LaneStateSnapshot latestSnapshotIfAvailable, Instant now);
+  JournalApplyOutcome applyOrderedBatch(MutationBatch batch, Instant now);
 
   /**
-   * Processes same-group SEAL(lane, oldEpoch, sealId): closes old epoch so any subsequent unseen
-   * old-epoch batch is deterministically rejected.
+   * Atomically closes old epoch checkpoint so any unseen old-epoch batch is deterministically
+   * rejected.
    */
   JournalCheckpoint applySeal(SealMarker seal, Instant now);
 
   /**
-   * ADR-01: Durably stage poison or corrupted message in DynamoDB BEFORE deleting from SQS FIFO.
+   * ADR-01: Durably stage poison, gap, or malformed message with raw payload and broker metadata
+   * BEFORE deleting from SQS FIFO.
    */
   void stagePoisonMessage(PoisonRecord poison);
 
@@ -71,6 +81,10 @@ public interface InventoryJournalStorePort {
   List<ReservationSnapshot> enumeratePerformanceReservations(UUID performanceId);
 
   List<OutboxEventRecord> listOutboxEvents();
+
+  List<OutboxEventRecord> listUnpublishedOutboxEvents(int limit);
+
+  void markOutboxPublished(OutboxEventRecord record);
 
   void saveTransfer(EscrowTransfer transfer);
 

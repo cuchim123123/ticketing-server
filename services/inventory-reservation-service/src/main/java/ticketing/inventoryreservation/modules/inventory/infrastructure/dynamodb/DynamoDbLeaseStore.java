@@ -1,0 +1,301 @@
+package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
+import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLease;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
+
+/**
+ * Atomic conditional CAS DynamoDB lease and lifecycle control-plane repository.
+ *
+ * <p>Every write uses DynamoDB {@code ConditionExpression} checking exact {@code epoch}, {@code
+ * lease_state}, {@code owner_instance_id}, {@code lease_version}, and expiry bounds, and every read
+ * uses {@code consistentRead(true)}. Zero unconditional lease writes and zero JVM-wide {@code
+ * synchronized} locks exist.
+ */
+public final class DynamoDbLeaseStore {
+  static final String TBL_CONTROL = "inventory_lane_control";
+
+  private final DynamoDbClient dynamoDb;
+  private final ObjectMapper objectMapper;
+  private final AtomicLong totalLeaseReadCalls = new AtomicLong();
+
+  public DynamoDbLeaseStore(DynamoDbClient dynamoDb, ObjectMapper objectMapper) {
+    this.dynamoDb = Objects.requireNonNull(dynamoDb, "dynamoDb required");
+    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+  }
+
+  public LaneLease acquireInitialLease(
+      LaneKey laneKey, String ownerInstanceId, Instant now, int leaseSeconds) {
+    Optional<LaneLease> existing = findLeaseFresh(laneKey);
+    if (existing.isPresent()) {
+      LaneLease cur = existing.get();
+      if (cur.state() == LaneLifecycleState.ACTIVE
+          && ownerInstanceId.equals(cur.ownerInstanceId())
+          && now.isBefore(cur.leaseNotAfter())) {
+        return cur;
+      }
+      throw new InventoryDomainException(
+          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+          "Cannot acquire initial lease over existing lane state "
+              + cur.state()
+              + " owned by "
+              + cur.ownerInstanceId());
+    }
+
+    LaneLease fresh =
+        new LaneLease(
+            laneKey,
+            1L,
+            ownerInstanceId,
+            LaneLifecycleState.ACTIVE,
+            now.plusSeconds(leaseSeconds),
+            1L);
+    try {
+      dynamoDb.putItem(
+          PutItemRequest.builder()
+              .tableName(TBL_CONTROL)
+              .item(toLeaseItem(fresh))
+              .conditionExpression("attribute_not_exists(lane_key)")
+              .build());
+      return fresh;
+    } catch (ConditionalCheckFailedException ex) {
+      LaneLease raced =
+          findLeaseFresh(laneKey)
+              .orElseThrow(
+                  () ->
+                      new InventoryDomainException(
+                          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                          "Concurrent lease conflict on lane " + laneKey.fifoGroupId()));
+      if (raced.state() == LaneLifecycleState.ACTIVE
+          && ownerInstanceId.equals(raced.ownerInstanceId())
+          && now.isBefore(raced.leaseNotAfter())) {
+        return raced;
+      }
+      throw new InventoryDomainException(
+          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+          "Lane lease already owned by " + raced.ownerInstanceId());
+    }
+  }
+
+  public Optional<LaneLease> findLeaseFresh(LaneKey laneKey) {
+    totalLeaseReadCalls.incrementAndGet();
+    GetItemResponse resp =
+        dynamoDb.getItem(
+            GetItemRequest.builder()
+                .tableName(TBL_CONTROL)
+                .key(Map.of("lane_key", s(leaseControlKey(laneKey))))
+                .consistentRead(true)
+                .build());
+    if (!resp.hasItem() || !resp.item().containsKey("payload_json")) {
+      return Optional.empty();
+    }
+    return Optional.of(fromJson(resp.item().get("payload_json").s(), LaneLease.class));
+  }
+
+  public Optional<LaneLease> renewOwnedLease(
+      LaneLease currentLease, Instant now, int leaseSeconds) {
+    if (currentLease.state() != LaneLifecycleState.ACTIVE
+        || !now.isBefore(currentLease.leaseNotAfter())) {
+      return Optional.empty();
+    }
+    LaneLease extended =
+        new LaneLease(
+            currentLease.laneKey(),
+            currentLease.epoch(),
+            currentLease.ownerInstanceId(),
+            LaneLifecycleState.ACTIVE,
+            now.plusSeconds(leaseSeconds),
+            currentLease.version() + 1L);
+    try {
+      dynamoDb.putItem(
+          PutItemRequest.builder()
+              .tableName(TBL_CONTROL)
+              .item(toLeaseItem(extended))
+              .conditionExpression(
+                  "epoch = :e AND lease_state = :active AND owner_instance_id = :owner "
+                      + "AND lease_version = :ver AND lease_not_after_ms > :nowMs")
+              .expressionAttributeValues(
+                  Map.of(
+                      ":e",
+                      n(currentLease.epoch()),
+                      ":active",
+                      s(LaneLifecycleState.ACTIVE.name()),
+                      ":owner",
+                      s(currentLease.ownerInstanceId()),
+                      ":ver",
+                      n(currentLease.version()),
+                      ":nowMs",
+                      n(now.toEpochMilli())))
+              .build());
+      return Optional.of(extended);
+    } catch (ConditionalCheckFailedException ex) {
+      return Optional.empty();
+    }
+  }
+
+  public boolean transitionLaneState(
+      LaneKey laneKey,
+      long expectedEpoch,
+      long expectedVersion,
+      LaneLifecycleState expectedCurrentState,
+      LaneLifecycleState nextState,
+      Instant now) {
+    Optional<LaneLease> existingOpt = findLeaseFresh(laneKey);
+    if (existingOpt.isEmpty()) {
+      return false;
+    }
+    LaneLease cur = existingOpt.get();
+    if (cur.epoch() != expectedEpoch
+        || cur.state() != expectedCurrentState
+        || (expectedVersion > 0 && cur.version() != expectedVersion)) {
+      return false;
+    }
+    LaneLease updated =
+        new LaneLease(
+            cur.laneKey(),
+            cur.epoch(),
+            cur.ownerInstanceId(),
+            nextState,
+            cur.leaseNotAfter(),
+            cur.version() + 1L);
+    try {
+      dynamoDb.putItem(
+          PutItemRequest.builder()
+              .tableName(TBL_CONTROL)
+              .item(toLeaseItem(updated))
+              .conditionExpression(
+                  "epoch = :e AND lease_state = :curState AND lease_version = :ver")
+              .expressionAttributeValues(
+                  Map.of(
+                      ":e",
+                      n(cur.epoch()),
+                      ":curState",
+                      s(expectedCurrentState.name()),
+                      ":ver",
+                      n(cur.version())))
+              .build());
+      return true;
+    } catch (ConditionalCheckFailedException ex) {
+      return false;
+    }
+  }
+
+  public LaneLease activateNewEpochLease(
+      LaneKey laneKey,
+      long oldEpoch,
+      long expectedVersion,
+      String newOwnerInstanceId,
+      Instant now,
+      int leaseSeconds) {
+    LaneLease cur =
+        findLeaseFresh(laneKey)
+            .orElseThrow(
+                () ->
+                    new InventoryDomainException(
+                        InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+                        "Missing lease for epoch activation on " + laneKey.fifoGroupId()));
+    if (cur.epoch() != oldEpoch
+        || cur.state() != LaneLifecycleState.VERIFYING
+        || (expectedVersion > 0 && cur.version() != expectedVersion)) {
+      throw new InventoryDomainException(
+          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+          "Conditional epoch activation requires VERIFYING state at epoch "
+              + oldEpoch
+              + " (found state="
+              + cur.state()
+              + " epoch="
+              + cur.epoch()
+              + ")");
+    }
+    LaneLease next =
+        new LaneLease(
+            laneKey,
+            oldEpoch + 1L,
+            newOwnerInstanceId,
+            LaneLifecycleState.ACTIVE,
+            now.plusSeconds(leaseSeconds),
+            cur.version() + 1L);
+    try {
+      dynamoDb.putItem(
+          PutItemRequest.builder()
+              .tableName(TBL_CONTROL)
+              .item(toLeaseItem(next))
+              .conditionExpression(
+                  "epoch = :oldEpoch AND lease_state = :verifying AND lease_version = :ver")
+              .expressionAttributeValues(
+                  Map.of(
+                      ":oldEpoch",
+                      n(oldEpoch),
+                      ":verifying",
+                      s(LaneLifecycleState.VERIFYING.name()),
+                      ":ver",
+                      n(cur.version())))
+              .build());
+      return next;
+    } catch (ConditionalCheckFailedException ex) {
+      throw new InventoryDomainException(
+          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+          "Concurrent epoch transition conflict on lane " + laneKey.fifoGroupId());
+    }
+  }
+
+  public long totalLeaseReadCallCount() {
+    return totalLeaseReadCalls.get();
+  }
+
+  private Map<String, AttributeValue> toLeaseItem(LaneLease lease) {
+    Map<String, AttributeValue> item = new LinkedHashMap<>();
+    item.put("lane_key", s(leaseControlKey(lease.laneKey())));
+    item.put("epoch", n(lease.epoch()));
+    item.put("lease_state", s(lease.state().name()));
+    item.put("owner_instance_id", s(lease.ownerInstanceId()));
+    item.put("lease_not_after_ms", n(lease.leaseNotAfter().toEpochMilli()));
+    item.put("lease_version", n(lease.version()));
+    item.put("payload_json", s(toJson(lease)));
+    return item;
+  }
+
+  static String leaseControlKey(LaneKey key) {
+    return "LEASE#" + key.fifoGroupId();
+  }
+
+  private static AttributeValue s(String val) {
+    return AttributeValue.builder().s(val).build();
+  }
+
+  private static AttributeValue n(long val) {
+    return AttributeValue.builder().n(Long.toString(val)).build();
+  }
+
+  private String toJson(Object value) {
+    try {
+      return objectMapper.writeValueAsString(value);
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Failed serializing DynamoDB lease", ex);
+    }
+  }
+
+  private <T> T fromJson(String json, Class<T> type) {
+    try {
+      return objectMapper.readValue(json, type);
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Failed deserializing DynamoDB lease", ex);
+    }
+  }
+}

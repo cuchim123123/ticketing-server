@@ -25,12 +25,18 @@ public record InventoryInfrastructureProperties(
     int grpcPort,
     boolean workersEnabled) {
 
-  public String effectiveInstanceId() {
-    return (instanceId == null || instanceId.isBlank()) ? "inventory-node-1" : instanceId;
+  /**
+   * Produces a process-unique incarnation identity so multiple instances or restarts never share a
+   * static owner ID.
+   */
+  public String effectiveInstanceId(String processIncarnationToken) {
+    String prefix =
+        (instanceId == null || instanceId.isBlank()) ? "inventory-node" : instanceId.trim();
+    return prefix + "-" + processIncarnationToken;
   }
 
   public int effectiveLeaseSeconds() {
-    return leaseSeconds > 0 ? leaseSeconds : 300;
+    return leaseSeconds > 0 ? leaseSeconds : 60;
   }
 
   public int effectiveGrpcPort() {

@@ -22,7 +22,7 @@ public final class GetPerformanceInventoryController {
   @GetMapping("/api/v1/admin/inventory/performances/{performanceId}")
   public ResponseEntity<GetPerformanceInventoryResponse> getInventory(
       @PathVariable("performanceId") UUID performanceId) {
-    var inv = handler.handle(new GetPerformanceInventoryQuery(performanceId)).inventory();
+    var inv = handler.execute(new GetPerformanceInventoryQuery(performanceId)).inventory();
     Map<UUID, GetPerformanceInventoryResponse.CategoryBucketView> cats = new LinkedHashMap<>();
     inv.categories()
         .forEach(

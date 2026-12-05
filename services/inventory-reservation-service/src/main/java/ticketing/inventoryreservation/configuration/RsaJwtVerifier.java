@@ -55,6 +55,11 @@ public final class RsaJwtVerifier {
     this.httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
   }
 
+  private static final TypeReference<Map<String, Object>> JSON_MAP_TYPE =
+      new JsonMapTypeReference();
+
+  private static final class JsonMapTypeReference extends TypeReference<Map<String, Object>> {}
+
   public Optional<VerifiedPrincipal> verify(String token, Instant now) {
     if (token == null || token.isBlank()) {
       return Optional.empty();
@@ -65,8 +70,7 @@ public final class RsaJwtVerifier {
     }
     try {
       Map<String, Object> header =
-          objectMapper.readValue(
-              URL_DECODER.decode(parts[0]), new TypeReference<Map<String, Object>>() {});
+          objectMapper.readValue(URL_DECODER.decode(parts[0]), JSON_MAP_TYPE);
       if (!ALG_RS256.equals(header.get("alg"))) {
         return Optional.empty();
       }
@@ -83,8 +87,7 @@ public final class RsaJwtVerifier {
         return Optional.empty();
       }
       Map<String, Object> claims =
-          objectMapper.readValue(
-              URL_DECODER.decode(parts[1]), new TypeReference<Map<String, Object>>() {});
+          objectMapper.readValue(URL_DECODER.decode(parts[1]), JSON_MAP_TYPE);
       if (!issuer.equals(claims.get("iss")) || !audience.equals(claims.get("aud"))) {
         return Optional.empty();
       }
@@ -134,8 +137,7 @@ public final class RsaJwtVerifier {
       if (response.statusCode() != 200) {
         return;
       }
-      Map<String, Object> doc =
-          objectMapper.readValue(response.body(), new TypeReference<Map<String, Object>>() {});
+      Map<String, Object> doc = objectMapper.readValue(response.body(), JSON_MAP_TYPE);
       if (!(doc.get("keys") instanceof List<?> keys)) {
         return;
       }

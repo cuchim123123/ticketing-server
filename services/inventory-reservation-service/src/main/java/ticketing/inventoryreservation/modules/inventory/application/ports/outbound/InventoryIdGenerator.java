@@ -4,4 +4,6 @@ import java.util.UUID;
 
 public interface InventoryIdGenerator {
   UUID nextId();
+
+  UUID deterministicUuid(String seed);
 }

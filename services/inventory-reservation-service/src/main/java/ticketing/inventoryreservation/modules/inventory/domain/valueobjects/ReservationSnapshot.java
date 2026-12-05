@@ -19,7 +19,8 @@ public record ReservationSnapshot(
     ReservationStatus status,
     Instant acceptedAt,
     Instant checkoutDeadline,
-    List<ReservationLine> lines) {
+    List<ReservationLine> lines,
+    String permitBindingKey) {
   public ReservationSnapshot {
     Objects.requireNonNull(reservationId, "reservationId required");
     Objects.requireNonNull(operationId, "operationId required");
@@ -32,5 +33,38 @@ public record ReservationSnapshot(
     Objects.requireNonNull(acceptedAt, "acceptedAt required");
     Objects.requireNonNull(checkoutDeadline, "checkoutDeadline required");
     lines = List.copyOf(Objects.requireNonNull(lines, "lines required"));
+  }
+
+  public ReservationSnapshot(
+      UUID reservationId,
+      String operationId,
+      String idempotencyKey,
+      String canonicalFingerprint,
+      UUID campaignId,
+      UUID performanceId,
+      UUID customerId,
+      int laneId,
+      long epoch,
+      long sequence,
+      ReservationStatus status,
+      Instant acceptedAt,
+      Instant checkoutDeadline,
+      List<ReservationLine> lines) {
+    this(
+        reservationId,
+        operationId,
+        idempotencyKey,
+        canonicalFingerprint,
+        campaignId,
+        performanceId,
+        customerId,
+        laneId,
+        epoch,
+        sequence,
+        status,
+        acceptedAt,
+        checkoutDeadline,
+        lines,
+        null);
   }
 }

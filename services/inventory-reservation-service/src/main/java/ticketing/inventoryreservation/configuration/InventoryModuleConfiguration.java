@@ -1,24 +1,10 @@
 package ticketing.inventoryreservation.configuration;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import java.net.URI;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Profile;
-import org.springframework.kafka.core.DefaultKafkaProducerFactory;
-import org.springframework.kafka.core.KafkaTemplate;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClientBuilder;
-import software.amazon.awssdk.services.sqs.SqsClient;
-import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.inventoryreservation.modules.inventory.application.commands.commitreservation.CommitReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.configurepolicy.ConfigurePolicyHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.executeescrowtransfer.ExecuteEscrowTransferHandler;
@@ -30,308 +16,154 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.rec
 import ticketing.inventoryreservation.modules.inventory.application.commands.releasereservation.ReleaseReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.reserveinventory.ReserveInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getreservationoperation.GetReservationOperationHandler;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.Sha256HashAdapter;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.UuidInventoryIdGenerator;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.AwsDynamoDbInventoryJournalStore;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.InMemoryInventoryJournalStore;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.grpc.InventoryGrpcServer;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.InMemoryLuaLaneEngine;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisClusterLuaLaneEngine;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptRegistry;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.sqs.AwsSqsFifoHandoffQueueAdapter;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.sqs.InMemoryFifoHandoffQueue;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.InventoryRuntimeWorkers;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.ownership.LeaseOwnershipCoordinator;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.publisher.OrderedLaneMutationPublisher;
 
+/** Application-layer wiring for ownership, ordered publisher telemetry, and use-case handlers. */
 @Configuration
 public class InventoryModuleConfiguration {
   @Bean
-  Clock systemClock() {
-    return Clock.systemUTC();
-  }
-
-  @Bean
-  RsaJwtVerifier rsaJwtVerifier(SecurityProperties props, ObjectMapper objectMapper) {
-    return new RsaJwtVerifier(
-        props.issuer(), props.audience(), props.publicKeyPem(), props.jwksUri(), objectMapper);
-  }
-
-  @Bean
-  BearerAuthFilter bearerAuthFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
-    return new BearerAuthFilter(jwtVerifier, clock);
-  }
-
-  @Bean
-  HashPort hashPort() {
-    return new Sha256HashAdapter();
-  }
-
-  @Bean
-  InventoryIdGenerator inventoryIdGenerator() {
-    return new UuidInventoryIdGenerator();
-  }
-
-  @Bean
-  RedisLuaScriptRegistry redisLuaScriptRegistry() {
-    return new RedisLuaScriptRegistry();
-  }
-
-  // --- Production / Local Infrastructure Adapters (active in all non-test runtime profiles) ---
-
-  @Bean
-  @Profile("!test")
-  SqsClient sqsClient(InventoryInfrastructureProperties props) {
-    SqsClientBuilder builder =
-        SqsClient.builder()
-            .region(Region.of(props.awsRegion()))
-            .credentialsProvider(
-                StaticCredentialsProvider.create(
-                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())));
-    if (props.sqsEndpoint() != null && !props.sqsEndpoint().isBlank()) {
-      builder.endpointOverride(URI.create(props.sqsEndpoint()));
-    }
-    return builder.build();
-  }
-
-  @Bean
-  @Profile("!test")
-  DynamoDbClient dynamoDbClient(InventoryInfrastructureProperties props) {
-    DynamoDbClientBuilder builder =
-        DynamoDbClient.builder()
-            .region(Region.of(props.awsRegion()))
-            .credentialsProvider(
-                StaticCredentialsProvider.create(
-                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())));
-    if (props.dynamodbEndpoint() != null && !props.dynamodbEndpoint().isBlank()) {
-      builder.endpointOverride(URI.create(props.dynamodbEndpoint()));
-    }
-    return builder.build();
-  }
-
-  @Bean
-  @Profile("!test")
-  KafkaTemplate<String, String> inventoryKafkaTemplate(InventoryInfrastructureProperties props) {
-    Map<String, Object> config = new LinkedHashMap<>();
-    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.kafkaBootstrapServers());
-    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
-    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
-    config.put(ProducerConfig.ACKS_CONFIG, "all");
-    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
-    return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
-  }
-
-  @Bean
-  @Profile("!test")
-  InventoryLaneEnginePort redisClusterLuaLaneEngine(
-      InventoryInfrastructureProperties props,
-      RedisLuaScriptRegistry scriptRegistry,
-      HashPort hashPort,
-      ObjectMapper objectMapper) {
-    return new RedisClusterLuaLaneEngine(
-        props.redisClusterNodes(),
-        props.redisUsername(),
-        props.redisPassword(),
-        props.redisHostOverride(),
-        scriptRegistry,
-        hashPort,
-        objectMapper);
-  }
-
-  @Bean
-  @Profile("!test")
-  FifoHandoffQueuePort awsSqsFifoHandoffQueueAdapter(
-      SqsClient sqsClient, InventoryInfrastructureProperties props, ObjectMapper objectMapper) {
-    return new AwsSqsFifoHandoffQueueAdapter(sqsClient, props.persistenceQueueName(), objectMapper);
-  }
-
-  @Bean
-  @Profile("!test")
-  AwsDynamoDbInventoryJournalStore awsDynamoDbInventoryJournalStore(
-      DynamoDbClient dynamoDbClient, ObjectMapper objectMapper) {
-    return new AwsDynamoDbInventoryJournalStore(dynamoDbClient, objectMapper);
-  }
-
-  @Bean
-  @Profile("!test")
-  InventoryGrpcServer inventoryGrpcServer(
-      InventoryInfrastructureProperties props,
-      ManageGrantBindingHandler manageGrantBindingHandler,
-      GetPerformanceInventoryHandler performanceInventoryHandler,
-      GetReservationOperationHandler reservationOperationHandler,
+  LaneOwnershipPort laneOwnershipCoordinator(
       InventoryJournalStorePort journalStore,
-      ObjectMapper objectMapper) {
-    return new InventoryGrpcServer(
-        props.effectiveGrpcPort(),
-        manageGrantBindingHandler,
-        performanceInventoryHandler,
-        reservationOperationHandler,
-        journalStore,
-        objectMapper);
-  }
-
-  @Bean
-  @Profile("!test")
-  InventoryRuntimeWorkers inventoryRuntimeWorkers(
       InventoryInfrastructureProperties props,
-      ProcessHandoffHandler processHandoffHandler,
-      InitializeInventoryHandler initializeInventoryHandler,
-      ConfigurePolicyHandler configurePolicyHandler,
-      CommitReservationHandler commitReservationHandler,
-      FinalizeGuardHandler finalizeGuardHandler,
-      ReleaseReservationHandler releaseReservationHandler,
-      RestoreOrRetireHandler restoreOrRetireHandler,
+      String processIncarnationToken) {
+    return new LeaseOwnershipCoordinator(
+        journalStore, props.effectiveInstanceId(processIncarnationToken));
+  }
+
+  @Bean
+  OrderedLaneMutationPublisher orderedLaneMutationPublisher(
       InventoryLaneEnginePort laneEngine,
-      AwsDynamoDbInventoryJournalStore dynamoJournalStore,
-      SqsClient sqsClient,
-      KafkaTemplate<String, String> kafkaTemplate,
-      ObjectMapper objectMapper) {
-    return new InventoryRuntimeWorkers(
-        props.workersEnabled(),
-        processHandoffHandler,
-        initializeInventoryHandler,
-        configurePolicyHandler,
-        commitReservationHandler,
-        finalizeGuardHandler,
-        releaseReservationHandler,
-        restoreOrRetireHandler,
-        laneEngine,
-        dynamoJournalStore,
-        sqsClient,
-        kafkaTemplate,
-        objectMapper,
-        props.commandsQueueName(),
-        props.bookingCommandsQueueName(),
-        props.catalogRepliesQueueName(),
-        props.campaignRepliesQueueName(),
-        props.eventsTopic(),
-        props.effectiveInstanceId(),
-        props.effectiveLeaseSeconds());
+      FifoHandoffQueuePort fifoQueue,
+      LaneOwnershipPort ownership,
+      HashPort hashPort,
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    OrderedLaneMutationPublisher publisher =
+        new OrderedLaneMutationPublisher(laneEngine, fifoQueue, ownership, hashPort, clock);
+    Gauge.builder(
+            "ticketing_inventory_publisher_avg_batch_size",
+            publisher,
+            OrderedLaneMutationPublisher::averageBatchSize)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_publisher_batches_total",
+            publisher,
+            OrderedLaneMutationPublisher::totalBatchesPublished)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_publisher_failures_total",
+            publisher,
+            OrderedLaneMutationPublisher::totalPublishFailures)
+        .register(meterRegistry);
+    return publisher;
   }
-
-  // --- Isolated Test-Only In-Memory Adapters (STRICTLY @Profile("test")) ---
-
-  @Bean
-  @Profile("test")
-  InventoryLaneEnginePort testInMemoryLaneEngine(HashPort hashPort) {
-    return new InMemoryLuaLaneEngine(hashPort);
-  }
-
-  @Bean
-  @Profile("test")
-  FifoHandoffQueuePort testInMemoryFifoQueue() {
-    return new InMemoryFifoHandoffQueue();
-  }
-
-  @Bean
-  @Profile("test")
-  InventoryJournalStorePort testInMemoryJournalStore() {
-    return new InMemoryInventoryJournalStore();
-  }
-
-  // --- Application Use Case Handlers ---
 
   @Bean
   InitializeInventoryHandler initializeInventoryHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       InventoryInfrastructureProperties props,
       Clock clock) {
     return new InitializeInventoryHandler(
-        laneEngine,
-        fifoQueue,
-        journalStore,
-        props.effectiveInstanceId(),
-        props.effectiveLeaseSeconds(),
-        clock);
+        laneEngine, publisher, ownership, props.effectiveLeaseSeconds(), clock);
   }
 
   @Bean
   ConfigurePolicyHandler configurePolicyHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       Clock clock) {
-    return new ConfigurePolicyHandler(laneEngine, fifoQueue, journalStore, clock);
+    return new ConfigurePolicyHandler(laneEngine, publisher, ownership, clock);
   }
 
   @Bean
   ReserveInventoryHandler reserveInventoryHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       HashPort hashPort,
       InventoryIdGenerator idGenerator,
       Clock clock) {
     return new ReserveInventoryHandler(
-        laneEngine, fifoQueue, journalStore, hashPort, idGenerator, clock);
+        laneEngine, publisher, ownership, hashPort, idGenerator, clock);
   }
 
   @Bean
   CommitReservationHandler commitReservationHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       Clock clock) {
-    return new CommitReservationHandler(laneEngine, fifoQueue, journalStore, clock);
+    return new CommitReservationHandler(laneEngine, publisher, ownership, clock);
   }
 
   @Bean
   ReleaseReservationHandler releaseReservationHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       Clock clock) {
-    return new ReleaseReservationHandler(laneEngine, fifoQueue, journalStore, clock);
+    return new ReleaseReservationHandler(laneEngine, publisher, ownership, clock);
   }
 
   @Bean
   FinalizeGuardHandler finalizeGuardHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       Clock clock) {
-    return new FinalizeGuardHandler(laneEngine, fifoQueue, journalStore, clock);
+    return new FinalizeGuardHandler(laneEngine, publisher, ownership, clock);
   }
 
   @Bean
   RestoreOrRetireHandler restoreOrRetireHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
-      InventoryJournalStorePort journalStore,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       Clock clock) {
-    return new RestoreOrRetireHandler(laneEngine, fifoQueue, journalStore, clock);
+    return new RestoreOrRetireHandler(laneEngine, publisher, ownership, clock);
   }
 
   @Bean
   ExecuteEscrowTransferHandler executeEscrowTransferHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       InventoryJournalStorePort journalStore,
       Clock clock) {
-    return new ExecuteEscrowTransferHandler(laneEngine, fifoQueue, journalStore, clock);
+    return new ExecuteEscrowTransferHandler(laneEngine, publisher, ownership, journalStore, clock);
   }
 
   @Bean
   ManageGrantBindingHandler manageGrantBindingHandler(
-      InventoryLaneEnginePort laneEngine, InventoryJournalStorePort journalStore, Clock clock) {
-    return new ManageGrantBindingHandler(laneEngine, journalStore, clock);
+      InventoryLaneEnginePort laneEngine,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
+      Clock clock) {
+    return new ManageGrantBindingHandler(laneEngine, publisher, ownership, clock);
   }
 
   @Bean
   ProcessHandoffHandler processHandoffHandler(
       FifoHandoffQueuePort fifoQueue,
       InventoryJournalStorePort journalStore,
-      InventoryLaneEnginePort laneEngine,
+      LaneStateReconstructorPort reconstructor,
       InventoryIdGenerator idGenerator,
       Clock clock) {
-    return new ProcessHandoffHandler(fifoQueue, journalStore, laneEngine, idGenerator, clock);
+    return new ProcessHandoffHandler(fifoQueue, journalStore, reconstructor, idGenerator, clock);
   }
 
   @Bean
@@ -340,10 +172,21 @@ public class InventoryModuleConfiguration {
       FifoHandoffQueuePort fifoQueue,
       InventoryJournalStorePort journalStore,
       ProcessHandoffHandler processHandoffHandler,
+      LaneStateReconstructorPort reconstructor,
+      DurableMutationPublisherPort publisher,
       InventoryIdGenerator idGenerator,
+      LaneOwnershipPort ownership,
       Clock clock) {
     return new RecoverLaneHandler(
-        laneEngine, fifoQueue, journalStore, processHandoffHandler, idGenerator, clock);
+        laneEngine,
+        fifoQueue,
+        journalStore,
+        processHandoffHandler,
+        reconstructor,
+        publisher,
+        idGenerator,
+        ownership.clockSkewMargin(),
+        clock);
   }
 
   @Bean

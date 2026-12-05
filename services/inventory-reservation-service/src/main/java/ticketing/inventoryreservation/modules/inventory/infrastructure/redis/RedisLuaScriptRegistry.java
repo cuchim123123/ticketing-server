@@ -7,12 +7,17 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Loads and validates all co-located Redis Cluster Lua scripts bundled in classpath:lua/*.lua. */
+/**
+ * Loads all 14 authoritative Redis Cluster Lua scripts bundled under {@code
+ * src/main/resources/lua/}. Zero inline hidden Lua scripts exist in Java.
+ */
 public final class RedisLuaScriptRegistry {
-  private static final List<String> REQUIRED_SCRIPTS =
+  public static final List<String> SCRIPT_NAMES =
       List.of(
           "initialize_capacity.lua",
           "prepare_allocation.lua",
+          "activate_policy.lua",
+          "close_campaign.lua",
           "reserve.lua",
           "commit.lua",
           "release.lua",
@@ -20,41 +25,37 @@ public final class RedisLuaScriptRegistry {
           "restore_or_retire.lua",
           "transfer_source_debit.lua",
           "transfer_destination_credit.lua",
-          "close_campaign.lua",
-          "lane_control_and_binding.lua");
+          "complete_transfer_in_transit.lua",
+          "lane_control_and_binding.lua",
+          "ack_outbox_prefix.lua");
 
   private final Map<String, String> scripts;
 
   public RedisLuaScriptRegistry() {
     Map<String, String> loaded = new LinkedHashMap<>();
-    for (String name : REQUIRED_SCRIPTS) {
-      String resource = "lua/" + name;
-      try (InputStream in =
-          RedisLuaScriptRegistry.class.getClassLoader().getResourceAsStream(resource)) {
+    for (String name : SCRIPT_NAMES) {
+      String path = "lua/" + name;
+      try (InputStream in = getClass().getClassLoader().getResourceAsStream(path)) {
         if (in == null) {
-          throw new IllegalStateException("Missing required Redis Lua script: " + resource);
+          throw new IllegalStateException("Missing bundled Lua script: " + path);
         }
-        String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        if (content.isBlank()) {
-          throw new IllegalStateException("Empty Redis Lua script: " + resource);
-        }
-        loaded.put(name, content);
+        loaded.put(name, new String(in.readAllBytes(), StandardCharsets.UTF_8));
       } catch (IOException ex) {
-        throw new IllegalStateException("Failed loading Redis Lua script: " + resource, ex);
+        throw new IllegalStateException("Failed loading Lua script: " + path, ex);
       }
     }
     this.scripts = Map.copyOf(loaded);
   }
 
-  public Map<String, String> allScripts() {
-    return scripts;
-  }
-
   public String script(String name) {
-    String body = scripts.get(name);
-    if (body == null) {
+    String s = scripts.get(name);
+    if (s == null) {
       throw new IllegalArgumentException("Unknown Lua script: " + name);
     }
-    return body;
+    return s;
+  }
+
+  public Map<String, String> allScripts() {
+    return scripts;
   }
 }

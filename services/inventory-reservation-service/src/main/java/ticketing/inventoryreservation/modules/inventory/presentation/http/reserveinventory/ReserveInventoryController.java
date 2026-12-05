@@ -35,7 +35,7 @@ public final class ReserveInventoryController {
             .map(i -> new RequestedItem(i.offerId(), i.offerVersion(), i.quantity()))
             .toList();
     ReserveInventoryResult result =
-        handler.handle(
+        handler.execute(
             new ReserveInventoryCommand(
                 customerId,
                 request.campaignId(),

@@ -27,7 +27,7 @@ public final class GetPerformanceInventoryHandler {
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
-  public GetPerformanceInventoryResult handle(GetPerformanceInventoryQuery query) {
+  public GetPerformanceInventoryResult execute(GetPerformanceInventoryQuery query) {
     Objects.requireNonNull(query, "query required");
     int laneCount = laneEngine.configuredLaneCount(query.performanceId());
     Map<UUID, CategorySum> sums = new LinkedHashMap<>();
@@ -35,7 +35,8 @@ public final class GetPerformanceInventoryHandler {
 
     for (int laneId = 0; laneId < laneCount; laneId++) {
       LaneKey key = new LaneKey(query.performanceId(), laneId);
-      LaneStateSnapshot snap = laneEngine.snapshotLane(key).orElse(null);
+      // Use compact snapshot (skips loading/deserializing full reservations map!)
+      LaneStateSnapshot snap = laneEngine.snapshotLaneCompact(key).orElse(null);
       if (snap == null) {
         continue;
       }

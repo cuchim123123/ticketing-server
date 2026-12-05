@@ -22,7 +22,7 @@ public final class InitializeInventoryController {
   public ResponseEntity<InitializeInventoryResponse> initialize(
       @Valid @RequestBody InitializeInventoryRequest request) {
     InitializeInventoryResult res =
-        handler.handle(
+        handler.execute(
             new InitializeInventoryCommand(
                 request.operationId(),
                 request.performanceId(),

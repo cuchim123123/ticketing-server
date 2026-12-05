@@ -3,41 +3,46 @@ package ticketing.inventoryreservation.modules.inventory.application.commands.ex
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
-import java.util.Optional;
-import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
+import ticketing.inventoryreservation.modules.inventory.application.models.DurablePublishOutcome;
+import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.EscrowTransfer;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLease;
-import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.TransferStatus;
 
 /**
  * ADR-02 Cross-Lane Escrow Transfer Coordinator: REQUESTED -> SOURCE_DEBITED -> IN_TRANSIT ->
- * DESTINATION_CREDITED -> COMPLETED. Never credits destination without durable source debit proof;
- * idempotent on replay by transferId.
+ * DESTINATION_CREDITED -> COMPLETED. Uses the unified atomic Lua outbox + ordered publisher for all
+ * three lane mutations (source debit, destination credit, and source in-transit settlement) so
+ * retries after lost SQS ACKs never livelock.
  */
 public final class ExecuteEscrowTransferHandler {
   private final InventoryLaneEnginePort laneEngine;
-  private final FifoHandoffQueuePort fifoQueue;
+  private final DurableMutationPublisherPort publisher;
+  private final LaneOwnershipPort ownership;
   private final InventoryJournalStorePort journalStore;
   private final Clock clock;
 
   public ExecuteEscrowTransferHandler(
       InventoryLaneEnginePort laneEngine,
-      FifoHandoffQueuePort fifoQueue,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
       InventoryJournalStorePort journalStore,
       Clock clock) {
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
-    this.fifoQueue = Objects.requireNonNull(fifoQueue, "fifoQueue required");
+    this.publisher = Objects.requireNonNull(publisher, "publisher required");
+    this.ownership = Objects.requireNonNull(ownership, "ownership required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
-  public ExecuteEscrowTransferResult handle(ExecuteEscrowTransferCommand command) {
+  public ExecuteEscrowTransferResult execute(ExecuteEscrowTransferCommand command) {
     Objects.requireNonNull(command, "command required");
     Instant now = clock.instant();
     EscrowTransfer transfer =
@@ -73,57 +78,48 @@ public final class ExecuteEscrowTransferHandler {
     LaneKey srcKey = new LaneKey(command.performanceId(), command.sourceLaneId());
     LaneKey dstKey = new LaneKey(command.performanceId(), command.destinationLaneId());
 
-    // Step 1: Source debit (G/D -> T in-transit) + durable handoff proof BEFORE crediting dest
+    // Step 1: Source debit (G/D -> T) + durable prefix ACK before crediting destination
     if (transfer.status() == TransferStatus.REQUESTED) {
-      final EscrowTransfer currentTransfer = transfer;
-      transfer =
-          laneEngine.executeSerialized(
+      LaneLease srcLease = ownership.requireOwnedActiveLease(srcKey, clock.instant());
+      publisher.checkBackpressure(srcKey);
+      LaneMutationReceipt debitReceipt =
+          laneEngine.executeTransferSourceDebit(
               srcKey,
-              () -> {
-                LaneLease srcLease = requireActiveLease(srcKey, now);
-                Optional<MutationBatch> debitBatch =
-                    laneEngine.executeTransferSourceDebit(
-                        srcKey,
-                        srcLease.epoch(),
-                        srcLease.ownerInstanceId(),
-                        command.transferId(),
-                        command.categoryId(),
-                        command.offerId(),
-                        command.sourceType(),
-                        command.quantity(),
-                        command.quotaQuantity(),
-                        now);
-                if (debitBatch.isPresent()) {
-                  boolean ack = fifoQueue.sendMutationBatch(debitBatch.get(), clock.instant());
-                  if (!ack) {
-                    return currentTransfer;
-                  }
-                  laneEngine.markDurableAck(srcKey, srcLease.epoch(), debitBatch.get().toSeq());
-                  EscrowTransfer updated =
-                      new EscrowTransfer(
-                          currentTransfer.transferId(),
-                          currentTransfer.performanceId(),
-                          currentTransfer.sourceLaneId(),
-                          currentTransfer.destinationLaneId(),
-                          currentTransfer.categoryId(),
-                          currentTransfer.offerId(),
-                          currentTransfer.sourceType(),
-                          currentTransfer.quantity(),
-                          currentTransfer.quotaQuantity(),
-                          TransferStatus.SOURCE_DEBITED,
-                          srcLease.epoch(),
-                          debitBatch.get().toSeq(),
-                          null,
-                          null,
-                          clock.instant());
-                  journalStore.saveTransfer(updated);
-                  return updated;
-                }
-                return currentTransfer;
-              });
-      if (transfer.status() == TransferStatus.REQUESTED) {
-        return toResult(transfer);
+              srcLease.epoch(),
+              srcLease.ownerInstanceId(),
+              command.transferId(),
+              command.categoryId(),
+              command.offerId(),
+              command.sourceType(),
+              command.quantity(),
+              command.quotaQuantity(),
+              clock.instant());
+      if (!debitReceipt.alreadyAcked()) {
+        DurablePublishOutcome ack =
+            publisher.awaitDurablePrefix(
+                srcKey, srcLease, debitReceipt.sequence(), clock.instant());
+        if (!ack.acknowledged()) {
+          return toResult(transfer);
+        }
       }
+      transfer =
+          new EscrowTransfer(
+              transfer.transferId(),
+              transfer.performanceId(),
+              transfer.sourceLaneId(),
+              transfer.destinationLaneId(),
+              transfer.categoryId(),
+              transfer.offerId(),
+              transfer.sourceType(),
+              transfer.quantity(),
+              transfer.quotaQuantity(),
+              TransferStatus.SOURCE_DEBITED,
+              debitReceipt.epoch(),
+              debitReceipt.sequence(),
+              null,
+              null,
+              clock.instant());
+      journalStore.saveTransfer(transfer);
     }
 
     if (transfer.status() == TransferStatus.SOURCE_DEBITED) {
@@ -147,74 +143,83 @@ public final class ExecuteEscrowTransferHandler {
       journalStore.saveTransfer(transfer);
     }
 
-    // Step 2: Destination credit ONLY with durable sourceDebitProof
+    // Step 2: Destination credit ONLY with durable source debit proof
     if (transfer.status() == TransferStatus.IN_TRANSIT) {
       if (transfer.sourceDebitEpoch() == null || transfer.sourceDebitSeq() == null) {
         throw new InventoryDomainException(
             InventoryErrorCode.MISSING_SOURCE_DEBIT_PROOF,
             "Cannot credit destination without durable source debit proof");
       }
-      final EscrowTransfer currentTransfer = transfer;
       String proof =
-          currentTransfer.transferId()
+          transfer.transferId()
               + ":"
-              + currentTransfer.sourceDebitEpoch()
+              + transfer.sourceDebitEpoch()
               + ":"
-              + currentTransfer.sourceDebitSeq();
-      transfer =
-          laneEngine.executeSerialized(
+              + transfer.sourceDebitSeq();
+      LaneLease dstLease = ownership.requireOwnedActiveLease(dstKey, clock.instant());
+      publisher.checkBackpressure(dstKey);
+      LaneMutationReceipt creditReceipt =
+          laneEngine.executeTransferDestinationCredit(
               dstKey,
-              () -> {
-                LaneLease dstLease = requireActiveLease(dstKey, clock.instant());
-                Optional<MutationBatch> creditBatch =
-                    laneEngine.executeTransferDestinationCredit(
-                        dstKey,
-                        dstLease.epoch(),
-                        dstLease.ownerInstanceId(),
-                        command.transferId(),
-                        proof,
-                        command.categoryId(),
-                        command.offerId(),
-                        command.sourceType(),
-                        command.quantity(),
-                        command.quotaQuantity(),
-                        clock.instant());
-                if (creditBatch.isPresent()) {
-                  boolean ack = fifoQueue.sendMutationBatch(creditBatch.get(), clock.instant());
-                  if (!ack) {
-                    return currentTransfer;
-                  }
-                  laneEngine.markDurableAck(dstKey, dstLease.epoch(), creditBatch.get().toSeq());
-                  EscrowTransfer updated =
-                      new EscrowTransfer(
-                          currentTransfer.transferId(),
-                          currentTransfer.performanceId(),
-                          currentTransfer.sourceLaneId(),
-                          currentTransfer.destinationLaneId(),
-                          currentTransfer.categoryId(),
-                          currentTransfer.offerId(),
-                          currentTransfer.sourceType(),
-                          currentTransfer.quantity(),
-                          currentTransfer.quotaQuantity(),
-                          TransferStatus.DESTINATION_CREDITED,
-                          currentTransfer.sourceDebitEpoch(),
-                          currentTransfer.sourceDebitSeq(),
-                          dstLease.epoch(),
-                          creditBatch.get().toSeq(),
-                          clock.instant());
-                  journalStore.saveTransfer(updated);
-                  return updated;
-                }
-                return currentTransfer;
-              });
-      if (transfer.status() == TransferStatus.IN_TRANSIT) {
-        return toResult(transfer);
+              dstLease.epoch(),
+              dstLease.ownerInstanceId(),
+              command.transferId(),
+              proof,
+              command.categoryId(),
+              command.offerId(),
+              command.sourceType(),
+              command.quantity(),
+              command.quotaQuantity(),
+              clock.instant());
+      if (!creditReceipt.alreadyAcked()) {
+        DurablePublishOutcome ack =
+            publisher.awaitDurablePrefix(
+                dstKey, dstLease, creditReceipt.sequence(), clock.instant());
+        if (!ack.acknowledged()) {
+          return toResult(transfer);
+        }
       }
+      transfer =
+          new EscrowTransfer(
+              transfer.transferId(),
+              transfer.performanceId(),
+              transfer.sourceLaneId(),
+              transfer.destinationLaneId(),
+              transfer.categoryId(),
+              transfer.offerId(),
+              transfer.sourceType(),
+              transfer.quantity(),
+              transfer.quotaQuantity(),
+              TransferStatus.DESTINATION_CREDITED,
+              transfer.sourceDebitEpoch(),
+              transfer.sourceDebitSeq(),
+              creditReceipt.epoch(),
+              creditReceipt.sequence(),
+              clock.instant());
+      journalStore.saveTransfer(transfer);
     }
 
+    // Step 3: Fenced, journaled settlement of source lane in-transit bucket (T -= qty, C -= qty)
     if (transfer.status() == TransferStatus.DESTINATION_CREDITED) {
-      laneEngine.completeTransferSourceInTransit(
-          srcKey, transfer.transferId(), transfer.categoryId(), transfer.quantity());
+      LaneLease srcLease = ownership.requireOwnedActiveLease(srcKey, clock.instant());
+      publisher.checkBackpressure(srcKey);
+      LaneMutationReceipt completeReceipt =
+          laneEngine.executeCompleteTransferInTransit(
+              srcKey,
+              srcLease.epoch(),
+              srcLease.ownerInstanceId(),
+              transfer.transferId(),
+              transfer.categoryId(),
+              transfer.quantity(),
+              clock.instant());
+      if (!completeReceipt.alreadyAcked()) {
+        DurablePublishOutcome ack =
+            publisher.awaitDurablePrefix(
+                srcKey, srcLease, completeReceipt.sequence(), clock.instant());
+        if (!ack.acknowledged()) {
+          return toResult(transfer);
+        }
+      }
       transfer =
           new EscrowTransfer(
               transfer.transferId(),
@@ -235,17 +240,6 @@ public final class ExecuteEscrowTransferHandler {
       journalStore.saveTransfer(transfer);
     }
     return toResult(transfer);
-  }
-
-  private LaneLease requireActiveLease(LaneKey key, Instant now) {
-    return journalStore
-        .findLease(key)
-        .filter(l -> l.isValidAt(now))
-        .orElseThrow(
-            () ->
-                new InventoryDomainException(
-                    InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-                    "Active lease unavailable on lane " + key.fifoGroupId()));
   }
 
   private static ExecuteEscrowTransferResult toResult(EscrowTransfer t) {

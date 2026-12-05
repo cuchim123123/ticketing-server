@@ -20,6 +20,7 @@ public record OfferPolicy(
     Instant checkInClosesAt,
     int checkoutDurationSeconds,
     int customerLimit,
+    int performanceCustomerLimit,
     boolean requiresPermit,
     boolean active) {
   public OfferPolicy {
@@ -36,5 +37,91 @@ public record OfferPolicy(
     if (priceMinorUnits < 0 || checkoutDurationSeconds <= 0 || customerLimit <= 0) {
       throw new IllegalArgumentException("Invalid offer policy bounds");
     }
+    if (performanceCustomerLimit <= 0) {
+      performanceCustomerLimit = customerLimit;
+    }
+  }
+
+  public OfferPolicy(
+      UUID offerId,
+      UUID campaignId,
+      UUID performanceId,
+      UUID categoryId,
+      long offerVersion,
+      long priceMinorUnits,
+      String currency,
+      InventorySourceType sourceType,
+      Integer quantityCap,
+      Instant startsAt,
+      Instant endsAt,
+      Instant lastSellableAt,
+      Instant checkInClosesAt,
+      int checkoutDurationSeconds,
+      int customerLimit,
+      boolean requiresPermit,
+      boolean active) {
+    this(
+        offerId,
+        campaignId,
+        performanceId,
+        categoryId,
+        offerVersion,
+        priceMinorUnits,
+        currency,
+        sourceType,
+        quantityCap,
+        startsAt,
+        endsAt,
+        lastSellableAt,
+        checkInClosesAt,
+        checkoutDurationSeconds,
+        customerLimit,
+        customerLimit,
+        requiresPermit,
+        active);
+  }
+
+  public OfferPolicy withQuantityCap(Integer laneQuantityCap) {
+    return new OfferPolicy(
+        offerId,
+        campaignId,
+        performanceId,
+        categoryId,
+        offerVersion,
+        priceMinorUnits,
+        currency,
+        sourceType,
+        laneQuantityCap,
+        startsAt,
+        endsAt,
+        lastSellableAt,
+        checkInClosesAt,
+        checkoutDurationSeconds,
+        customerLimit,
+        performanceCustomerLimit,
+        requiresPermit,
+        active);
+  }
+
+  public OfferPolicy deactivated() {
+    return new OfferPolicy(
+        offerId,
+        campaignId,
+        performanceId,
+        categoryId,
+        offerVersion,
+        priceMinorUnits,
+        currency,
+        sourceType,
+        quantityCap,
+        startsAt,
+        endsAt,
+        lastSellableAt,
+        checkInClosesAt,
+        checkoutDurationSeconds,
+        customerLimit,
+        performanceCustomerLimit,
+        requiresPermit,
+        false);
   }
 }

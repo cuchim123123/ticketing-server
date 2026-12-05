@@ -20,7 +20,7 @@ public final class GetReservationOperationHandler {
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
   }
 
-  public GetReservationOperationResult handle(GetReservationOperationQuery query) {
+  public GetReservationOperationResult execute(GetReservationOperationQuery query) {
     Objects.requireNonNull(query, "query required");
     Optional<ReservationSnapshot> journaled =
         journalStore.findJournaledOperation(query.operationId());

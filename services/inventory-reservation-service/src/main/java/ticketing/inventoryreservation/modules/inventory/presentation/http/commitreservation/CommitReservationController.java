@@ -25,7 +25,7 @@ public final class CommitReservationController {
       @PathVariable("reservationId") UUID reservationId,
       @Valid @RequestBody CommitReservationRequest request) {
     CommitReservationResult res =
-        handler.handle(
+        handler.execute(
             new CommitReservationCommand(
                 request.operationId(), request.performanceId(), request.laneId(), reservationId));
     return ResponseEntity.ok(

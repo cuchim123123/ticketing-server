@@ -6,10 +6,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
@@ -23,16 +26,10 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Seal
 /**
  * Production AWS SDK v2 SQS FIFO ordered handoff adapter (inventory.persistence.fifo).
  *
- * <p>Enforces ADR-01:
- *
- * <ul>
- *   <li>Single {@code SendMessage} per immutable {@code MUTATION_BATCH} or same-group {@code SEAL}
- *       (never {@code SendMessageBatch}).
- *   <li>Stable {@code MessageGroupId = performanceId:laneId} (no epoch suffix).
- *   <li>Explicit deterministic {@code MessageDeduplicationId}.
- *   <li>Returns {@code false} on broker timeout/error so caller responds {@code 202 PROCESSING}
- *       instead of {@code 201 HELD}.
- * </ul>
+ * <p>Surfaces malformed JSON messages as explicit {@link HandoffEnvelope#malformed} envelopes so
+ * the persistence worker durably stages raw payload + broker metadata into DynamoDB poison staging
+ * and quarantines the affected lane before deletion (never silently skipping or head-of-line
+ * blocking forever).
  */
 public final class AwsSqsFifoHandoffQueueAdapter implements FifoHandoffQueuePort {
   private static final Logger LOGGER = LoggerFactory.getLogger(AwsSqsFifoHandoffQueueAdapter.class);
@@ -40,13 +37,24 @@ public final class AwsSqsFifoHandoffQueueAdapter implements FifoHandoffQueuePort
   private final SqsClient sqsClient;
   private final String queueName;
   private final ObjectMapper objectMapper;
+  private final int receiveWaitSeconds;
+  private final AtomicLong totalReceiveCalls = new AtomicLong();
+  private final AtomicLong totalReceiveNanos = new AtomicLong();
+  private final AtomicLong totalDeleteCalls = new AtomicLong();
+  private final AtomicLong totalDeleteNanos = new AtomicLong();
   private volatile String resolvedQueueUrl;
 
   public AwsSqsFifoHandoffQueueAdapter(
       SqsClient sqsClient, String queueName, ObjectMapper objectMapper) {
+    this(sqsClient, queueName, objectMapper, 1);
+  }
+
+  public AwsSqsFifoHandoffQueueAdapter(
+      SqsClient sqsClient, String queueName, ObjectMapper objectMapper, int receiveWaitSeconds) {
     this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient required");
     this.queueName = Objects.requireNonNull(queueName, "queueName required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required");
+    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.receiveWaitSeconds = Math.max(0, Math.min(20, receiveWaitSeconds));
   }
 
   @Override
@@ -108,25 +116,42 @@ public final class AwsSqsFifoHandoffQueueAdapter implements FifoHandoffQueuePort
   public List<HandoffEnvelope> receive(int maxMessages) {
     int limit = Math.max(1, Math.min(10, maxMessages));
     try {
+      long recvStart = System.nanoTime();
       List<Message> messages =
           sqsClient
               .receiveMessage(
                   ReceiveMessageRequest.builder()
                       .queueUrl(queueUrl())
                       .maxNumberOfMessages(limit)
-                      .waitTimeSeconds(1)
+                      .waitTimeSeconds(receiveWaitSeconds)
                       .messageSystemAttributeNamesWithStrings(
                           "MessageGroupId", "MessageDeduplicationId")
                       .build())
               .messages();
+      totalReceiveCalls.incrementAndGet();
+      totalReceiveNanos.addAndGet(System.nanoTime() - recvStart);
       List<HandoffEnvelope> result = new ArrayList<>(messages.size());
       for (Message msg : messages) {
+        String groupId = msg.attributesAsStrings().getOrDefault("MessageGroupId", "unknown");
+        String dedupeId =
+            msg.attributesAsStrings().getOrDefault("MessageDeduplicationId", msg.messageId());
         try {
           StoredHandoffPayload parsed =
               objectMapper.readValue(msg.body(), StoredHandoffPayload.class);
-          String groupId = msg.attributesAsStrings().getOrDefault("MessageGroupId", "unknown");
-          String dedupeId =
-              msg.attributesAsStrings().getOrDefault("MessageDeduplicationId", msg.messageId());
+          if (parsed == null
+              || (parsed.mutationBatch() == null && parsed.sealMarker() == null)
+              || (parsed.mutationBatch() != null && parsed.sealMarker() != null)) {
+            result.add(
+                HandoffEnvelope.malformed(
+                    msg.messageId(),
+                    msg.receiptHandle(),
+                    groupId,
+                    dedupeId,
+                    msg.body(),
+                    "INVALID_ENVELOPE_STRUCTURE",
+                    Instant.now()));
+            continue;
+          }
           result.add(
               new HandoffEnvelope(
                   msg.messageId(),
@@ -135,9 +160,25 @@ public final class AwsSqsFifoHandoffQueueAdapter implements FifoHandoffQueuePort
                   dedupeId,
                   parsed.mutationBatch(),
                   parsed.sealMarker(),
-                  parsed.enqueuedAt() != null ? parsed.enqueuedAt() : Instant.now()));
-        } catch (JsonProcessingException ex) {
-          LOGGER.error("Corrupt SQS FIFO message id={} body parse failed", msg.messageId(), ex);
+                  parsed.enqueuedAt() != null ? parsed.enqueuedAt() : Instant.now(),
+                  false,
+                  msg.body(),
+                  null));
+        } catch (JsonProcessingException | IllegalArgumentException ex) {
+          LOGGER.error(
+              "Malformed SQS FIFO message id={} groupId={}: {}",
+              msg.messageId(),
+              groupId,
+              ex.getMessage());
+          result.add(
+              HandoffEnvelope.malformed(
+                  msg.messageId(),
+                  msg.receiptHandle(),
+                  groupId,
+                  dedupeId,
+                  msg.body(),
+                  "JSON_PARSE_ERROR:" + ex.getMessage(),
+                  Instant.now()));
         }
       }
       return result;
@@ -152,8 +193,49 @@ public final class AwsSqsFifoHandoffQueueAdapter implements FifoHandoffQueuePort
     if (receiptHandle == null || receiptHandle.isBlank()) {
       return;
     }
+    long delStart = System.nanoTime();
     sqsClient.deleteMessage(
         DeleteMessageRequest.builder().queueUrl(queueUrl()).receiptHandle(receiptHandle).build());
+    totalDeleteCalls.incrementAndGet();
+    totalDeleteNanos.addAndGet(System.nanoTime() - delStart);
+  }
+
+  @Override
+  public void deleteMessages(List<String> receiptHandles) {
+    List<String> valid = receiptHandles.stream().filter(h -> h != null && !h.isBlank()).toList();
+    if (valid.isEmpty()) {
+      return;
+    }
+    if (valid.size() == 1) {
+      deleteMessage(valid.getFirst());
+      return;
+    }
+    for (int i = 0; i < valid.size(); i += 10) {
+      int end = Math.min(valid.size(), i + 10);
+      List<DeleteMessageBatchRequestEntry> entries = new ArrayList<>(end - i);
+      for (int j = i; j < end; j++) {
+        entries.add(
+            DeleteMessageBatchRequestEntry.builder()
+                .id("d" + j)
+                .receiptHandle(valid.get(j))
+                .build());
+      }
+      long delStart = System.nanoTime();
+      sqsClient.deleteMessageBatch(
+          DeleteMessageBatchRequest.builder().queueUrl(queueUrl()).entries(entries).build());
+      totalDeleteCalls.incrementAndGet();
+      totalDeleteNanos.addAndGet(System.nanoTime() - delStart);
+    }
+  }
+
+  public double averageReceiveMillis() {
+    long c = totalReceiveCalls.get();
+    return c == 0 ? 0.0 : (totalReceiveNanos.get() / 1_000_000.0) / c;
+  }
+
+  public double averageDeleteMillis() {
+    long c = totalDeleteCalls.get();
+    return c == 0 ? 0.0 : (totalDeleteNanos.get() / 1_000_000.0) / c;
   }
 
   private String queueUrl() {

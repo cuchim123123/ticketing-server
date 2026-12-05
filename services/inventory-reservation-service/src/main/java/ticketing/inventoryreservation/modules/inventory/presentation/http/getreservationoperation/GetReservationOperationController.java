@@ -19,7 +19,7 @@ public final class GetReservationOperationController {
   @GetMapping("/api/v1/reservations/operations/{operationId}")
   public ResponseEntity<GetReservationOperationResponse> getOperation(
       @PathVariable("operationId") String operationId) {
-    var op = handler.handle(new GetReservationOperationQuery(operationId)).operation();
+    var op = handler.execute(new GetReservationOperationQuery(operationId)).operation();
     var lines =
         op.lines().stream()
             .map(

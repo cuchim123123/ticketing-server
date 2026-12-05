@@ -25,7 +25,7 @@ public final class ReleaseReservationController {
       @PathVariable("reservationId") UUID reservationId,
       @Valid @RequestBody ReleaseReservationRequest request) {
     ReleaseReservationResult res =
-        handler.handle(
+        handler.execute(
             new ReleaseReservationCommand(
                 request.operationId(),
                 request.performanceId(),

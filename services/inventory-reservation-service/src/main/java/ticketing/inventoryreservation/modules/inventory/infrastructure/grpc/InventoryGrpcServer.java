@@ -127,7 +127,7 @@ public final class InventoryGrpcServer {
       JsonNode node = toJsonNode(request);
       String operationId = node.path("operationId").asText("");
       GetReservationOperationResult res =
-          reservationOperationHandler.handle(new GetReservationOperationQuery(operationId));
+          reservationOperationHandler.execute(new GetReservationOperationQuery(operationId));
       responseObserver.onNext(toStruct(res));
       responseObserver.onCompleted();
     } catch (InventoryDomainException ex) {
@@ -144,7 +144,7 @@ public final class InventoryGrpcServer {
       JsonNode node = toJsonNode(request);
       UUID performanceId = UUID.fromString(node.path("performanceId").asText());
       GetPerformanceInventoryResult res =
-          performanceInventoryHandler.handle(new GetPerformanceInventoryQuery(performanceId));
+          performanceInventoryHandler.execute(new GetPerformanceInventoryQuery(performanceId));
       responseObserver.onNext(toStruct(res));
       responseObserver.onCompleted();
     } catch (IllegalArgumentException ex) {
@@ -181,7 +181,7 @@ public final class InventoryGrpcServer {
     try {
       JsonNode node = toJsonNode(request);
       ManageGrantBindingResult res =
-          manageGrantBindingHandler.handle(
+          manageGrantBindingHandler.execute(
               new ManageGrantBindingCommand(
                   node.path("operationId").asText(),
                   UUID.fromString(node.path("performanceId").asText()),

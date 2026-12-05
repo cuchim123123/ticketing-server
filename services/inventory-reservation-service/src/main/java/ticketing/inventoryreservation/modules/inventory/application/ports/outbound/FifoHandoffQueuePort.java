@@ -24,4 +24,10 @@ public interface FifoHandoffQueuePort {
   List<HandoffEnvelope> receive(int maxMessages);
 
   void deleteMessage(String receiptHandle);
+
+  default void deleteMessages(List<String> receiptHandles) {
+    for (String handle : receiptHandles) {
+      deleteMessage(handle);
+    }
+  }
 }

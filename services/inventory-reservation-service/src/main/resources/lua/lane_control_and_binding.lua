@@ -1,49 +1,72 @@
--- Fence lane (ADR-01) or manage grant binding install/revoke (ADR-03) atomically in co-located slot.
--- KEYS[1]: meta, KEYS[2]: permits, KEYS[3]: ops, KEYS[4]: pending
--- ARGV[1]: action (FENCE_LANE | INSTALL_BINDING | REVOKE_BINDING | FINALIZE_GUARD)
--- ARGV[2]: expectedEpoch, ARGV[3]: nowEpochSec, ARGV[4]: operationId, ARGV[5]: targetKey, ARGV[6]: expectedValue, ARGV[7]: payloadHash
+-- Lane control (FENCE_LANE) and atomic permit binding management (INSTALL_BINDING / REVOKE_BINDING)
+-- with full transactional outbox recording so bindings advance the journal cleanly without creating gaps.
+-- KEYS[1]: meta, KEYS[2]: permits, KEYS[3]: ops, KEYS[4]: outbox
+-- ARGV[1]: action (FENCE_LANE|INSTALL_BINDING|REVOKE_BINDING), ARGV[2]: expectedEpoch, ARGV[3]: expectedOwner,
+-- ARGV[4]: nowMs, ARGV[5]: opId, ARGV[6]: bindingKey, ARGV[7]: payloadHash, ARGV[8]: detailJson
 
 local action = ARGV[1]
 local expectedEpoch = tonumber(ARGV[2])
-local nowSec = tonumber(ARGV[3])
-local opId = ARGV[4]
-local targetKey = ARGV[5]
+local expectedOwner = ARGV[3]
+local nowMs = tonumber(ARGV[4])
+local opId = ARGV[5]
+local bindingKey = ARGV[6]
 local payloadHash = ARGV[7]
+local detailJson = ARGV[8]
 
-local currentEpoch = tonumber(redis.call("HGET", KEYS[1], "epoch") or "0")
-if action == "FENCE_LANE" then
-  if currentEpoch ~= expectedEpoch then
-    return {"ERR", "LANE_FENCED_OR_STALE_EPOCH"}
-  end
-  redis.call("HSET", KEYS[1], "status", "FENCING", "updatedAt", tostring(nowSec))
-  return {"OK", "FENCED", tostring(currentEpoch)}
+if not action or not expectedEpoch or expectedEpoch < 1 or not nowMs then
+  return {"ERR", "INVALID_ARGUMENTS"}
 end
 
-if redis.call("HGET", KEYS[1], "status") ~= "ACTIVE" or currentEpoch ~= expectedEpoch then
+local status = redis.call("HGET", KEYS[1], "status")
+local currentEpoch = tonumber(redis.call("HGET", KEYS[1], "epoch") or "0")
+
+if action == "FENCE_LANE" then
+  if not status then
+    return {"OK", "ALREADY_ABSENT"}
+  end
+  if currentEpoch > expectedEpoch then
+    return {"ERR", "LANE_FENCED_OR_STALE_EPOCH"}
+  end
+  redis.call("HSET", KEYS[1], "status", "FENCED", "updatedAt", tostring(nowMs))
+  return {"OK", "FENCED"}
+end
+
+if not expectedOwner or expectedOwner == "" or not opId or opId == "" or not bindingKey or bindingKey == "" then
+  return {"ERR", "INVALID_ARGUMENTS"}
+end
+
+local currentOwner = redis.call("HGET", KEYS[1], "owner") or ""
+if status ~= "ACTIVE" or currentEpoch ~= expectedEpoch or currentOwner ~= expectedOwner then
   return {"ERR", "LANE_FENCED_OR_STALE_EPOCH"}
 end
 
-local existing = redis.call("HGET", KEYS[3], opId)
-if existing then
-  return {"OK", "REPLAY", existing}
+local existingOp = redis.call("HGET", KEYS[3], opId)
+if existingOp then
+  local curAcked = redis.call("HGET", KEYS[1], "ackedSeq") or "0"
+  return {"OK", "REPLAY", existingOp, curAcked}
 end
 
-local outcome = "APPLIED"
+local cur = redis.call("HGET", KEYS[2], bindingKey)
+local outcome = nil
+local mutType = nil
+
 if action == "INSTALL_BINDING" then
-  local cur = redis.call("HGET", KEYS[2], targetKey)
+  mutType = "INSTALL_BINDING"
   if not cur then
-    redis.call("HSET", KEYS[2], targetKey, "ACTIVE")
+    redis.call("HSET", KEYS[2], bindingKey, "ACTIVE")
+    outcome = "INSTALLED"
+  elseif cur == "ACTIVE" then
     outcome = "INSTALLED"
   else
     outcome = cur
   end
 elseif action == "REVOKE_BINDING" then
-  local cur = redis.call("HGET", KEYS[2], targetKey)
-  if cur and string.sub(cur, 1, 9) == "CONSUMED:" then
-    outcome = "ALREADY_CONSUMED"
-  else
-    redis.call("HSET", KEYS[2], targetKey, "REVOKED")
+  mutType = "REVOKE_BINDING"
+  if not cur or cur == "ACTIVE" or cur == "REVOKED" then
+    redis.call("HSET", KEYS[2], bindingKey, "REVOKED")
     outcome = "UNUSED_REVOKED"
+  else
+    outcome = "ALREADY_CONSUMED"
   end
 else
   return {"ERR", "UNKNOWN_ACTION"}
@@ -51,8 +74,29 @@ end
 
 local seq = tonumber(redis.call("HGET", KEYS[1], "seq") or "0") + 1
 local priorHash = redis.call("HGET", KEYS[1], "endHash") or "GENESIS"
-local endHash = redis.sha1hex(priorHash .. "|" .. tostring(currentEpoch) .. "|" .. tostring(seq) .. "|" .. payloadHash)
-redis.call("HSET", KEYS[1], "seq", tostring(seq), "priorHash", priorHash, "endHash", endHash, "updatedAt", tostring(nowSec))
-redis.call("HSET", KEYS[3], opId, outcome)
-redis.call("RPUSH", KEYS[4], tostring(currentEpoch) .. "|" .. tostring(seq) .. "|" .. action .. "|" .. opId .. "|" .. payloadHash .. "|" .. priorHash .. "|" .. endHash .. "|" .. tostring(nowSec))
-return {"OK", outcome, tostring(seq), priorHash, endHash}
+local endHash = redis.sha1hex(priorHash .. "|" .. tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|" .. payloadHash)
+
+redis.call("HSET", KEYS[1],
+  "seq", tostring(seq),
+  "priorHash", priorHash,
+  "endHash", endHash,
+  "updatedAt", tostring(nowMs))
+
+local opValue = tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|" .. outcome
+redis.call("HSET", KEYS[3], opId, opValue)
+
+local outboxJson = cjson.encode({
+  epoch = expectedEpoch,
+  sequence = seq,
+  ownerInstanceId = expectedOwner,
+  operationId = opId,
+  mutationType = mutType,
+  payloadHash = payloadHash,
+  priorHash = priorHash,
+  endHash = endHash,
+  logicalTimeMillis = nowMs,
+  detailJson = detailJson
+})
+redis.call("HSET", KEYS[4], tostring(seq), outboxJson)
+
+return {"OK", outcome, tostring(expectedEpoch), tostring(seq), priorHash, endHash}

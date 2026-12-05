@@ -22,7 +22,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7001 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -42,7 +42,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7002 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -62,7 +62,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7003 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -82,7 +82,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7004 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -102,7 +102,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7005 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -122,7 +122,7 @@ services:
       - -ec
       - >-
         exec redis-server --port 7006 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
