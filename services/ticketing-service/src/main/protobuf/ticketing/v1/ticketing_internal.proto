@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package ticketing.ticketing.v1;
+
+option java_multiple_files = true;
+option java_package = "ticketing.contracts.ticketing.v1";
+
+service TicketingInternalService {
+  rpc GetBookingEntitlementStatus(GetBookingEntitlementStatusRequest) returns (GetBookingEntitlementStatusResponse);
+  rpc ExportEntitlementsSnapshot(ExportEntitlementsSnapshotRequest) returns (ExportEntitlementsSnapshotResponse);
+}
+
+message GetBookingEntitlementStatusRequest {
+  string booking_id = 1;
+}
+
+message GetBookingEntitlementStatusResponse {
+  string booking_id = 1;
+  string performance_id = 2;
+  string customer_id = 3;
+  string entitlement_status = 4;
+  string availability_status = 5;
+  string available_verified_at = 6;
+  string blocked_at = 7;
+  int32 ticket_count = 8;
+  int64 version = 9;
+}
+
+message ExportEntitlementsSnapshotRequest {
+  string cursor = 1;
+  int32 page_size = 2;
+}
+
+message ExportEntitlementsSnapshotResponse {
+  repeated GetBookingEntitlementStatusResponse entitlements = 1;
+  string next_cursor = 2;
+  int64 snapshot_watermark = 3;
+}

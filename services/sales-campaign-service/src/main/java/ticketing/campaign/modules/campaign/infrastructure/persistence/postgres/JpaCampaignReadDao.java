@@ -49,6 +49,42 @@ public final class JpaCampaignReadDao implements CampaignReadPort {
         .map(entity -> loadOffers(entity.getId(), isOrganizerAdmin));
   }
 
+  @Override
+  public List<SalesCampaignView> listAllCampaignViews() {
+    return campaignRepository.findAll().stream()
+        .flatMap(entity -> toVisibleView(entity, true, Set.of()).stream())
+        .toList();
+  }
+
+  @Override
+  public List<CampaignOfferView> listEffectiveOffersByPerformanceId(UUID performanceId) {
+    return offerRepository.findByPerformanceId(performanceId).stream()
+        .filter(row -> "ACTIVE".equals(row.getStatus()))
+        .filter(
+            row ->
+                campaignRepository
+                    .findById(row.getCampaignId())
+                    .map(c -> "ACTIVE".equals(c.getStatus()))
+                    .orElse(false))
+        .map(
+            row ->
+                new CampaignOfferView(
+                    row.getId(),
+                    row.getCampaignId(),
+                    row.getPerformanceId(),
+                    row.getCategoryId(),
+                    row.getPriceAmount(),
+                    row.getCurrency(),
+                    row.getInventorySourceType(),
+                    row.getRequestedAllocationQuantity(),
+                    row.getQuantityCap(),
+                    row.getStatus(),
+                    row.getVersion(),
+                    row.getCreatedAt(),
+                    row.getUpdatedAt()))
+        .toList();
+  }
+
   private Optional<SalesCampaignView> toVisibleView(
       SalesCampaignJpaEntity entity, boolean isOrganizerAdmin, Set<UUID> callerGroupIds) {
     if (!isOrganizerAdmin && !isPubliclyVisibleStatus(entity.getStatus())) {

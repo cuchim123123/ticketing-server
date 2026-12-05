@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package ticketing.campaign.v1;
+
+option java_multiple_files = true;
+option java_package = "ticketing.contracts.campaign.v1";
+
+service CampaignInternalService {
+  rpc GetEffectiveCampaign(GetEffectiveCampaignRequest) returns (GetEffectiveCampaignResponse);
+  rpc ListEffectivePerformanceOffers(ListEffectivePerformanceOffersRequest) returns (ListEffectivePerformanceOffersResponse);
+  rpc ExportCampaignSnapshot(ExportCampaignSnapshotRequest) returns (ExportCampaignSnapshotResponse);
+}
+
+message GetEffectiveCampaignRequest {
+  string campaign_id = 1;
+}
+
+message GetEffectiveCampaignResponse {
+  string campaign_id = 1;
+  string event_id = 2;
+  string name = 3;
+  string visibility = 4;
+  repeated string eligible_customer_group_ids = 5;
+  string starts_at = 6;
+  string ends_at = 7;
+  string admission_mode = 8;
+  string queue_order_policy = 9;
+  string prequeue_opens_at = 10;
+  int32 permit_ttl_seconds = 11;
+  int32 customer_limit = 12;
+  string status = 13;
+  int64 effective_revision = 14;
+  repeated EffectiveOffer offers = 15;
+}
+
+message EffectiveOffer {
+  string offer_id = 1;
+  string campaign_id = 2;
+  string performance_id = 3;
+  string category_id = 4;
+  int64 price_amount = 5;
+  string currency = 6;
+  string inventory_source_type = 7;
+  int32 requested_allocation_quantity = 8;
+  int32 quantity_cap = 9;
+  string status = 10;
+  int64 version = 11;
+}
+
+message ListEffectivePerformanceOffersRequest {
+  string performance_id = 1;
+}
+
+message ListEffectivePerformanceOffersResponse {
+  repeated EffectiveOffer offers = 1;
+}
+
+message ExportCampaignSnapshotRequest {
+  string cursor = 1;
+  int32 page_size = 2;
+}
+
+message ExportCampaignSnapshotResponse {
+  repeated GetEffectiveCampaignResponse campaigns = 1;
+  string next_cursor = 2;
+  int64 snapshot_watermark = 3;
+}

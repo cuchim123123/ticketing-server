@@ -11,7 +11,9 @@ public record AdmissionInfrastructureProperties(
     String redisPassword,
     String inventoryGrpcHost,
     int inventoryGrpcPort,
+    String grpcBindAddress,
     int grpcPort,
+    String grpcInternalAuthToken,
     String awsRegion,
     String sqsEndpoint,
     String awsAccessKey,
@@ -43,8 +45,18 @@ public record AdmissionInfrastructureProperties(
     return inventoryGrpcPort > 0 ? inventoryGrpcPort : 9181;
   }
 
+  public String effectiveGrpcBindAddress() {
+    return grpcBindAddress != null && !grpcBindAddress.isBlank()
+        ? grpcBindAddress.trim()
+        : "127.0.0.1";
+  }
+
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9186;
+  }
+
+  public String effectiveGrpcInternalAuthToken() {
+    return grpcInternalAuthToken == null ? "" : grpcInternalAuthToken.trim();
   }
 
   public boolean effectiveKafkaRelayEnabled() {

@@ -38,7 +38,9 @@ function Assert-FoundationArchive(
                     $entry -match 'TestProbe') {
                     throw "Test or fixture entry leaked into service JAR: $entry"
                 }
-                if ($entry.EndsWith('.class') -and $basePath -and -not $entry.StartsWith($basePath)) {
+                if ($entry.EndsWith('.class') -and $basePath -and
+                    -not $entry.StartsWith($basePath) -and
+                    -not $entry.StartsWith('BOOT-INF/classes/ticketing/contracts/')) {
                     throw "Unexpected class outside service namespace in JAR: $entry"
                 }
                 continue

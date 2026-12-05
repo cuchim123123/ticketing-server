@@ -10,7 +10,7 @@ $lines = @(Get-Content -LiteralPath $lock)
 $entries = [System.Collections.Generic.Dictionary[string, string]]::new(
     [StringComparer]::OrdinalIgnoreCase)
 foreach ($line in $lines) {
-    if ($line -cnotmatch '^([0-9a-f]{64})  ([A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)+\.(?:jar|pom))$') {
+    if ($line -cnotmatch '^([0-9a-f]{64})  ([A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)+\.(?:jar|pom|exe))$') {
         throw "Invalid dependency lock entry: $line"
     }
     $path = $Matches[2]

@@ -350,12 +350,12 @@ public class CatalogModuleConfiguration {
   @Bean
   @Profile("!test")
   CatalogGrpcServer catalogGrpcServer(
-      CatalogInfrastructureProperties props,
-      ValidateCatalogTargetHandler validateTargetHandler,
-      GetPerformanceHandler getPerformanceHandler,
-      ObjectMapper objectMapper) {
+      CatalogInfrastructureProperties props, PerformanceReadPort performanceReadPort) {
     return new CatalogGrpcServer(
-        props.effectiveGrpcPort(), validateTargetHandler, getPerformanceHandler, objectMapper);
+        props.effectiveGrpcBindAddress(),
+        props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
+        performanceReadPort);
   }
 
   @Bean

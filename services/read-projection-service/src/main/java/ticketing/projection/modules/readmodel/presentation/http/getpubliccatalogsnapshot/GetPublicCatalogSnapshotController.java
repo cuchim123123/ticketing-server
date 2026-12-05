@@ -19,7 +19,7 @@ public final class GetPublicCatalogSnapshotController {
   public ResponseEntity<GetPublicCatalogSnapshotResponse> getSnapshot() {
     var res = handler.handle(new GetPublicCatalogSnapshotQuery());
     return ResponseEntity.ok()
-        .eTag("\"gen-" + res.activeGeneration() + "\"")
+        .eTag(res.etag())
         .body(
             new GetPublicCatalogSnapshotResponse(
                 res.activeGeneration(), res.publicEvents(), res.publicCampaigns()));

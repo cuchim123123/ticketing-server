@@ -15,7 +15,9 @@ public record CampaignInfrastructureProperties(
     String eventsTopic,
     String catalogGrpcHost,
     int catalogGrpcPort,
+    String grpcBindAddress,
     int grpcPort,
+    String grpcInternalAuthToken,
     boolean workersEnabled,
     Boolean kafkaRelayEnabled) {
 
@@ -77,7 +79,17 @@ public record CampaignInfrastructureProperties(
     return catalogGrpcPort > 0 ? catalogGrpcPort : 9183;
   }
 
+  public String effectiveGrpcBindAddress() {
+    return grpcBindAddress != null && !grpcBindAddress.isBlank()
+        ? grpcBindAddress.trim()
+        : "127.0.0.1";
+  }
+
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9184;
+  }
+
+  public String effectiveGrpcInternalAuthToken() {
+    return grpcInternalAuthToken == null ? "" : grpcInternalAuthToken.trim();
   }
 }

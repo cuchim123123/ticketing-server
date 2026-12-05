@@ -37,6 +37,9 @@ final class ArchitectureChecks {
   Set<String> inspect(JavaClasses classes) {
     Set<String> violations = new TreeSet<>();
     for (var type : classes) {
+      if (type.getPackageName().startsWith("ticketing.contracts.")) {
+        continue;
+      }
       var role = PackageRole.parse(base, type.getPackageName());
       inspectName(type, role, violations);
       if (role.isInboundPort() && !type.isInterface()) {

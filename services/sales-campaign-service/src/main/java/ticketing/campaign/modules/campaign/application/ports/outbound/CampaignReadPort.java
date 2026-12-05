@@ -16,4 +16,12 @@ public interface CampaignReadPort {
 
   Optional<List<CampaignOfferView>> findVisibleOffersByCampaignId(
       UUID campaignId, boolean isOrganizerAdmin, Set<UUID> callerGroupIds);
+
+  default List<SalesCampaignView> listAllCampaignViews() {
+    return List.of();
+  }
+
+  default List<CampaignOfferView> listEffectiveOffersByPerformanceId(UUID performanceId) {
+    return List.of();
+  }
 }

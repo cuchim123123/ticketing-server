@@ -10,6 +10,7 @@ service InventoryInternalService {
   rpc GetPerformanceInventorySnapshot(GetPerformanceInventorySnapshotRequest) returns (GetPerformanceInventorySnapshotResponse);
   rpc EnumeratePerformanceReservations(EnumeratePerformanceReservationsRequest) returns (EnumeratePerformanceReservationsResponse);
   rpc ExportInventorySnapshot(ExportInventorySnapshotRequest) returns (ExportInventorySnapshotResponse);
+  rpc ManageGrantBinding(ManageGrantBindingRequest) returns (ManageGrantBindingResponse);
 }
 
 message GetReservationStatusRequest {
@@ -87,4 +88,21 @@ message ExportInventorySnapshotResponse {
   repeated GetPerformanceInventorySnapshotResponse performances = 1;
   string next_cursor = 2;
   int64 snapshot_watermark = 3;
+}
+
+message ManageGrantBindingRequest {
+  string operation_id = 1;
+  string performance_id = 2;
+  int32 lane_id = 3;
+  bool revoke = 4;
+  string binding_key = 5;
+}
+
+message ManageGrantBindingResponse {
+  string operation_id = 1;
+  string performance_id = 2;
+  int32 lane_id = 3;
+  string outcome = 4;
+  int64 epoch = 5;
+  int64 sequence = 6;
 }

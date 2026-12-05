@@ -62,7 +62,9 @@ ticketing:
     refresh-token-ttl: ${JWT_REFRESH_TTL:14d}
     authorization-lease-ttl: ${JWT_AUTH_LEASE_TTL:15s}
   identity:
+    grpc-bind-address: ${GRPC_BIND_ADDRESS:127.0.0.1}
     grpc-port: ${IDENTITY_GRPC_PORT:9182}
+    grpc-internal-auth-token: ${GRPC_INTERNAL_AUTH_TOKEN:}
     kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
     events-topic: ${IDENTITY_EVENTS_TOPIC:ticketing.identity.events.v1}
     workers-enabled: ${IDENTITY_WORKERS_ENABLED:true}

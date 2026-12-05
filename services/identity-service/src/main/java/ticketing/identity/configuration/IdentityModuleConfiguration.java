@@ -303,12 +303,23 @@ public class IdentityModuleConfiguration {
   @Profile("!test")
   IdentityGrpcServer identityGrpcServer(
       IdentityInfrastructureProperties props,
-      GetCurrentProfileHandler profileHandler,
+      AccountReadPort accountReadPort,
       IssueAuthorizationLeaseHandler leaseHandler,
-      ListUsersHandler listUsersHandler,
-      ObjectMapper objectMapper) {
+      CustomerGroupReadPort customerGroupReadPort) {
     return new IdentityGrpcServer(
-        props.effectiveGrpcPort(), profileHandler, leaseHandler, listUsersHandler, objectMapper);
+        props.effectiveGrpcBindAddress(),
+        props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
+        accountReadPort,
+        leaseHandler,
+        requestedIds -> {
+          var activeIds =
+              customerGroupReadPort.listAllSummaries().stream()
+                  .filter(g -> "ACTIVE".equalsIgnoreCase(g.status()))
+                  .map(g -> g.groupId())
+                  .collect(java.util.stream.Collectors.toSet());
+          return requestedIds.stream().filter(id -> !activeIds.contains(id)).toList();
+        });
   }
 
   @Bean

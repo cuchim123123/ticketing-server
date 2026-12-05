@@ -122,6 +122,17 @@ public final class RedisAdmissionAcceleratedReadPort implements WaitingRoomReadP
     return fresh;
   }
 
+  @Override
+  public Optional<GrantBindingResolutionView> findGrantBinding(
+      UUID grantId, long bindingGeneration) {
+    return authoritativeReadPort.findGrantBinding(grantId, bindingGeneration);
+  }
+
+  @Override
+  public List<PublicRoomSnapshotView> listAllPublicSnapshots(Instant now) {
+    return authoritativeReadPort.listAllPublicSnapshots(now);
+  }
+
   public void syncWaitingQueueZset(UUID campaignId, List<QueueEntry> rankedWaitingEntries) {
     if (rankedWaitingEntries == null || rankedWaitingEntries.isEmpty()) {
       return;

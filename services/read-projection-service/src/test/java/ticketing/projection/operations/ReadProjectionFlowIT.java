@@ -2,15 +2,25 @@ package ticketing.projection.operations;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,6 +31,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -41,7 +52,9 @@ import ticketing.projection.bootstrap.ReadProjectionApplication;
       "management.server.address=127.0.0.1",
       "management.server.port=0",
       "ticketing.security.issuer=ticketing-identity-service",
-      "ticketing.security.audience=ticketing-api"
+      "ticketing.security.audience=ticketing-api",
+      "ticketing.projection.sse-heartbeat-interval-ms=500",
+      "ticketing.projection.sse-session-timeout-ms=10000"
     })
 @AutoConfigureObservability
 final class ReadProjectionFlowIT {
@@ -56,11 +69,12 @@ final class ReadProjectionFlowIT {
     registry.add("ticketing.security.public-key-pem", () -> pem);
   }
 
+  @LocalServerPort private int localPort;
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
 
   @Test
-  void enforcesPrivacyBarrierAvailabilityFormulaShadowRebuildAndBearerOnlySseO11Sec004()
+  void enforcesPrivacyBarrierAvailabilityShadowRebuildPreservationAndContinuousSseO11Sec004()
       throws Exception {
     UUID customerId = UUID.randomUUID();
     UUID otherCustomer = UUID.randomUUID();
@@ -74,7 +88,7 @@ final class ReadProjectionFlowIT {
     String customerToken = signToken(customerId, List.of("CUSTOMER"));
     String otherToken = signToken(otherCustomer, List.of("CUSTOMER"));
 
-    // 1. Apply catalog + PUBLIC campaign -> visible on public snapshot
+    // 1. Apply catalog + PUBLIC campaign -> visible on public snapshot with dynamic content ETag
     restTemplate.exchange(
         "/api/v1/internal/projections/events/catalog",
         HttpMethod.POST,
@@ -121,9 +135,9 @@ final class ReadProjectionFlowIT {
         restTemplate.getForEntity("/api/v1/public/catalog-snapshot", JsonNode.class);
     assertEquals(HttpStatus.OK, pubBefore.getStatusCode());
     assertEquals(1, pubBefore.getBody().get("publicCampaigns").size());
+    String etagBefore = pubBefore.getHeaders().getETag();
 
-    // 2. O-11: PUBLIC -> RESTRICTED privacy barrier purges public visibility & blocks delayed
-    // PUBLIC!
+    // 2. O-11: PUBLIC -> RESTRICTED privacy barrier purges public visibility & changes ETag
     ResponseEntity<JsonNode> restricted =
         restTemplate.exchange(
             "/api/v1/internal/projections/events/campaign",
@@ -177,6 +191,7 @@ final class ReadProjectionFlowIT {
     ResponseEntity<JsonNode> pubAfter =
         restTemplate.getForEntity("/api/v1/public/catalog-snapshot", JsonNode.class);
     assertEquals(0, pubAfter.getBody().get("publicCampaigns").size());
+    assertNotEquals(etagBefore, pubAfter.getHeaders().getETag());
 
     // 3. Per-offer availability sum_lanes min(stock, quota)
     ResponseEntity<JsonNode> availResp =
@@ -211,7 +226,25 @@ final class ReadProjectionFlowIT {
             JsonNode.class);
     assertEquals(35, availResp.getBody().get("computedAvailableQuantity").asInt());
 
-    // 4. Shadow-generation rebuild with concurrent PUBLIC -> RESTRICTED transition!
+    // 4. Seed a booking projection BEFORE shadow rebuild to prove shadow rebuild preserves BOTH
+    // availability and booking collections across generation cutover!
+    restTemplate.exchange(
+        "/api/v1/internal/projections/events/booking",
+        HttpMethod.POST,
+        jsonEntity(
+            Map.of(
+                "eventId", UUID.randomUUID(),
+                "bookingId", bookingId,
+                "customerId", customerId,
+                "bookingStatus", "CONFIRMED",
+                "paymentStatus", "COLLECTED",
+                "fulfillmentStatus", "PENDING",
+                "sourceVersion", 1L,
+                "eventType", "BookingConfirmed",
+                "payloadJson", "{\"status\":\"CONFIRMED\"}"),
+            serviceToken),
+        JsonNode.class);
+
     UUID shadowCamp = UUID.randomUUID();
     ResponseEntity<JsonNode> rebuild =
         restTemplate.exchange(
@@ -275,29 +308,33 @@ final class ReadProjectionFlowIT {
     assertEquals(0, rebuild.getBody().get("publicCampaignCount").asInt());
     assertEquals(1, rebuild.getBody().get("privacyPurgedCount").asInt());
 
-    // 5. Private authenticated SSE: reject ?token= query param (SEC-004), reject non-owner, replay
-    // cursor!
-    restTemplate.exchange(
-        "/api/v1/internal/projections/events/booking",
-        HttpMethod.POST,
-        jsonEntity(
-            Map.of(
-                "eventId", UUID.randomUUID(),
-                "bookingId", bookingId,
-                "customerId", customerId,
-                "bookingStatus", "CONFIRMED",
-                "paymentStatus", "COLLECTED",
-                "fulfillmentStatus", "AVAILABLE",
-                "sourceVersion", 1L,
-                "eventType", "BookingConfirmed",
-                "payloadJson", "{\"status\":\"CONFIRMED\"}"),
-            serviceToken),
-        JsonNode.class);
+    // Availability MUST survive shadow rebuild cutover!
+    ResponseEntity<JsonNode> availAfterRebuild =
+        restTemplate.getForEntity(
+            "/api/v1/public/performances/" + perfId + "/availability", JsonNode.class);
+    assertEquals(HttpStatus.OK, availAfterRebuild.getStatusCode());
+    assertEquals(1, availAfterRebuild.getBody().get("offers").size());
+    assertEquals(
+        35, availAfterRebuild.getBody().get("offers").get(0).get("availableQuantity").asInt());
 
+    // 5. Private authenticated continuous SSE: reject ?token= (SEC-004), reject duplicate auth
+    // (401), reject non-owner (403), stream live pushed events over an open connection, and
+    // reconnect with Last-Event-ID without duplicating earlier events!
     ResponseEntity<String> queryTokenRejected =
         restTemplate.getForEntity(
             "/api/v1/bookings/" + bookingId + "/stream?token=" + customerToken, String.class);
     assertEquals(HttpStatus.BAD_REQUEST, queryTokenRejected.getStatusCode());
+
+    HttpHeaders dupAuth = new HttpHeaders();
+    dupAuth.add("Authorization", "Bearer " + customerToken);
+    dupAuth.add("Authorization", "Bearer " + customerToken);
+    ResponseEntity<String> dupResp =
+        restTemplate.exchange(
+            "/api/v1/bookings/" + bookingId + "/stream",
+            HttpMethod.GET,
+            new HttpEntity<>(dupAuth),
+            String.class);
+    assertEquals(HttpStatus.UNAUTHORIZED, dupResp.getStatusCode());
 
     ResponseEntity<String> outsiderSse =
         restTemplate.exchange(
@@ -307,16 +344,101 @@ final class ReadProjectionFlowIT {
             String.class);
     assertEquals(HttpStatus.FORBIDDEN, outsiderSse.getStatusCode());
 
-    ResponseEntity<String> ownerSse =
-        restTemplate.exchange(
-            "/api/v1/bookings/" + bookingId + "/stream",
-            HttpMethod.GET,
-            authHeaders(customerToken),
-            String.class);
-    assertEquals(HttpStatus.OK, ownerSse.getStatusCode());
-    assertTrue(ownerSse.getBody().contains("event: snapshot"));
-    assertTrue(ownerSse.getBody().contains("event: BookingConfirmed"));
-    assertTrue(ownerSse.getHeaders().getCacheControl().contains("no-store"));
+    // Open a continuous streaming HTTP/1.1 SSE connection via java.net.http.HttpClient
+    HttpClient sseClient =
+        HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(5))
+            .build();
+    HttpRequest sseReq =
+        HttpRequest.newBuilder(
+                URI.create(
+                    "http://127.0.0.1:" + localPort + "/api/v1/bookings/" + bookingId + "/stream"))
+            .header("Authorization", "Bearer " + customerToken)
+            .GET()
+            .build();
+    HttpResponse<InputStream> sseResp =
+        sseClient.send(sseReq, HttpResponse.BodyHandlers.ofInputStream());
+    assertEquals(200, sseResp.statusCode());
+    assertTrue(sseResp.headers().firstValue("Cache-Control").orElse("").contains("no-store"));
+
+    List<String> receivedLines = new ArrayList<>();
+    try (BufferedReader reader =
+        new BufferedReader(new InputStreamReader(sseResp.body(), StandardCharsets.UTF_8))) {
+      // Read initial snapshot + connected marker from open stream
+      String line;
+      while ((line = reader.readLine()) != null) {
+        receivedLines.add(line);
+        if (line.equals(": connected")) {
+          break;
+        }
+      }
+      assertTrue(
+          receivedLines.stream().anyMatch(l -> l.equals("event: snapshot")),
+          "Initial snapshot event must be delivered immediately");
+      assertTrue(
+          receivedLines.stream().anyMatch(l -> l.equals("event: BookingConfirmed")),
+          "Initial event seq 1 must be delivered");
+
+      // While the SSE stream remains OPEN, push a brand-new booking update (seq 2)!
+      restTemplate.exchange(
+          "/api/v1/internal/projections/events/booking",
+          HttpMethod.POST,
+          jsonEntity(
+              Map.of(
+                  "eventId", UUID.randomUUID(),
+                  "bookingId", bookingId,
+                  "customerId", customerId,
+                  "bookingStatus", "CONFIRMED",
+                  "paymentStatus", "COLLECTED",
+                  "fulfillmentStatus", "AVAILABLE",
+                  "sourceVersion", 2L,
+                  "eventType", "BookingTicketsAvailable",
+                  "payloadJson", "{\"fulfillmentStatus\":\"AVAILABLE\"}"),
+              serviceToken),
+          JsonNode.class);
+
+      boolean gotLivePush = false;
+      while ((line = reader.readLine()) != null) {
+        receivedLines.add(line);
+        if (line.equals("event: BookingTicketsAvailable")) {
+          gotLivePush = true;
+          break;
+        }
+      }
+      assertTrue(
+          gotLivePush, "Continuous SSE MUST push live BookingTicketsAvailable over open stream");
+    }
+
+    // Reconnect with Last-Event-ID: 1 -> replays ONLY seq 2 without duplicating seq 1!
+    HttpRequest replayReq =
+        HttpRequest.newBuilder(
+                URI.create(
+                    "http://127.0.0.1:" + localPort + "/api/v1/bookings/" + bookingId + "/stream"))
+            .header("Authorization", "Bearer " + customerToken)
+            .header("Last-Event-ID", "1")
+            .GET()
+            .build();
+    HttpResponse<InputStream> replayResp =
+        sseClient.send(replayReq, HttpResponse.BodyHandlers.ofInputStream());
+    assertEquals(200, replayResp.statusCode());
+    List<String> replayLines = new ArrayList<>();
+    try (BufferedReader reader =
+        new BufferedReader(new InputStreamReader(replayResp.body(), StandardCharsets.UTF_8))) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        replayLines.add(line);
+        if (line.equals(": connected")) {
+          break;
+        }
+      }
+    }
+    assertTrue(
+        replayLines.stream().anyMatch(l -> l.equals("event: BookingTicketsAvailable")),
+        "Reconnect with Last-Event-ID: 1 must replay seq 2");
+    assertFalse(
+        replayLines.stream().anyMatch(l -> l.equals("event: BookingConfirmed")),
+        "Reconnect with Last-Event-ID: 1 must NOT duplicate seq 1");
   }
 
   private HttpEntity<Void> authHeaders(String token) {

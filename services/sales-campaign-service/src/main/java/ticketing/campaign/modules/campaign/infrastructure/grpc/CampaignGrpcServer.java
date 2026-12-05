@@ -1,79 +1,73 @@
 package ticketing.campaign.modules.campaign.infrastructure.grpc;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerServiceDefinition;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import ticketing.campaign.modules.campaign.application.exceptions.CampaignNotFoundException;
-import ticketing.campaign.modules.campaign.application.queries.getcampaign.GetCampaignHandler;
-import ticketing.campaign.modules.campaign.application.queries.getcampaign.GetCampaignQuery;
-import ticketing.campaign.modules.campaign.application.queries.listcampaignoffers.ListCampaignOffersHandler;
-import ticketing.campaign.modules.campaign.application.queries.listcampaignoffers.ListCampaignOffersQuery;
+import ticketing.campaign.modules.campaign.application.models.CampaignOfferView;
+import ticketing.campaign.modules.campaign.application.models.SalesCampaignView;
+import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignReadPort;
+import ticketing.contracts.campaign.v1.CampaignInternalServiceGrpc;
+import ticketing.contracts.campaign.v1.EffectiveOffer;
+import ticketing.contracts.campaign.v1.ExportCampaignSnapshotRequest;
+import ticketing.contracts.campaign.v1.ExportCampaignSnapshotResponse;
+import ticketing.contracts.campaign.v1.GetEffectiveCampaignRequest;
+import ticketing.contracts.campaign.v1.GetEffectiveCampaignResponse;
+import ticketing.contracts.campaign.v1.ListEffectivePerformanceOffersRequest;
+import ticketing.contracts.campaign.v1.ListEffectivePerformanceOffersResponse;
 
 /**
- * Production Netty HTTP/2 gRPC server implementing {@code
- * ticketing.campaign.v1.CampaignInternalService}.
+ * Production typed Netty HTTP/2 gRPC server generated from {@code
+ * contracts/grpc/proto/campaign/v1/campaign_internal.proto}.
  */
 public final class CampaignGrpcServer {
   private static final Logger LOGGER = LoggerFactory.getLogger(CampaignGrpcServer.class);
-  public static final String SERVICE_NAME = "ticketing.campaign.v1.CampaignInternalService";
+  public static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
 
-  public static final MethodDescriptor<Struct, Struct> GET_CAMPAIGN_POLICY =
-      unaryMethod(SERVICE_NAME, "GetCampaignPolicy");
-  public static final MethodDescriptor<Struct, Struct> LIST_CAMPAIGN_OFFERS =
-      unaryMethod(SERVICE_NAME, "ListCampaignOffers");
-
+  private final String bindAddress;
   private final int port;
-  private final GetCampaignHandler getCampaignHandler;
-  private final ListCampaignOffersHandler listCampaignOffersHandler;
-  private final ObjectMapper objectMapper;
+  private final String internalAuthToken;
+  private final CampaignReadPort campaignReadPort;
   private Server server;
 
   public CampaignGrpcServer(
-      int port,
-      GetCampaignHandler getCampaignHandler,
-      ListCampaignOffersHandler listCampaignOffersHandler,
-      ObjectMapper objectMapper) {
+      String bindAddress, int port, String internalAuthToken, CampaignReadPort campaignReadPort) {
+    this.bindAddress =
+        bindAddress != null && !bindAddress.isBlank() ? bindAddress.trim() : "127.0.0.1";
     this.port = port;
-    this.getCampaignHandler =
-        Objects.requireNonNull(getCampaignHandler, "getCampaignHandler required");
-    this.listCampaignOffersHandler =
-        Objects.requireNonNull(listCampaignOffersHandler, "listCampaignOffersHandler required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
+    this.campaignReadPort = Objects.requireNonNull(campaignReadPort, "campaignReadPort required");
   }
 
   @PostConstruct
   public void start() throws IOException {
-    ServerServiceDefinition def =
-        ServerServiceDefinition.builder(SERVICE_NAME)
-            .addMethod(GET_CAMPAIGN_POLICY, ServerCalls.asyncUnaryCall(this::handleGetCampaign))
-            .addMethod(LIST_CAMPAIGN_OFFERS, ServerCalls.asyncUnaryCall(this::handleListOffers))
-            .build();
-    this.server =
-        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
-            .addService(def)
-            .build()
-            .start();
-    LOGGER.info("CampaignGrpcServer listening on 127.0.0.1:{}", server.getPort());
+    NettyServerBuilder builder =
+        NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port))
+            .addService(new ServiceImpl());
+    if (!internalAuthToken.isBlank()) {
+      builder.intercept(new InternalTokenAuthInterceptor(internalAuthToken));
+    }
+    this.server = builder.build().start();
+    LOGGER.info("CampaignGrpcServer listening on {}:{}", bindAddress, server.getPort());
   }
 
   @PreDestroy
@@ -83,71 +77,148 @@ public final class CampaignGrpcServer {
     }
   }
 
-  private void handleGetCampaign(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID campaignId = UUID.fromString(node.path("campaignId").asText());
-      responseObserver.onNext(
-          toStruct(getCampaignHandler.handle(new GetCampaignQuery(campaignId, true, Set.of()))));
-      responseObserver.onCompleted();
-    } catch (CampaignNotFoundException ex) {
-      responseObserver.onError(
-          Status.NOT_FOUND.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
+  public int listeningPort() {
+    return server == null ? port : server.getPort();
+  }
+
+  private static GetEffectiveCampaignResponse toProtoCampaign(SalesCampaignView view) {
+    GetEffectiveCampaignResponse.Builder b =
+        GetEffectiveCampaignResponse.newBuilder()
+            .setCampaignId(view.campaignId().toString())
+            .setEventId(view.eventId().toString())
+            .setName(view.name())
+            .setVisibility(view.visibility())
+            .setStartsAt(view.startsAt().toString())
+            .setEndsAt(view.endsAt().toString())
+            .setAdmissionMode(view.admissionMode())
+            .setQueueOrderPolicy(view.queueOrderPolicy() == null ? "" : view.queueOrderPolicy())
+            .setPrequeueOpensAt(
+                view.prequeueOpensAt() == null ? "" : view.prequeueOpensAt().toString())
+            .setPermitTtlSeconds(view.permitTtlSeconds())
+            .setCustomerLimit(view.customerLimit())
+            .setStatus(view.status())
+            .setEffectiveRevision(view.revision());
+    if (view.eligibleCustomerGroupIds() != null) {
+      for (UUID gid : view.eligibleCustomerGroupIds().stream().sorted().toList()) {
+        b.addEligibleCustomerGroupIds(gid.toString());
+      }
     }
-  }
-
-  private void handleListOffers(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID campaignId = UUID.fromString(node.path("campaignId").asText());
-      responseObserver.onNext(
-          toStruct(
-              listCampaignOffersHandler.handle(
-                  new ListCampaignOffersQuery(campaignId, true, Set.of()))));
-      responseObserver.onCompleted();
-    } catch (CampaignNotFoundException ex) {
-      responseObserver.onError(
-          Status.NOT_FOUND.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
+    for (CampaignOfferView offer : view.offers()) {
+      b.addOffers(toProtoOffer(offer));
     }
+    return b.build();
   }
 
-  private JsonNode toJsonNode(Struct struct) throws IOException {
-    return objectMapper.readTree(
-        JsonFormat.printer().omittingInsignificantWhitespace().print(struct));
-  }
-
-  private Struct toStruct(Object obj) throws IOException {
-    try {
-      Struct.Builder builder = Struct.newBuilder();
-      JsonFormat.parser()
-          .ignoringUnknownFields()
-          .merge(objectMapper.writeValueAsString(obj), builder);
-      return builder.build();
-    } catch (JsonProcessingException ex) {
-      return Struct.newBuilder()
-          .putFields("error", Value.newBuilder().setStringValue(ex.getMessage()).build())
-          .build();
-    }
-  }
-
-  private static MethodDescriptor<Struct, Struct> unaryMethod(String service, String method) {
-    return MethodDescriptor.<Struct, Struct>newBuilder()
-        .setType(MethodDescriptor.MethodType.UNARY)
-        .setFullMethodName(MethodDescriptor.generateFullMethodName(service, method))
-        .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
+  private static EffectiveOffer toProtoOffer(CampaignOfferView offer) {
+    return EffectiveOffer.newBuilder()
+        .setOfferId(offer.offerId().toString())
+        .setCampaignId(offer.campaignId().toString())
+        .setPerformanceId(offer.performanceId().toString())
+        .setCategoryId(offer.categoryId().toString())
+        .setPriceAmount(offer.priceAmount())
+        .setCurrency(offer.currency())
+        .setInventorySourceType(offer.inventorySourceType())
+        .setRequestedAllocationQuantity(
+            offer.requestedAllocationQuantity() == null ? 0 : offer.requestedAllocationQuantity())
+        .setQuantityCap(offer.quantityCap() == null ? 0 : offer.quantityCap())
+        .setStatus(offer.status())
+        .setVersion(offer.version())
         .build();
+  }
+
+  private final class ServiceImpl
+      extends CampaignInternalServiceGrpc.CampaignInternalServiceImplBase {
+    @Override
+    public void getEffectiveCampaign(
+        GetEffectiveCampaignRequest request,
+        StreamObserver<GetEffectiveCampaignResponse> responseObserver) {
+      try {
+        UUID campaignId = UUID.fromString(request.getCampaignId());
+        Optional<SalesCampaignView> view =
+            campaignReadPort.findVisibleCampaignById(campaignId, true, Set.of());
+        if (view.isEmpty()) {
+          responseObserver.onError(
+              Status.NOT_FOUND
+                  .withDescription("Campaign not found: " + campaignId)
+                  .asRuntimeException());
+          return;
+        }
+        responseObserver.onNext(toProtoCampaign(view.get()));
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void listEffectivePerformanceOffers(
+        ListEffectivePerformanceOffersRequest request,
+        StreamObserver<ListEffectivePerformanceOffersResponse> responseObserver) {
+      try {
+        UUID performanceId = UUID.fromString(request.getPerformanceId());
+        List<CampaignOfferView> offers =
+            campaignReadPort.listEffectiveOffersByPerformanceId(performanceId);
+        ListEffectivePerformanceOffersResponse.Builder resp =
+            ListEffectivePerformanceOffersResponse.newBuilder();
+        for (CampaignOfferView offer : offers) {
+          resp.addOffers(toProtoOffer(offer));
+        }
+        responseObserver.onNext(resp.build());
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void exportCampaignSnapshot(
+        ExportCampaignSnapshotRequest request,
+        StreamObserver<ExportCampaignSnapshotResponse> responseObserver) {
+      int pageSize = request.getPageSize() > 0 ? Math.min(request.getPageSize(), 500) : 100;
+      String cursor = request.getCursor() == null ? "" : request.getCursor().trim();
+      List<SalesCampaignView> filtered =
+          campaignReadPort.listAllCampaignViews().stream()
+              .sorted(Comparator.comparing(c -> c.campaignId().toString()))
+              .filter(c -> cursor.isBlank() || c.campaignId().toString().compareTo(cursor) > 0)
+              .toList();
+      int count = Math.min(pageSize, filtered.size());
+      List<SalesCampaignView> page = filtered.subList(0, count);
+      ExportCampaignSnapshotResponse.Builder resp = ExportCampaignSnapshotResponse.newBuilder();
+      long watermark = 0L;
+      for (SalesCampaignView c : page) {
+        watermark = Math.max(watermark, c.revision());
+        resp.addCampaigns(toProtoCampaign(c));
+      }
+      if (filtered.size() > count && !page.isEmpty()) {
+        resp.setNextCursor(page.getLast().campaignId().toString());
+      }
+      resp.setSnapshotWatermark(watermark);
+      responseObserver.onNext(resp.build());
+      responseObserver.onCompleted();
+    }
+  }
+
+  private static final class InternalTokenAuthInterceptor implements ServerInterceptor {
+    private final byte[] expectedBytes;
+
+    InternalTokenAuthInterceptor(String expectedToken) {
+      this.expectedBytes = expectedToken.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      String provided = headers.get(INTERNAL_TOKEN_HEADER);
+      if (provided == null
+          || !MessageDigest.isEqual(expectedBytes, provided.getBytes(StandardCharsets.UTF_8))) {
+        call.close(
+            Status.UNAUTHENTICATED.withDescription("Missing or invalid internal gRPC caller token"),
+            new Metadata());
+        return new ServerCall.Listener<>() {};
+      }
+      return next.startCall(call, headers);
+    }
   }
 }

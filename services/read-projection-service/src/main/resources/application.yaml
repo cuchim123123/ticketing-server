@@ -1,9 +1,11 @@
 server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8089}
   shutdown: graceful
 
 management:
   server:
+    address: ${MANAGEMENT_ADDRESS:127.0.0.1}
     port: ${MANAGEMENT_PORT:9089}
   endpoints:
     web:
@@ -13,10 +15,19 @@ management:
     health:
       probes:
         enabled: true
+      show-details: never
+  metrics:
+    tags:
+      service: read-projection-service
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
 
 spring:
   application:
     name: read-projection-service
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
 
 ticketing:
   security:
@@ -31,11 +42,15 @@ ticketing:
     redis-port: ${PROJECTION_REDIS_PORT:6390}
     redis-username: ${PROJECTION_REDIS_USER:projection_app}
     redis-password: ${PROJECTION_REDIS_PASSWORD:local-projection-redis-pass}
-    aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
-    s3-endpoint: ${AWS_S3_ENDPOINT:http://127.0.0.1:4566}
-    aws-access-key: ${AWS_ACCESS_KEY_ID:local}
-    aws-secret-key: ${AWS_SECRET_ACCESS_KEY:local}
+    aws-region: ${AWS_DEFAULT_REGION:${AWS_REGION:ap-southeast-1}}
+    s3-endpoint: ${AWS_S3_ENDPOINT:}
+    aws-access-key: ${AWS_ACCESS_KEY_ID:}
+    aws-secret-key: ${AWS_SECRET_ACCESS_KEY:}
     snapshot-bucket: ${PUBLIC_SNAPSHOT_BUCKET:ticketing-public-snapshots}
     kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
     kafka-group-id: ${PROJECTION_KAFKA_GROUP:read-projection-service-v1}
     workers-enabled: ${PROJECTION_WORKERS_ENABLED:true}
+    sse-max-connections: ${PROJECTION_SSE_MAX_CONNECTIONS:2000}
+    sse-heartbeat-interval-ms: ${PROJECTION_SSE_HEARTBEAT_MS:15000}
+    sse-session-timeout-ms: ${PROJECTION_SSE_TIMEOUT_MS:300000}
+    sse-queue-capacity: ${PROJECTION_SSE_QUEUE_CAPACITY:128}

@@ -64,7 +64,9 @@ ticketing:
     redis-password: ${ADMISSION_REDIS_PASSWORD:local-admission-redis-pass}
     inventory-grpc-host: ${INVENTORY_GRPC_HOST:127.0.0.1}
     inventory-grpc-port: ${INVENTORY_GRPC_PORT:9181}
+    grpc-bind-address: ${GRPC_BIND_ADDRESS:127.0.0.1}
     grpc-port: ${ADMISSION_GRPC_PORT:9186}
+    grpc-internal-auth-token: ${GRPC_INTERNAL_AUTH_TOKEN:}
     aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
     sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
     aws-access-key: ${AWS_ACCESS_KEY_ID:local}

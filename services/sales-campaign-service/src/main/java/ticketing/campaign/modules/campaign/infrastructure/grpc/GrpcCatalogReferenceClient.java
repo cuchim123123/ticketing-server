@@ -1,77 +1,70 @@
 package ticketing.campaign.modules.campaign.infrastructure.grpc;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ClientCalls;
+import io.grpc.stub.MetadataUtils;
 import jakarta.annotation.PreDestroy;
-import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ticketing.contracts.catalog.v1.CatalogInternalServiceGrpc;
+import ticketing.contracts.catalog.v1.ValidateReferencesRequest;
+import ticketing.contracts.catalog.v1.ValidateReferencesResponse;
 
 /**
- * Production Netty HTTP/2 gRPC client calling {@code
- * ticketing.catalog.v1.CatalogInternalService/ValidateEventPerformanceCategory} on
- * event-catalog-service.
+ * Production typed Netty HTTP/2 gRPC client generated from {@code
+ * contracts/grpc/proto/catalog/v1/catalog_internal.proto}, calling {@code
+ * CatalogInternalService/ValidateEventPerformanceCategory} with bounded 2s deadline.
  */
 public final class GrpcCatalogReferenceClient {
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcCatalogReferenceClient.class);
-  private static final MethodDescriptor<Struct, Struct> VALIDATE_REFERENCES =
-      MethodDescriptor.<Struct, Struct>newBuilder()
-          .setType(MethodDescriptor.MethodType.UNARY)
-          .setFullMethodName(
-              MethodDescriptor.generateFullMethodName(
-                  "ticketing.catalog.v1.CatalogInternalService",
-                  "ValidateEventPerformanceCategory"))
-          .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-          .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-          .build();
+  private static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
+  private static final long DEADLINE_SECONDS = 2L;
 
   private final ManagedChannel channel;
-  private final ObjectMapper objectMapper;
+  private final String internalAuthToken;
 
-  public GrpcCatalogReferenceClient(String host, int port, ObjectMapper objectMapper) {
+  public GrpcCatalogReferenceClient(String host, int port, String internalAuthToken) {
     Objects.requireNonNull(host, "host required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
     this.channel = NettyChannelBuilder.forAddress(host, port).usePlaintext().build();
   }
 
   public boolean validatePublishedCategory(UUID performanceId, UUID categoryId) {
+    return validatePublishedCategory(null, performanceId, categoryId);
+  }
+
+  public boolean validatePublishedCategory(UUID eventId, UUID performanceId, UUID categoryId) {
     try {
-      Struct req =
-          Struct.newBuilder()
-              .putFields(
-                  "performanceId",
-                  Value.newBuilder().setStringValue(performanceId.toString()).build())
-              .putFields(
-                  "categoryId", Value.newBuilder().setStringValue(categoryId.toString()).build())
-              .build();
-      Struct resp =
-          ClientCalls.blockingUnaryCall(
-              channel,
-              VALIDATE_REFERENCES,
-              CallOptions.DEFAULT.withDeadlineAfter(3, TimeUnit.SECONDS),
-              req);
-      JsonNode json =
-          objectMapper.readTree(JsonFormat.printer().omittingInsignificantWhitespace().print(resp));
-      return json.path("valid").asBoolean(false);
-    } catch (StatusRuntimeException | IOException ex) {
+      CatalogInternalServiceGrpc.CatalogInternalServiceBlockingStub stub =
+          CatalogInternalServiceGrpc.newBlockingStub(channel);
+      if (!internalAuthToken.isBlank()) {
+        Metadata headers = new Metadata();
+        headers.put(INTERNAL_TOKEN_HEADER, internalAuthToken);
+        stub = stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+      }
+      ValidateReferencesRequest.Builder req =
+          ValidateReferencesRequest.newBuilder()
+              .setPerformanceId(performanceId.toString())
+              .setCategoryId(categoryId.toString());
+      if (eventId != null) {
+        req.setEventId(eventId.toString());
+      }
+      ValidateReferencesResponse resp =
+          stub.withDeadlineAfter(DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .validateEventPerformanceCategory(req.build());
+      return resp.getValid();
+    } catch (StatusRuntimeException ex) {
       LOGGER.warn(
           "Catalog gRPC reference check failed perf={} cat={}: {}",
           performanceId,
           categoryId,
-          ex.getMessage());
+          ex.getStatus());
       return false;
     }
   }

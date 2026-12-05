@@ -12,6 +12,11 @@ public interface SpringDataGrantBindingRepository
   Optional<GrantBindingJpaEntity> findFirstByGrantIdAndStatusIn(
       UUID grantId, Collection<String> statuses);
 
+  Optional<GrantBindingJpaEntity> findByGrantIdAndBindingGeneration(
+      UUID grantId, long bindingGeneration);
+
+  Optional<GrantBindingJpaEntity> findFirstByGrantIdOrderByBindingGenerationDesc(UUID grantId);
+
   @Query(
       "SELECT COALESCE(MAX(b.bindingGeneration), 0) FROM GrantBindingJpaEntity b WHERE b.grantId = :grantId")
   long findMaxBindingGeneration(@Param("grantId") UUID grantId);

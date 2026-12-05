@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package ticketing.identity.v1;
+
+option java_multiple_files = true;
+option java_package = "ticketing.contracts.identity.v1";
+
+service IdentityInternalService {
+  rpc GetUserEligibility(GetUserEligibilityRequest) returns (GetUserEligibilityResponse);
+  rpc ValidateCustomerGroups(ValidateCustomerGroupsRequest) returns (ValidateCustomerGroupsResponse);
+  rpc IssueAuthorizationLease(IssueAuthorizationLeaseRequest) returns (IssueAuthorizationLeaseResponse);
+  rpc ExportUsersSnapshot(ExportUsersSnapshotRequest) returns (ExportUsersSnapshotResponse);
+}
+
+message GetUserEligibilityRequest {
+  string user_id = 1;
+}
+
+message GetUserEligibilityResponse {
+  string user_id = 1;
+  bool active = 2;
+  int64 eligibility_version = 3;
+  repeated string roles = 4;
+  repeated string customer_group_ids = 5;
+}
+
+message ValidateCustomerGroupsRequest {
+  repeated string customer_group_ids = 1;
+}
+
+message ValidateCustomerGroupsResponse {
+  bool all_valid_and_active = 1;
+  repeated string missing_or_inactive_group_ids = 2;
+}
+
+message IssueAuthorizationLeaseRequest {
+  string user_id = 1;
+  string campaign_id = 2;
+  string scope = 3;
+}
+
+message IssueAuthorizationLeaseResponse {
+  string lease_token = 1;
+  string key_id = 2;
+  int64 eligibility_version = 3;
+  string issued_at = 4;
+  string expires_at = 5;
+}
+
+message ExportUsersSnapshotRequest {
+  string cursor = 1;
+  int32 page_size = 2;
+}
+
+message ExportUsersSnapshotResponse {
+  repeated UserSnapshotItem items = 1;
+  string next_cursor = 2;
+  int64 snapshot_watermark = 3;
+}
+
+message UserSnapshotItem {
+  string user_id = 1;
+  string status = 2;
+  int64 eligibility_version = 3;
+  repeated string roles = 4;
+  repeated string customer_group_ids = 5;
+}

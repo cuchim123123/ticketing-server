@@ -11,6 +11,8 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.core.ResponseBytes;
@@ -34,6 +36,7 @@ import ticketing.projection.modules.readmodel.domain.valueobjects.PublicSnapshot
  *   <li>Stale lower-generation publishers NEVER overwrite a higher visible generation.
  *   <li>{@code PUBLIC -> RESTRICTED} purges delete the live public S3 object, evict Redis cache,
  *       and write a durable privacy tombstone marker blocking delayed public resurrection.
+ *   <li>Higher-generation re-publication clears superseded tombstones cleanly.
  * </ul>
  */
 public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStorePort, AutoCloseable {
@@ -43,7 +46,9 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   private final String bucketName;
   private final RedisClient redisClient;
   private final ObjectMapper objectMapper;
-  private volatile StatefulRedisConnection<String, String> connection;
+  private final AtomicReference<StatefulRedisConnection<String, String>> connection =
+      new AtomicReference<>();
+  private final ReentrantLock connectLock = new ReentrantLock();
 
   public S3AndRedisPublicSnapshotStore(
       S3Client s3Client,
@@ -69,9 +74,9 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   }
 
   @Override
-  public synchronized boolean publishWithGenerationFence(
+  public boolean publishWithGenerationFence(
       String snapshotKey, long generation, String payloadJson, Instant publishedAt) {
-    Optional<PublicSnapshotDocument> current = findSnapshot(snapshotKey);
+    Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
     if (current.isPresent()) {
       if (current.get().purged() && generation <= current.get().generation()) {
         return false;
@@ -80,7 +85,7 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
         return false;
       }
     }
-    String etag = "gen-" + generation + "-" + Integer.toHexString(payloadJson.hashCode());
+    String etag = "\"gen-" + generation + "-" + Integer.toHexString(payloadJson.hashCode()) + "\"";
     PublicSnapshotDocument doc =
         new PublicSnapshotDocument(snapshotKey, generation, etag, payloadJson, false, publishedAt);
     String s3Key = s3Key(snapshotKey);
@@ -93,6 +98,15 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
               .metadata(Map.of("generation", Long.toString(generation), "etag", etag))
               .build(),
           RequestBody.fromString(objectMapper.writeValueAsString(doc), StandardCharsets.UTF_8));
+      if (current.isPresent()
+          && current.get().purged()
+          && generation > current.get().generation()) {
+        s3Client.deleteObject(
+            DeleteObjectRequest.builder()
+                .bucket(bucketName)
+                .key(tombstoneKey(snapshotKey))
+                .build());
+      }
       writeCache(snapshotKey, doc);
       return true;
     } catch (SdkException | JsonProcessingException ex) {
@@ -102,12 +116,15 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   }
 
   @Override
-  public synchronized boolean purgeWithPrivacyTombstone(
-      String snapshotKey, long generation, Instant purgedAt) {
+  public boolean purgeWithPrivacyTombstone(String snapshotKey, long generation, Instant purgedAt) {
+    Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
+    if (current.isPresent() && generation < current.get().generation()) {
+      return false;
+    }
     String s3Key = s3Key(snapshotKey);
     PublicSnapshotDocument tombstone =
         new PublicSnapshotDocument(
-            snapshotKey, generation, "purged-gen-" + generation, "{}", true, purgedAt);
+            snapshotKey, generation, "\"purged-gen-" + generation + "\"", "{}", true, purgedAt);
     try {
       s3Client.deleteObject(DeleteObjectRequest.builder().bucket(bucketName).key(s3Key).build());
       s3Client.putObject(
@@ -136,23 +153,27 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
     } catch (RedisException | JsonProcessingException ex) {
       LOGGER.debug("Projection Redis snapshot cache miss: {}", ex.getMessage());
     }
-    Optional<PublicSnapshotDocument> tomb = readFromS3(tombstoneKey(snapshotKey));
-    if (tomb.isPresent()) {
-      writeCache(snapshotKey, tomb.get());
-      return tomb;
-    }
-    Optional<PublicSnapshotDocument> live = readFromS3(s3Key(snapshotKey));
-    live.ifPresent(doc -> writeCache(snapshotKey, doc));
-    return live;
+    Optional<PublicSnapshotDocument> authoritative = readAuthoritativeFromS3(snapshotKey);
+    authoritative.ifPresent(doc -> writeCache(snapshotKey, doc));
+    return authoritative;
   }
 
   @Override
   public void close() {
-    StatefulRedisConnection<String, String> c = connection;
+    StatefulRedisConnection<String, String> c = connection.getAndSet(null);
     if (c != null) {
       c.close();
     }
     redisClient.shutdown();
+  }
+
+  private Optional<PublicSnapshotDocument> readAuthoritativeFromS3(String snapshotKey) {
+    Optional<PublicSnapshotDocument> tomb = readFromS3(tombstoneKey(snapshotKey));
+    Optional<PublicSnapshotDocument> live = readFromS3(s3Key(snapshotKey));
+    if (tomb.isPresent() && live.isPresent()) {
+      return tomb.get().generation() >= live.get().generation() ? tomb : live;
+    }
+    return tomb.isPresent() ? tomb : live;
   }
 
   private Optional<PublicSnapshotDocument> readFromS3(String key) {
@@ -178,17 +199,21 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   }
 
   private StatefulRedisConnection<String, String> conn() {
-    StatefulRedisConnection<String, String> c = connection;
-    if (c == null || !c.isOpen()) {
-      synchronized (this) {
-        c = connection;
-        if (c == null || !c.isOpen()) {
-          c = redisClient.connect();
-          connection = c;
-        }
-      }
+    StatefulRedisConnection<String, String> c = connection.get();
+    if (c != null && c.isOpen()) {
+      return c;
     }
-    return c;
+    connectLock.lock();
+    try {
+      c = connection.get();
+      if (c == null || !c.isOpen()) {
+        c = redisClient.connect();
+        connection.set(c);
+      }
+      return c;
+    } finally {
+      connectLock.unlock();
+    }
   }
 
   private static String s3Key(String snapshotKey) {

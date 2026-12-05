@@ -192,6 +192,30 @@
         </executions>
       </plugin>
       <plugin>
+        <groupId>io.github.ascopes</groupId>
+        <artifactId>protobuf-maven-plugin</artifactId>
+        <version>5.1.13</version>
+        <configuration>
+          <protoc>${protobuf.version}</protoc>
+          <failOnMissingSources>false</failOnMissingSources>
+          <embedSourcesInClassOutputs>false</embedSourcesInClassOutputs>
+          <plugins>
+            <plugin kind="binary-maven">
+              <groupId>io.grpc</groupId>
+              <artifactId>protoc-gen-grpc-java</artifactId>
+              <version>${grpc.version}</version>
+              <options>@generated=omit</options>
+            </plugin>
+          </plugins>
+        </configuration>
+        <executions>
+          <execution>
+            <id>generate-protobuf</id>
+            <goals><goal>generate</goal></goals>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <version>3.14.1</version>
@@ -261,6 +285,7 @@
         <configuration>
           <configLocation>build-support/checkstyle.xml</configLocation>
           <includeTestSourceDirectory>true</includeTestSourceDirectory>
+          <excludes>**/ticketing/contracts/**</excludes>
           <maxAllowedViolations>0</maxAllowedViolations>
           <violationSeverity>warning</violationSeverity>
           <logViolationsToConsole>true</logViolationsToConsole>
@@ -271,7 +296,11 @@
         <groupId>com.github.spotbugs</groupId>
         <artifactId>spotbugs-maven-plugin</artifactId>
         <version>4.9.3.0</version>
-        <configuration><effort>Max</effort><threshold>Low</threshold></configuration>
+        <configuration>
+          <effort>Max</effort>
+          <threshold>Low</threshold>
+          <excludeFilterFile>build-support/spotbugs-exclude.xml</excludeFilterFile>
+        </configuration>
         <executions><execution><phase>verify</phase><goals><goal>check</goal></goals></execution></executions>
       </plugin>
     </plugins>

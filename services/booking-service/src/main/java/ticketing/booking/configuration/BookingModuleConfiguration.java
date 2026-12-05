@@ -262,15 +262,12 @@ public class BookingModuleConfiguration {
   @Bean
   @Profile("!test")
   BookingGrpcServer bookingGrpcServer(
-      BookingInfrastructureProperties props,
-      GetBookingDetailHandler getBookingDetailHandler,
-      ListCustomerBookingsHandler listCustomerBookingsHandler,
-      ObjectMapper objectMapper) {
+      BookingInfrastructureProperties props, BookingReadPort bookingReadPort) {
     return new BookingGrpcServer(
+        props.effectiveGrpcBindAddress(),
         props.effectiveGrpcPort(),
-        getBookingDetailHandler,
-        listCustomerBookingsHandler,
-        objectMapper);
+        props.effectiveGrpcInternalAuthToken(),
+        bookingReadPort);
   }
 
   @Bean

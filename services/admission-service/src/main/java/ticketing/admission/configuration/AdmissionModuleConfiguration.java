@@ -119,10 +119,11 @@ public class AdmissionModuleConfiguration {
 
   @Bean
   @Profile("!test")
-  InventoryBindingGatewayPort grpcInventoryBindingGateway(
-      AdmissionInfrastructureProperties props, ObjectMapper objectMapper) {
+  InventoryBindingGatewayPort grpcInventoryBindingGateway(AdmissionInfrastructureProperties props) {
     return new GrpcInventoryBindingGateway(
-        props.inventoryGrpcHost(), props.effectiveInventoryGrpcPort(), objectMapper);
+        props.inventoryGrpcHost(),
+        props.effectiveInventoryGrpcPort(),
+        props.effectiveGrpcInternalAuthToken());
   }
 
   @Bean
@@ -183,11 +184,13 @@ public class AdmissionModuleConfiguration {
   @Bean
   @Profile("!test")
   AdmissionGrpcServer admissionGrpcServer(
-      AdmissionInfrastructureProperties props,
-      WaitingRoomReadPort readPort,
-      ObjectMapper objectMapper,
-      Clock clock) {
-    return new AdmissionGrpcServer(props.effectiveGrpcPort(), readPort, objectMapper, clock);
+      AdmissionInfrastructureProperties props, WaitingRoomReadPort readPort, Clock clock) {
+    return new AdmissionGrpcServer(
+        props.effectiveGrpcBindAddress(),
+        props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
+        readPort,
+        clock);
   }
 
   @Bean

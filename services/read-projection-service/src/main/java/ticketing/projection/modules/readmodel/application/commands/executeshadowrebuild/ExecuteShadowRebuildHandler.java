@@ -11,8 +11,9 @@ import ticketing.projection.modules.readmodel.application.ports.outbound.PublicS
 /**
  * Shadow-generation projection rebuild coordinator: populates a fresh shadow generation from
  * authoritative snapshot export, replays concurrent delta events (strictly honoring PUBLIC ->
- * RESTRICTED privacy barriers), updates generation-fenced public snapshots, and atomically cuts
- * over activeGeneration without disrupting live queries.
+ * RESTRICTED privacy barriers), preserves unrebuilt availability and booking collections across
+ * generations, updates generation-fenced public snapshots, and atomically cuts over
+ * activeGeneration without disrupting live queries.
  */
 public final class ExecuteShadowRebuildHandler {
   private final ProjectionStorePort store;
@@ -54,6 +55,9 @@ public final class ExecuteShadowRebuildHandler {
       }
       store.upsertCampaign(shadowGen, delta);
     }
+
+    // Carry forward live availability & customer booking projections so cutover never drops them!
+    store.copyUnrebuiltCollections(previousGen, shadowGen);
 
     store.cutoverActiveGeneration(shadowGen);
     int publicEvents = store.listPublicEvents(shadowGen).size();

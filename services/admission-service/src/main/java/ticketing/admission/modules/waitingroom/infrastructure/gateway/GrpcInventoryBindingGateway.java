@@ -1,70 +1,60 @@
 package ticketing.admission.modules.waitingroom.infrastructure.gateway;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.CallOptions;
 import io.grpc.ManagedChannel;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ClientCalls;
-import java.io.IOException;
+import io.grpc.stub.MetadataUtils;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.InventoryBindingGatewayPort;
+import ticketing.contracts.inventory.v1.InventoryInternalServiceGrpc;
+import ticketing.contracts.inventory.v1.ManageGrantBindingRequest;
+import ticketing.contracts.inventory.v1.ManageGrantBindingResponse;
 
 /**
- * Production gRPC client calling {@code
- * ticketing.inventory.v1.InventoryInternalService/ManageGrantBinding} over Netty HTTP/2 to
- * atomically install or revoke permit bindings inside Inventory's target Redis Cluster lane.
+ * Production typed Netty HTTP/2 gRPC client generated from {@code
+ * contracts/grpc/proto/inventory/v1/inventory_internal.proto}, calling {@code
+ * InventoryInternalService/ManageGrantBinding} with bounded 2s deadline.
  */
 public final class GrpcInventoryBindingGateway
     implements InventoryBindingGatewayPort, AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcInventoryBindingGateway.class);
-
-  private static final MethodDescriptor<Struct, Struct> MANAGE_GRANT_BINDING =
-      MethodDescriptor.<Struct, Struct>newBuilder()
-          .setType(MethodDescriptor.MethodType.UNARY)
-          .setFullMethodName(
-              MethodDescriptor.generateFullMethodName(
-                  "ticketing.inventory.v1.InventoryInternalService", "ManageGrantBinding"))
-          .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-          .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-          .build();
+  private static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
+  private static final long DEADLINE_SECONDS = 2L;
 
   private final ManagedChannel channel;
-  private final ObjectMapper objectMapper;
+  private final String internalAuthToken;
 
-  public GrpcInventoryBindingGateway(String host, int port, ObjectMapper objectMapper) {
+  public GrpcInventoryBindingGateway(String host, int port, String internalAuthToken) {
+    Objects.requireNonNull(host, "host required");
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
     this.channel = NettyChannelBuilder.forAddress(host, port).usePlaintext().build();
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required");
   }
 
   @Override
   public boolean installBinding(
       UUID performanceId, int laneId, String bindingKey, String operationId) {
-    Struct req = buildRequest(performanceId, laneId, bindingKey, operationId, false);
     try {
-      Struct resp =
-          ClientCalls.blockingUnaryCall(
-              channel,
-              MANAGE_GRANT_BINDING,
-              CallOptions.DEFAULT.withDeadlineAfter(3, TimeUnit.SECONDS),
-              req);
-      String json = JsonFormat.printer().omittingInsignificantWhitespace().print(resp);
-      JsonNode node = objectMapper.readTree(json);
-      String outcome = node.path("outcome").asText("");
+      ManageGrantBindingResponse resp =
+          newStub()
+              .manageGrantBinding(
+                  ManageGrantBindingRequest.newBuilder()
+                      .setOperationId(operationId)
+                      .setPerformanceId(performanceId.toString())
+                      .setLaneId(laneId)
+                      .setRevoke(false)
+                      .setBindingKey(bindingKey)
+                      .build());
+      String outcome = resp.getOutcome();
       return "INSTALLED".equals(outcome) || "ACTIVE".equals(outcome);
-    } catch (StatusRuntimeException | IOException ex) {
+    } catch (StatusRuntimeException ex) {
       LOGGER.warn(
-          "gRPC installBinding failed perf={} lane={}: {}", performanceId, laneId, ex.getMessage());
+          "gRPC installBinding failed perf={} lane={}: {}", performanceId, laneId, ex.getStatus());
       return false;
     }
   }
@@ -72,45 +62,45 @@ public final class GrpcInventoryBindingGateway
   @Override
   public String revokeBinding(
       UUID performanceId, int laneId, String bindingKey, String operationId) {
-    Struct req = buildRequest(performanceId, laneId, bindingKey, operationId, true);
     try {
-      Struct resp =
-          ClientCalls.blockingUnaryCall(
-              channel,
-              MANAGE_GRANT_BINDING,
-              CallOptions.DEFAULT.withDeadlineAfter(3, TimeUnit.SECONDS),
-              req);
-      String json = JsonFormat.printer().omittingInsignificantWhitespace().print(resp);
-      JsonNode node = objectMapper.readTree(json);
-      String outcome = node.path("outcome").asText("UNKNOWN");
+      ManageGrantBindingResponse resp =
+          newStub()
+              .manageGrantBinding(
+                  ManageGrantBindingRequest.newBuilder()
+                      .setOperationId(operationId)
+                      .setPerformanceId(performanceId.toString())
+                      .setLaneId(laneId)
+                      .setRevoke(true)
+                      .setBindingKey(bindingKey)
+                      .build());
+      String outcome = resp.getOutcome();
       if ("ALREADY_CONSUMED".equals(outcome) || "UNUSED_REVOKED".equals(outcome)) {
         return outcome;
       }
       return "UNKNOWN";
-    } catch (StatusRuntimeException | IOException ex) {
+    } catch (StatusRuntimeException ex) {
       LOGGER.warn(
           "gRPC revokeBinding failed/ambiguous perf={} lane={}: {}",
           performanceId,
           laneId,
-          ex.getMessage());
+          ex.getStatus());
       return "UNKNOWN";
     }
+  }
+
+  private InventoryInternalServiceGrpc.InventoryInternalServiceBlockingStub newStub() {
+    InventoryInternalServiceGrpc.InventoryInternalServiceBlockingStub stub =
+        InventoryInternalServiceGrpc.newBlockingStub(channel);
+    if (!internalAuthToken.isBlank()) {
+      Metadata headers = new Metadata();
+      headers.put(INTERNAL_TOKEN_HEADER, internalAuthToken);
+      stub = stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+    }
+    return stub.withDeadlineAfter(DEADLINE_SECONDS, TimeUnit.SECONDS);
   }
 
   @Override
   public void close() {
     channel.shutdown();
-  }
-
-  private static Struct buildRequest(
-      UUID performanceId, int laneId, String bindingKey, String operationId, boolean revoke) {
-    return Struct.newBuilder()
-        .putFields("operationId", Value.newBuilder().setStringValue(operationId).build())
-        .putFields(
-            "performanceId", Value.newBuilder().setStringValue(performanceId.toString()).build())
-        .putFields("laneId", Value.newBuilder().setNumberValue(laneId).build())
-        .putFields("revoke", Value.newBuilder().setBoolValue(revoke).build())
-        .putFields("bindingKey", Value.newBuilder().setStringValue(bindingKey).build())
-        .build();
   }
 }

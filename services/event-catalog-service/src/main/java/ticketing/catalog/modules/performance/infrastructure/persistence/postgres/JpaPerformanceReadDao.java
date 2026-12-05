@@ -33,6 +33,11 @@ public final class JpaPerformanceReadDao implements PerformanceReadPort {
   }
 
   @Override
+  public List<PerformanceView> listAllViews() {
+    return performanceRepo.findAll().stream().map(this::toView).toList();
+  }
+
+  @Override
   public Optional<CatalogValidationView> validateTarget(UUID performanceId, UUID categoryId) {
     return performanceRepo
         .findById(performanceId)

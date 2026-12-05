@@ -1,81 +1,77 @@
 package ticketing.admission.modules.waitingroom.infrastructure.grpc;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerServiceDefinition;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Clock;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import ticketing.admission.modules.waitingroom.application.models.CustomerQueueStatusView;
 import ticketing.admission.modules.waitingroom.application.models.PublicRoomSnapshotView;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomReadPort;
+import ticketing.contracts.admission.v1.AdmissionInternalServiceGrpc;
+import ticketing.contracts.admission.v1.ExportAdmissionSnapshotRequest;
+import ticketing.contracts.admission.v1.ExportAdmissionSnapshotResponse;
+import ticketing.contracts.admission.v1.GetCampaignAdmissionSummaryRequest;
+import ticketing.contracts.admission.v1.GetCampaignAdmissionSummaryResponse;
+import ticketing.contracts.admission.v1.ResolveGrantBindingRequest;
+import ticketing.contracts.admission.v1.ResolveGrantBindingResponse;
 
 /**
- * Production Netty HTTP/2 gRPC server implementing {@code
- * ticketing.admission.v1.AdmissionInternalService} ({@code
- * contracts/grpc/proto/admission/v1/admission_internal.proto}).
+ * Production typed Netty HTTP/2 gRPC server generated from {@code
+ * contracts/grpc/proto/admission/v1/admission_internal.proto}.
  */
 public final class AdmissionGrpcServer {
   private static final Logger LOGGER = LoggerFactory.getLogger(AdmissionGrpcServer.class);
-  public static final String SERVICE_NAME = "ticketing.admission.v1.AdmissionInternalService";
+  public static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
 
-  public static final MethodDescriptor<Struct, Struct> RESOLVE_GRANT_BINDING =
-      unaryMethod(SERVICE_NAME, "ResolveGrantBinding");
-  public static final MethodDescriptor<Struct, Struct> GET_CAMPAIGN_ADMISSION_SUMMARY =
-      unaryMethod(SERVICE_NAME, "GetCampaignAdmissionSummary");
-  public static final MethodDescriptor<Struct, Struct> EXPORT_ADMISSION_SNAPSHOT =
-      unaryMethod(SERVICE_NAME, "ExportAdmissionSnapshot");
-
+  private final String bindAddress;
   private final int port;
+  private final String internalAuthToken;
   private final WaitingRoomReadPort readPort;
-  private final ObjectMapper objectMapper;
   private final Clock clock;
   private Server server;
 
   public AdmissionGrpcServer(
-      int port, WaitingRoomReadPort readPort, ObjectMapper objectMapper, Clock clock) {
+      String bindAddress,
+      int port,
+      String internalAuthToken,
+      WaitingRoomReadPort readPort,
+      Clock clock) {
+    this.bindAddress =
+        bindAddress != null && !bindAddress.isBlank() ? bindAddress.trim() : "127.0.0.1";
     this.port = port;
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
     this.readPort = Objects.requireNonNull(readPort, "readPort required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required");
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
   @PostConstruct
   public void start() throws IOException {
-    ServerServiceDefinition def =
-        ServerServiceDefinition.builder(SERVICE_NAME)
-            .addMethod(
-                RESOLVE_GRANT_BINDING, ServerCalls.asyncUnaryCall(this::handleResolveGrantBinding))
-            .addMethod(
-                GET_CAMPAIGN_ADMISSION_SUMMARY,
-                ServerCalls.asyncUnaryCall(this::handleCampaignSummary))
-            .addMethod(
-                EXPORT_ADMISSION_SNAPSHOT, ServerCalls.asyncUnaryCall(this::handleCampaignSummary))
-            .build();
-    this.server =
-        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
-            .addService(def)
-            .build()
-            .start();
-    LOGGER.info("AdmissionGrpcServer listening on 127.0.0.1:{}", server.getPort());
+    NettyServerBuilder builder =
+        NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port))
+            .addService(new ServiceImpl());
+    if (!internalAuthToken.isBlank()) {
+      builder.intercept(new InternalTokenAuthInterceptor(internalAuthToken));
+    }
+    this.server = builder.build().start();
+    LOGGER.info("AdmissionGrpcServer listening on {}:{}", bindAddress, server.getPort());
   }
 
   @PreDestroy
@@ -85,76 +81,129 @@ public final class AdmissionGrpcServer {
     }
   }
 
-  private void handleResolveGrantBinding(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID campaignId = UUID.fromString(node.path("campaignId").asText());
-      UUID customerId = UUID.fromString(node.path("customerId").asText());
-      Optional<CustomerQueueStatusView> view =
-          readPort.findCustomerStatus(campaignId, customerId, clock.instant());
-      if (view.isEmpty()) {
-        responseObserver.onError(
-            Status.NOT_FOUND.withDescription("Queue status not found").asRuntimeException());
-        return;
-      }
-      responseObserver.onNext(toStruct(view.get()));
-      responseObserver.onCompleted();
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
-    }
+  public int listeningPort() {
+    return server == null ? port : server.getPort();
   }
 
-  private void handleCampaignSummary(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID campaignId = UUID.fromString(node.path("campaignId").asText());
-      Optional<PublicRoomSnapshotView> view =
-          readPort.findPublicSnapshot(campaignId, clock.instant());
-      if (view.isEmpty()) {
-        responseObserver.onError(
-            Status.NOT_FOUND.withDescription("Waiting room not found").asRuntimeException());
-        return;
-      }
-      responseObserver.onNext(toStruct(view.get()));
-      responseObserver.onCompleted();
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
-    }
-  }
-
-  private JsonNode toJsonNode(Struct struct) throws IOException {
-    return objectMapper.readTree(
-        JsonFormat.printer().omittingInsignificantWhitespace().print(struct));
-  }
-
-  private Struct toStruct(Object obj) throws IOException {
-    try {
-      Struct.Builder builder = Struct.newBuilder();
-      JsonFormat.parser()
-          .ignoringUnknownFields()
-          .merge(objectMapper.writeValueAsString(obj), builder);
-      return builder.build();
-    } catch (JsonProcessingException ex) {
-      return Struct.newBuilder()
-          .putFields("error", Value.newBuilder().setStringValue(ex.getMessage()).build())
-          .build();
-    }
-  }
-
-  private static MethodDescriptor<Struct, Struct> unaryMethod(String service, String method) {
-    return MethodDescriptor.<Struct, Struct>newBuilder()
-        .setType(MethodDescriptor.MethodType.UNARY)
-        .setFullMethodName(MethodDescriptor.generateFullMethodName(service, method))
-        .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
+  private static GetCampaignAdmissionSummaryResponse toProtoSummary(PublicRoomSnapshotView view) {
+    return GetCampaignAdmissionSummaryResponse.newBuilder()
+        .setCampaignId(view.campaignId().toString())
+        .setRoomStatus(view.status())
+        .setWaitingCount(view.waitingCount())
+        .setActiveGrantsCount(view.activeGrantsCount())
+        .setServedPosition(view.servedPosition())
+        .setSnapshotVersion(view.servedPosition())
         .build();
+  }
+
+  private final class ServiceImpl
+      extends AdmissionInternalServiceGrpc.AdmissionInternalServiceImplBase {
+    @Override
+    public void resolveGrantBinding(
+        ResolveGrantBindingRequest request,
+        StreamObserver<ResolveGrantBindingResponse> responseObserver) {
+      try {
+        UUID grantId = UUID.fromString(request.getGrantId());
+        long generation = request.getBindingGeneration();
+        Optional<WaitingRoomReadPort.GrantBindingResolutionView> resolved =
+            readPort.findGrantBinding(grantId, generation);
+        if (resolved.isEmpty()) {
+          responseObserver.onError(
+              Status.NOT_FOUND
+                  .withDescription("Grant binding not found for grant=" + grantId)
+                  .asRuntimeException());
+          return;
+        }
+        WaitingRoomReadPort.GrantBindingResolutionView v = resolved.get();
+        responseObserver.onNext(
+            ResolveGrantBindingResponse.newBuilder()
+                .setGrantId(v.grantId().toString())
+                .setCampaignId(v.campaignId().toString())
+                .setCustomerId(v.customerId().toString())
+                .setPerformanceId(v.performanceId().toString())
+                .setLaneId(v.laneId())
+                .setBindingGeneration(v.bindingGeneration())
+                .setBindingStatus(v.bindingStatus())
+                .setGrantStatus(v.grantStatus())
+                .setExpiresAt(v.expiresAt() == null ? "" : v.expiresAt().toString())
+                .build());
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void getCampaignAdmissionSummary(
+        GetCampaignAdmissionSummaryRequest request,
+        StreamObserver<GetCampaignAdmissionSummaryResponse> responseObserver) {
+      try {
+        UUID campaignId = UUID.fromString(request.getCampaignId());
+        Optional<PublicRoomSnapshotView> view =
+            readPort.findPublicSnapshot(campaignId, clock.instant());
+        if (view.isEmpty()) {
+          responseObserver.onError(
+              Status.NOT_FOUND
+                  .withDescription("Waiting room not found: " + campaignId)
+                  .asRuntimeException());
+          return;
+        }
+        responseObserver.onNext(toProtoSummary(view.get()));
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void exportAdmissionSnapshot(
+        ExportAdmissionSnapshotRequest request,
+        StreamObserver<ExportAdmissionSnapshotResponse> responseObserver) {
+      int pageSize = request.getPageSize() > 0 ? Math.min(request.getPageSize(), 500) : 100;
+      String cursor = request.getCursor() == null ? "" : request.getCursor().trim();
+      List<PublicRoomSnapshotView> filtered =
+          readPort.listAllPublicSnapshots(clock.instant()).stream()
+              .sorted(Comparator.comparing(r -> r.campaignId().toString()))
+              .filter(r -> cursor.isBlank() || r.campaignId().toString().compareTo(cursor) > 0)
+              .toList();
+      int count = Math.min(pageSize, filtered.size());
+      List<PublicRoomSnapshotView> page = filtered.subList(0, count);
+      ExportAdmissionSnapshotResponse.Builder resp = ExportAdmissionSnapshotResponse.newBuilder();
+      long watermark = 0L;
+      for (PublicRoomSnapshotView r : page) {
+        watermark = Math.max(watermark, r.servedPosition());
+        resp.addRooms(toProtoSummary(r));
+      }
+      if (filtered.size() > count && !page.isEmpty()) {
+        resp.setNextCursor(page.getLast().campaignId().toString());
+      }
+      resp.setSnapshotWatermark(watermark);
+      responseObserver.onNext(resp.build());
+      responseObserver.onCompleted();
+    }
+  }
+
+  private static final class InternalTokenAuthInterceptor implements ServerInterceptor {
+    private final byte[] expectedBytes;
+
+    InternalTokenAuthInterceptor(String expectedToken) {
+      this.expectedBytes = expectedToken.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      String provided = headers.get(INTERNAL_TOKEN_HEADER);
+      if (provided == null
+          || !MessageDigest.isEqual(expectedBytes, provided.getBytes(StandardCharsets.UTF_8))) {
+        call.close(
+            Status.UNAUTHENTICATED.withDescription("Missing or invalid internal gRPC caller token"),
+            new Metadata());
+        return new ServerCall.Listener<>() {};
+      }
+      return next.startCall(call, headers);
+    }
   }
 }

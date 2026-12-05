@@ -12,7 +12,9 @@ public record PaymentInfrastructureProperties(
     String catalogRepliesQueueName,
     String kafkaBootstrapServers,
     String eventsTopic,
+    String grpcBindAddress,
     int grpcPort,
+    String grpcInternalAuthToken,
     boolean workersEnabled,
     Boolean kafkaRelayEnabled) {
 
@@ -56,8 +58,18 @@ public record PaymentInfrastructureProperties(
         : "ticketing.payment.events.v1";
   }
 
+  public String effectiveGrpcBindAddress() {
+    return grpcBindAddress != null && !grpcBindAddress.isBlank()
+        ? grpcBindAddress.trim()
+        : "127.0.0.1";
+  }
+
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9185;
+  }
+
+  public String effectiveGrpcInternalAuthToken() {
+    return grpcInternalAuthToken == null ? "" : grpcInternalAuthToken.trim();
   }
 
   public boolean effectiveKafkaRelayEnabled() {

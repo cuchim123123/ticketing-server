@@ -25,7 +25,9 @@ public record InventoryInfrastructureProperties(
     String campaignRepliesQueueName,
     String kafkaBootstrapServers,
     String eventsTopic,
+    String grpcBindAddress,
     int grpcPort,
+    String grpcInternalAuthToken,
     boolean workersEnabled) {
 
   public String effectiveInstanceId(String processIncarnationToken) {
@@ -52,7 +54,17 @@ public record InventoryInfrastructureProperties(
         : recoveryQueueName.trim();
   }
 
+  public String effectiveGrpcBindAddress() {
+    return grpcBindAddress != null && !grpcBindAddress.isBlank()
+        ? grpcBindAddress.trim()
+        : "127.0.0.1";
+  }
+
   public int effectiveGrpcPort() {
     return grpcPort > 0 ? grpcPort : 9181;
+  }
+
+  public String effectiveGrpcInternalAuthToken() {
+    return grpcInternalAuthToken == null ? "" : grpcInternalAuthToken.trim();
   }
 }

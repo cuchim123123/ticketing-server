@@ -232,21 +232,22 @@ public class CampaignModuleConfiguration {
 
   @Bean
   @Profile("!test")
-  GrpcCatalogReferenceClient grpcCatalogReferenceClient(
-      CampaignInfrastructureProperties props, ObjectMapper objectMapper) {
+  GrpcCatalogReferenceClient grpcCatalogReferenceClient(CampaignInfrastructureProperties props) {
     return new GrpcCatalogReferenceClient(
-        props.effectiveCatalogGrpcHost(), props.effectiveCatalogGrpcPort(), objectMapper);
+        props.effectiveCatalogGrpcHost(),
+        props.effectiveCatalogGrpcPort(),
+        props.effectiveGrpcInternalAuthToken());
   }
 
   @Bean
   @Profile("!test")
   CampaignGrpcServer campaignGrpcServer(
-      CampaignInfrastructureProperties props,
-      GetCampaignHandler getCampaignHandler,
-      ListCampaignOffersHandler listCampaignOffersHandler,
-      ObjectMapper objectMapper) {
+      CampaignInfrastructureProperties props, CampaignReadPort campaignReadPort) {
     return new CampaignGrpcServer(
-        props.effectiveGrpcPort(), getCampaignHandler, listCampaignOffersHandler, objectMapper);
+        props.effectiveGrpcBindAddress(),
+        props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
+        campaignReadPort);
   }
 
   @Bean

@@ -1,80 +1,67 @@
 package ticketing.booking.modules.booking.infrastructure.grpc;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerServiceDefinition;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import ticketing.booking.modules.booking.application.exceptions.BookingNotFoundException;
-import ticketing.booking.modules.booking.application.queries.getbookingdetail.GetBookingDetailHandler;
-import ticketing.booking.modules.booking.application.queries.getbookingdetail.GetBookingDetailQuery;
-import ticketing.booking.modules.booking.application.queries.listcustomerbookings.ListCustomerBookingsHandler;
-import ticketing.booking.modules.booking.application.queries.listcustomerbookings.ListCustomerBookingsQuery;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingReadPort;
+import ticketing.contracts.booking.v1.BookingInternalServiceGrpc;
+import ticketing.contracts.booking.v1.ExportBookingsSnapshotRequest;
+import ticketing.contracts.booking.v1.ExportBookingsSnapshotResponse;
+import ticketing.contracts.booking.v1.GetBookingCommercialSummaryRequest;
+import ticketing.contracts.booking.v1.GetBookingCommercialSummaryResponse;
 
 /**
- * Production Netty HTTP/2 gRPC server implementing {@code
- * ticketing.booking.v1.BookingInternalService}.
+ * Production typed Netty HTTP/2 gRPC server generated from {@code
+ * contracts/grpc/proto/booking/v1/booking_internal.proto}.
  */
 public final class BookingGrpcServer {
   private static final Logger LOGGER = LoggerFactory.getLogger(BookingGrpcServer.class);
-  public static final String SERVICE_NAME = "ticketing.booking.v1.BookingInternalService";
+  public static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
 
-  public static final MethodDescriptor<Struct, Struct> GET_BOOKING =
-      unaryMethod(SERVICE_NAME, "GetBooking");
-  public static final MethodDescriptor<Struct, Struct> LIST_CUSTOMER_BOOKINGS =
-      unaryMethod(SERVICE_NAME, "ListCustomerBookings");
-
+  private final String bindAddress;
   private final int port;
-  private final GetBookingDetailHandler getBookingDetailHandler;
-  private final ListCustomerBookingsHandler listCustomerBookingsHandler;
-  private final ObjectMapper objectMapper;
+  private final String internalAuthToken;
+  private final BookingReadPort bookingReadPort;
   private Server server;
 
   public BookingGrpcServer(
-      int port,
-      GetBookingDetailHandler getBookingDetailHandler,
-      ListCustomerBookingsHandler listCustomerBookingsHandler,
-      ObjectMapper objectMapper) {
+      String bindAddress, int port, String internalAuthToken, BookingReadPort bookingReadPort) {
+    this.bindAddress =
+        bindAddress != null && !bindAddress.isBlank() ? bindAddress.trim() : "127.0.0.1";
     this.port = port;
-    this.getBookingDetailHandler =
-        Objects.requireNonNull(getBookingDetailHandler, "getBookingDetailHandler required");
-    this.listCustomerBookingsHandler =
-        Objects.requireNonNull(listCustomerBookingsHandler, "listCustomerBookingsHandler required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
+    this.bookingReadPort = Objects.requireNonNull(bookingReadPort, "bookingReadPort required");
   }
 
   @PostConstruct
   public void start() throws IOException {
-    ServerServiceDefinition def =
-        ServerServiceDefinition.builder(SERVICE_NAME)
-            .addMethod(GET_BOOKING, ServerCalls.asyncUnaryCall(this::handleGetBooking))
-            .addMethod(
-                LIST_CUSTOMER_BOOKINGS,
-                ServerCalls.asyncUnaryCall(this::handleListCustomerBookings))
-            .build();
-    this.server =
-        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
-            .addService(def)
-            .build()
-            .start();
-    LOGGER.info("BookingGrpcServer listening on 127.0.0.1:{}", server.getPort());
+    NettyServerBuilder builder =
+        NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port))
+            .addService(new ServiceImpl());
+    if (!internalAuthToken.isBlank()) {
+      builder.intercept(new InternalTokenAuthInterceptor(internalAuthToken));
+    }
+    this.server = builder.build().start();
+    LOGGER.info("BookingGrpcServer listening on {}:{}", bindAddress, server.getPort());
   }
 
   @PreDestroy
@@ -84,68 +71,99 @@ public final class BookingGrpcServer {
     }
   }
 
-  private void handleGetBooking(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID bookingId = UUID.fromString(node.path("bookingId").asText());
-      responseObserver.onNext(
-          toStruct(
-              getBookingDetailHandler.handle(
-                  new GetBookingDetailQuery(bookingId, bookingId, true))));
-      responseObserver.onCompleted();
-    } catch (BookingNotFoundException ex) {
-      responseObserver.onError(
-          Status.NOT_FOUND.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
-    }
+  public int listeningPort() {
+    return server == null ? port : server.getPort();
   }
 
-  private void handleListCustomerBookings(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID customerId = UUID.fromString(node.path("customerId").asText());
-      responseObserver.onNext(
-          toStruct(listCustomerBookingsHandler.handle(new ListCustomerBookingsQuery(customerId))));
-      responseObserver.onCompleted();
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
-    }
-  }
-
-  private JsonNode toJsonNode(Struct struct) throws IOException {
-    return objectMapper.readTree(
-        JsonFormat.printer().omittingInsignificantWhitespace().print(struct));
-  }
-
-  private Struct toStruct(Object obj) throws IOException {
-    try {
-      Struct.Builder builder = Struct.newBuilder();
-      JsonFormat.parser()
-          .ignoringUnknownFields()
-          .merge(objectMapper.writeValueAsString(obj), builder);
-      return builder.build();
-    } catch (JsonProcessingException ex) {
-      return Struct.newBuilder()
-          .putFields("error", Value.newBuilder().setStringValue(ex.getMessage()).build())
-          .build();
-    }
-  }
-
-  private static MethodDescriptor<Struct, Struct> unaryMethod(String service, String method) {
-    return MethodDescriptor.<Struct, Struct>newBuilder()
-        .setType(MethodDescriptor.MethodType.UNARY)
-        .setFullMethodName(MethodDescriptor.generateFullMethodName(service, method))
-        .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
+  private static GetBookingCommercialSummaryResponse toProtoBooking(
+      BookingReadPort.BookingCommercialSummaryView b) {
+    return GetBookingCommercialSummaryResponse.newBuilder()
+        .setBookingId(b.bookingId().toString())
+        .setReservationId(b.reservationId().toString())
+        .setCustomerId(b.customerId().toString())
+        .setCampaignId(b.campaignId().toString())
+        .setPerformanceId(b.performanceId().toString())
+        .setStatus(b.status())
+        .setFulfillmentStatus(b.fulfillmentStatus())
+        .setTotalAmount(b.totalAmount())
+        .setCurrency(b.currency())
+        .setCheckoutDeadline(b.checkoutDeadline() == null ? "" : b.checkoutDeadline().toString())
+        .setVersion(b.version())
         .build();
+  }
+
+  private final class ServiceImpl
+      extends BookingInternalServiceGrpc.BookingInternalServiceImplBase {
+    @Override
+    public void getBookingCommercialSummary(
+        GetBookingCommercialSummaryRequest request,
+        StreamObserver<GetBookingCommercialSummaryResponse> responseObserver) {
+      try {
+        UUID bookingId = UUID.fromString(request.getBookingId());
+        Optional<BookingReadPort.BookingCommercialSummaryView> view =
+            bookingReadPort.findCommercialSummaryById(bookingId);
+        if (view.isEmpty()) {
+          responseObserver.onError(
+              Status.NOT_FOUND
+                  .withDescription("Booking not found: " + bookingId)
+                  .asRuntimeException());
+          return;
+        }
+        responseObserver.onNext(toProtoBooking(view.get()));
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void exportBookingsSnapshot(
+        ExportBookingsSnapshotRequest request,
+        StreamObserver<ExportBookingsSnapshotResponse> responseObserver) {
+      int pageSize = request.getPageSize() > 0 ? Math.min(request.getPageSize(), 500) : 100;
+      String cursor = request.getCursor() == null ? "" : request.getCursor().trim();
+      List<BookingReadPort.BookingCommercialSummaryView> filtered =
+          bookingReadPort.listAllCommercialSummaries().stream()
+              .sorted(Comparator.comparing(b -> b.bookingId().toString()))
+              .filter(b -> cursor.isBlank() || b.bookingId().toString().compareTo(cursor) > 0)
+              .toList();
+      int count = Math.min(pageSize, filtered.size());
+      List<BookingReadPort.BookingCommercialSummaryView> page = filtered.subList(0, count);
+      ExportBookingsSnapshotResponse.Builder resp = ExportBookingsSnapshotResponse.newBuilder();
+      long watermark = 0L;
+      for (BookingReadPort.BookingCommercialSummaryView b : page) {
+        watermark = Math.max(watermark, b.version());
+        resp.addBookings(toProtoBooking(b));
+      }
+      if (filtered.size() > count && !page.isEmpty()) {
+        resp.setNextCursor(page.getLast().bookingId().toString());
+      }
+      resp.setSnapshotWatermark(watermark);
+      responseObserver.onNext(resp.build());
+      responseObserver.onCompleted();
+    }
+  }
+
+  private static final class InternalTokenAuthInterceptor implements ServerInterceptor {
+    private final byte[] expectedBytes;
+
+    InternalTokenAuthInterceptor(String expectedToken) {
+      this.expectedBytes = expectedToken.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      String provided = headers.get(INTERNAL_TOKEN_HEADER);
+      if (provided == null
+          || !MessageDigest.isEqual(expectedBytes, provided.getBytes(StandardCharsets.UTF_8))) {
+        call.close(
+            Status.UNAUTHENTICATED.withDescription("Missing or invalid internal gRPC caller token"),
+            new Metadata());
+        return new ServerCall.Listener<>() {};
+      }
+      return next.startCall(call, headers);
+    }
   }
 }

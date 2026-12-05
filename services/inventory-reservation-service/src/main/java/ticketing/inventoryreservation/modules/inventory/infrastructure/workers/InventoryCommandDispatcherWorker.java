@@ -351,11 +351,9 @@ final class InventoryCommandDispatcherWorker {
                   requestedAlloc,
                   cap));
         }
-        if (!"PrepareCampaignAllocation".equals(type)) {
-          configurePolicyHandler.execute(
-              new ConfigurePolicyCommand(
-                  opId + "-act-" + idx, "ACTIVATE_POLICY", perfId, campId, policy, null, cap));
-        }
+        configurePolicyHandler.execute(
+            new ConfigurePolicyCommand(
+                opId + "-act-" + idx, "ACTIVATE_POLICY", perfId, campId, policy, null, cap));
         idx++;
       }
     }

@@ -43,5 +43,8 @@ final class ProjectionProtocolTest {
     assertTrue(snapStore.purgeWithPrivacyTombstone("snap:1", 6L, now));
     assertTrue(snapStore.findSnapshot("snap:1").orElseThrow().purged());
     assertFalse(snapStore.publishWithGenerationFence("snap:1", 6L, "{\"v\":6}", now));
+    // Strictly higher generation supersedes privacy tombstone cleanly
+    assertTrue(snapStore.publishWithGenerationFence("snap:1", 7L, "{\"v\":7}", now));
+    assertFalse(snapStore.findSnapshot("snap:1").orElseThrow().purged());
   }
 }

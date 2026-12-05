@@ -36,8 +36,6 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
-import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
-import ticketing.inventoryreservation.modules.inventory.application.queries.getreservationoperation.GetReservationOperationHandler;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.AwsDynamoDbInventoryJournalStore;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.DynamoDbJournalTransactionApplier;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.DynamoDbLeaseStore;
@@ -188,17 +186,15 @@ public class InventoryInfrastructureConfiguration {
   InventoryGrpcServer inventoryGrpcServer(
       InventoryInfrastructureProperties props,
       ManageGrantBindingHandler manageGrantBindingHandler,
-      GetPerformanceInventoryHandler performanceInventoryHandler,
-      GetReservationOperationHandler reservationOperationHandler,
-      InventoryJournalStorePort journalStore,
-      ObjectMapper objectMapper) {
+      InventoryLaneEnginePort laneEngine,
+      InventoryJournalStorePort journalStore) {
     return new InventoryGrpcServer(
+        props.effectiveGrpcBindAddress(),
         props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
         manageGrantBindingHandler,
-        performanceInventoryHandler,
-        reservationOperationHandler,
-        journalStore,
-        objectMapper);
+        laneEngine,
+        journalStore);
   }
 
   @Bean

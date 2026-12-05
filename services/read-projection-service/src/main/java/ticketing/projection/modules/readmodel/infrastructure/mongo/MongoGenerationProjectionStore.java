@@ -2,23 +2,32 @@ package ticketing.projection.modules.readmodel.infrastructure.mongo;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mongodb.MongoCommandException;
 import com.mongodb.MongoWriteException;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.ReplaceOptions;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.Updates;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import org.bson.Document;
+import org.bson.conversions.Bson;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import ticketing.projection.modules.readmodel.application.models.BookingProjectionView;
 import ticketing.projection.modules.readmodel.application.models.BookingStreamEvent;
 import ticketing.projection.modules.readmodel.application.models.CampaignProjectionView;
@@ -27,24 +36,31 @@ import ticketing.projection.modules.readmodel.application.models.OfferAvailabili
 import ticketing.projection.modules.readmodel.application.ports.outbound.ProjectionStorePort;
 
 /**
- * Production MongoDB replica-set generation-fenced document store implementing {@link
- * ProjectionStorePort} with atomic generation cutover, durable inbox deduplication, privacy
- * tombstones, and monotonic source-version updates.
+ * Production MongoDB generation-fenced document store implementing {@link ProjectionStorePort} with
+ * compound secondary indexes, atomic CAS monotonic version upserts, replica-set transactional
+ * multi-document writes (with standalone fallback), duplicate-key-only inbox deduplication, privacy
+ * tombstone enforcement on both writes and reads, and full collection preservation across shadow
+ * rebuilds.
  */
 public final class MongoGenerationProjectionStore implements ProjectionStorePort {
+  private static final Logger LOGGER =
+      LoggerFactory.getLogger(MongoGenerationProjectionStore.class);
+  private static final int DUPLICATE_KEY_ERROR = 11000;
+
+  private final MongoClient mongoClient;
   private final MongoDatabase db;
   private final ObjectMapper objectMapper;
 
   public MongoGenerationProjectionStore(
       MongoClient mongoClient, String databaseName, ObjectMapper objectMapper) {
+    this.mongoClient = Objects.requireNonNull(mongoClient, "mongoClient required");
     this.db =
-        Objects.requireNonNull(mongoClient, "mongoClient required")
-            .getDatabase(Objects.requireNonNull(databaseName, "databaseName required"));
+        mongoClient.getDatabase(Objects.requireNonNull(databaseName, "databaseName required"));
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
-    ensureMetaInitialized();
+    ensureMetaAndIndexes();
   }
 
-  private void ensureMetaInitialized() {
+  private void ensureMetaAndIndexes() {
     MongoCollection<Document> meta = db.getCollection("projection_meta");
     if (meta.find(Filters.eq("_id", "generations")).first() == null) {
       try {
@@ -53,11 +69,31 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
                 .append("activeGeneration", 1L)
                 .append("nextShadowGeneration", 2L));
       } catch (MongoWriteException ex) {
-        if (ex.getCode() != 11000) {
+        if (ex.getCode() != DUPLICATE_KEY_ERROR) {
           throw ex;
         }
       }
     }
+    db.getCollection("projection_events")
+        .createIndex(
+            Indexes.ascending("generation", "publiclyVisible", "eventId"),
+            new IndexOptions().name("idx_events_gen_visible"));
+    db.getCollection("projection_campaigns")
+        .createIndex(
+            Indexes.ascending("generation", "visibility", "campaignId"),
+            new IndexOptions().name("idx_campaigns_gen_visibility"));
+    db.getCollection("projection_availability")
+        .createIndex(
+            Indexes.ascending("generation", "performanceId", "offerId"),
+            new IndexOptions().name("idx_avail_gen_perf"));
+    db.getCollection("projection_bookings")
+        .createIndex(
+            Indexes.ascending("generation", "bookingId"),
+            new IndexOptions().name("idx_bookings_gen_id"));
+    db.getCollection("projection_booking_timeline")
+        .createIndex(
+            Indexes.ascending("bookingId", "sequence"),
+            new IndexOptions().name("idx_timeline_booking_seq"));
   }
 
   @Override
@@ -76,7 +112,10 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
                   .append("processedAt", Instant.now().toString()));
       return true;
     } catch (MongoWriteException ex) {
-      return false;
+      if (ex.getCode() == DUPLICATE_KEY_ERROR) {
+        return false;
+      }
+      throw ex;
     }
   }
 
@@ -84,10 +123,6 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   public boolean upsertEventListing(long generation, EventListingView listing) {
     MongoCollection<Document> col = db.getCollection("projection_events");
     String id = generation + ":" + listing.eventId();
-    Document existing = col.find(Filters.eq("_id", id)).first();
-    if (existing != null && existing.getLong("sourceVersion") >= listing.sourceVersion()) {
-      return false;
-    }
     boolean pubVisible = "PUBLISHED".equalsIgnoreCase(listing.status());
     Document doc =
         new Document("_id", id)
@@ -96,8 +131,7 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
             .append("publiclyVisible", pubVisible)
             .append("sourceVersion", listing.sourceVersion())
             .append("payloadJson", toJson(listing));
-    col.replaceOne(Filters.eq("_id", id), doc, new ReplaceOptions().upsert(true));
-    return true;
+    return conditionalMonotonicUpsert(col, id, "sourceVersion", listing.sourceVersion(), doc);
   }
 
   @Override
@@ -115,12 +149,15 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
 
   @Override
   public boolean upsertCampaign(long generation, CampaignProjectionView campaign) {
-    MongoCollection<Document> col = db.getCollection("projection_campaigns");
-    String id = generation + ":" + campaign.campaignId();
-    Document existing = col.find(Filters.eq("_id", id)).first();
-    if (existing != null && existing.getLong("revision") >= campaign.revision()) {
+    Optional<Long> tombstone = findPrivacyTombstoneRevision(campaign.campaignId());
+    if (tombstone.isPresent()
+        && "PUBLIC".equalsIgnoreCase(campaign.visibility())
+        && campaign.revision() <= tombstone.get()) {
       return false;
     }
+    MongoCollection<Document> col = db.getCollection("projection_campaigns");
+    String id = generation + ":" + campaign.campaignId();
+    boolean isRestricted = "RESTRICTED".equalsIgnoreCase(campaign.visibility());
     Document doc =
         new Document("_id", id)
             .append("generation", generation)
@@ -128,8 +165,17 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
             .append("visibility", campaign.visibility())
             .append("revision", campaign.revision())
             .append("payloadJson", toJson(campaign));
-    col.replaceOne(Filters.eq("_id", id), doc, new ReplaceOptions().upsert(true));
-    return true;
+    Bson casFilter =
+        isRestricted
+            ? Filters.and(
+                Filters.eq("_id", id),
+                Filters.or(
+                    Filters.lt("revision", campaign.revision()),
+                    Filters.and(
+                        Filters.eq("revision", campaign.revision()),
+                        Filters.ne("visibility", "RESTRICTED"))))
+            : Filters.and(Filters.eq("_id", id), Filters.lt("revision", campaign.revision()));
+    return conditionalUpsertWithFilter(col, id, casFilter, doc);
   }
 
   @Override
@@ -145,13 +191,22 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
 
   @Override
   public List<CampaignProjectionView> listPublicCampaigns(long generation) {
+    Map<String, Long> tombstones = new HashMap<>();
+    for (Document t : db.getCollection("projection_privacy_tombstones").find()) {
+      tombstones.put(t.getString("_id"), t.getLong("revision"));
+    }
     List<CampaignProjectionView> out = new ArrayList<>();
     for (Document doc :
         db.getCollection("projection_campaigns")
             .find(
                 Filters.and(
                     Filters.eq("generation", generation), Filters.eq("visibility", "PUBLIC")))) {
-      out.add(fromJson(doc.getString("payloadJson"), CampaignProjectionView.class));
+      CampaignProjectionView view =
+          fromJson(doc.getString("payloadJson"), CampaignProjectionView.class);
+      Long tombRev = tombstones.get(view.campaignId().toString());
+      if (tombRev == null || view.revision() > tombRev) {
+        out.add(view);
+      }
     }
     return List.copyOf(out);
   }
@@ -160,16 +215,19 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   public void recordPrivacyTombstone(UUID campaignId, long revision, Instant purgedAt) {
     MongoCollection<Document> col = db.getCollection("projection_privacy_tombstones");
     String id = campaignId.toString();
-    Document existing = col.find(Filters.eq("_id", id)).first();
-    if (existing != null && existing.getLong("revision") >= revision) {
-      return;
-    }
-    col.replaceOne(
-        Filters.eq("_id", id),
+    Document doc =
         new Document("_id", id)
             .append("revision", revision)
-            .append("purgedAt", purgedAt.toString()),
-        new ReplaceOptions().upsert(true));
+            .append("purgedAt", purgedAt.toString());
+    conditionalMonotonicUpsert(col, id, "revision", revision, doc);
+  }
+
+  @Override
+  public void clearPrivacyTombstoneIfSuperseded(UUID campaignId, long revision) {
+    db.getCollection("projection_privacy_tombstones")
+        .deleteOne(
+            Filters.and(
+                Filters.eq("_id", campaignId.toString()), Filters.lt("revision", revision)));
   }
 
   @Override
@@ -185,10 +243,6 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   public boolean upsertOfferAvailability(long generation, OfferAvailabilityView availability) {
     MongoCollection<Document> col = db.getCollection("projection_availability");
     String id = generation + ":" + availability.performanceId() + ":" + availability.offerId();
-    Document existing = col.find(Filters.eq("_id", id)).first();
-    if (existing != null && existing.getLong("sourceVersion") >= availability.sourceVersion()) {
-      return false;
-    }
     Document doc =
         new Document("_id", id)
             .append("generation", generation)
@@ -196,8 +250,7 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
             .append("offerId", availability.offerId().toString())
             .append("sourceVersion", availability.sourceVersion())
             .append("payloadJson", toJson(availability));
-    col.replaceOne(Filters.eq("_id", id), doc, new ReplaceOptions().upsert(true));
-    return true;
+    return conditionalMonotonicUpsert(col, id, "sourceVersion", availability.sourceVersion(), doc);
   }
 
   @Override
@@ -216,7 +269,58 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   }
 
   @Override
-  public synchronized BookingStreamEvent recordBookingUpdate(
+  public BookingStreamEvent recordBookingUpdate(
+      long generation,
+      UUID bookingId,
+      UUID customerId,
+      String bookingStatus,
+      String paymentStatus,
+      String fulfillmentStatus,
+      long sourceVersion,
+      String eventType,
+      String payloadJson,
+      Instant occurredAt) {
+    try (ClientSession session = mongoClient.startSession()) {
+      try {
+        return session.withTransaction(
+            () ->
+                recordBookingUpdateInternal(
+                    session,
+                    generation,
+                    bookingId,
+                    customerId,
+                    bookingStatus,
+                    paymentStatus,
+                    fulfillmentStatus,
+                    sourceVersion,
+                    eventType,
+                    payloadJson,
+                    occurredAt));
+      } catch (MongoCommandException ex) {
+        // Standalone MongoDB does not support multi-document transactions (code 20 /
+        // IllegalOperation)
+        if (ex.getErrorCode() == 20 || ex.getMessage().contains("replica set")) {
+          LOGGER.debug("MongoDB standalone fallback for recordBookingUpdate booking={}", bookingId);
+          return recordBookingUpdateInternal(
+              null,
+              generation,
+              bookingId,
+              customerId,
+              bookingStatus,
+              paymentStatus,
+              fulfillmentStatus,
+              sourceVersion,
+              eventType,
+              payloadJson,
+              occurredAt);
+        }
+        throw ex;
+      }
+    }
+  }
+
+  private BookingStreamEvent recordBookingUpdateInternal(
+      ClientSession session,
       long generation,
       UUID bookingId,
       UUID customerId,
@@ -228,28 +332,44 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
       String payloadJson,
       Instant occurredAt) {
     MongoCollection<Document> counters = db.getCollection("projection_booking_seq");
+    FindOneAndUpdateOptions seqOpts =
+        new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER);
     Document seqDoc =
-        counters.findOneAndUpdate(
-            Filters.eq("_id", bookingId.toString()),
-            Updates.inc("seq", 1L),
-            new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
+        session != null
+            ? counters.findOneAndUpdate(
+                session, Filters.eq("_id", bookingId.toString()), Updates.inc("seq", 1L), seqOpts)
+            : counters.findOneAndUpdate(
+                Filters.eq("_id", bookingId.toString()), Updates.inc("seq", 1L), seqOpts);
     long nextSeq = seqDoc == null ? 1L : seqDoc.getLong("seq");
 
     BookingStreamEvent event =
         new BookingStreamEvent(nextSeq, bookingId, eventType, payloadJson, occurredAt);
-    db.getCollection("projection_booking_timeline")
-        .insertOne(
-            new Document("_id", bookingId + ":" + nextSeq)
-                .append("bookingId", bookingId.toString())
-                .append("sequence", nextSeq)
-                .append("payloadJson", toJson(event)));
+    Document timelineDoc =
+        new Document("_id", bookingId + ":" + nextSeq)
+            .append("bookingId", bookingId.toString())
+            .append("sequence", nextSeq)
+            .append("payloadJson", toJson(event));
+    MongoCollection<Document> timeline = db.getCollection("projection_booking_timeline");
+    if (session != null) {
+      timeline.insertOne(session, timelineDoc);
+    } else {
+      timeline.insertOne(timelineDoc);
+    }
 
     MongoCollection<Document> bookings = db.getCollection("projection_bookings");
     String bkKey = generation + ":" + bookingId;
-    Document existing = bookings.find(Filters.eq("_id", bkKey)).first();
+    Document existing =
+        session != null
+            ? bookings.find(session, Filters.eq("_id", bkKey)).first()
+            : bookings.find(Filters.eq("_id", bkKey)).first();
     if (existing == null || existing.getLong("sourceVersion") <= sourceVersion) {
       List<BookingStreamEvent> recent =
           listBookingEventsAfter(bookingId, Math.max(0L, nextSeq - 20L));
+      if (recent.stream().noneMatch(e -> e.sequence() == nextSeq)) {
+        List<BookingStreamEvent> appended = new ArrayList<>(recent);
+        appended.add(event);
+        recent = List.copyOf(appended);
+      }
       BookingProjectionView view =
           new BookingProjectionView(
               bookingId,
@@ -261,14 +381,18 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
               sourceVersion,
               occurredAt,
               recent);
-      bookings.replaceOne(
-          Filters.eq("_id", bkKey),
+      Document bkDoc =
           new Document("_id", bkKey)
               .append("generation", generation)
               .append("bookingId", bookingId.toString())
               .append("sourceVersion", sourceVersion)
-              .append("payloadJson", toJson(view)),
-          new ReplaceOptions().upsert(true));
+              .append("payloadJson", toJson(view));
+      if (session != null) {
+        bookings.replaceOne(
+            session, Filters.eq("_id", bkKey), bkDoc, new ReplaceOptions().upsert(true));
+      } else {
+        bookings.replaceOne(Filters.eq("_id", bkKey), bkDoc, new ReplaceOptions().upsert(true));
+      }
     }
     return event;
   }
@@ -311,12 +435,70 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   }
 
   @Override
+  public void copyUnrebuiltCollections(long fromGeneration, long toGeneration) {
+    MongoCollection<Document> availCol = db.getCollection("projection_availability");
+    for (Document doc : availCol.find(Filters.eq("generation", fromGeneration))) {
+      String perfId = doc.getString("performanceId");
+      String offerId = doc.getString("offerId");
+      String targetId = toGeneration + ":" + perfId + ":" + offerId;
+      Document copy =
+          new Document("_id", targetId)
+              .append("generation", toGeneration)
+              .append("performanceId", perfId)
+              .append("offerId", offerId)
+              .append("sourceVersion", doc.getLong("sourceVersion"))
+              .append("payloadJson", doc.getString("payloadJson"));
+      conditionalMonotonicUpsert(
+          availCol, targetId, "sourceVersion", doc.getLong("sourceVersion"), copy);
+    }
+    MongoCollection<Document> bkCol = db.getCollection("projection_bookings");
+    for (Document doc : bkCol.find(Filters.eq("generation", fromGeneration))) {
+      String bookingId = doc.getString("bookingId");
+      String targetId = toGeneration + ":" + bookingId;
+      Document copy =
+          new Document("_id", targetId)
+              .append("generation", toGeneration)
+              .append("bookingId", bookingId)
+              .append("sourceVersion", doc.getLong("sourceVersion"))
+              .append("payloadJson", doc.getString("payloadJson"));
+      conditionalMonotonicUpsert(
+          bkCol, targetId, "sourceVersion", doc.getLong("sourceVersion"), copy);
+    }
+  }
+
+  @Override
   public void cutoverActiveGeneration(long shadowGeneration) {
     db.getCollection("projection_meta")
         .updateOne(
             Filters.and(
                 Filters.eq("_id", "generations"), Filters.lt("activeGeneration", shadowGeneration)),
             Updates.set("activeGeneration", shadowGeneration));
+  }
+
+  private boolean conditionalMonotonicUpsert(
+      MongoCollection<Document> col,
+      String id,
+      String versionField,
+      long newVersion,
+      Document doc) {
+    Bson casFilter = Filters.and(Filters.eq("_id", id), Filters.lt(versionField, newVersion));
+    return conditionalUpsertWithFilter(col, id, casFilter, doc);
+  }
+
+  private boolean conditionalUpsertWithFilter(
+      MongoCollection<Document> col, String id, Bson casFilter, Document doc) {
+    if (col.replaceOne(casFilter, doc).getMatchedCount() > 0) {
+      return true;
+    }
+    try {
+      col.insertOne(doc);
+      return true;
+    } catch (MongoWriteException ex) {
+      if (ex.getCode() == DUPLICATE_KEY_ERROR) {
+        return col.replaceOne(casFilter, doc).getMatchedCount() > 0;
+      }
+      throw ex;
+    }
   }
 
   private String toJson(Object obj) {

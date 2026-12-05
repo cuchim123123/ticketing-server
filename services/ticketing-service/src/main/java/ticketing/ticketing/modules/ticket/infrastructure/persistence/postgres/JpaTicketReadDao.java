@@ -76,4 +76,30 @@ public final class JpaTicketReadDao implements TicketReadPort {
                     t.getIssuedAt()))
         .toList();
   }
+
+  @Override
+  public Optional<BookingEntitlementStatusView> findEntitlementStatusByBookingId(UUID bookingId) {
+    return entitlementRepo.findById(bookingId).map(this::toEntitlementStatus);
+  }
+
+  @Override
+  public List<BookingEntitlementStatusView> listAllEntitlementStatuses() {
+    return entitlementRepo.findAll().stream().map(this::toEntitlementStatus).toList();
+  }
+
+  private BookingEntitlementStatusView toEntitlementStatus(BookingEntitlementJpaEntity e) {
+    int ticketCount =
+        ticketRepo.findByBookingIdOrderByLineIndexAscOrdinalAsc(e.getBookingId()).size();
+    Instant blockedAt = "BLOCKED".equals(e.getEntitlementStatus()) ? e.getUpdatedAt() : null;
+    return new BookingEntitlementStatusView(
+        e.getBookingId(),
+        e.getPerformanceId(),
+        e.getCustomerId(),
+        e.getEntitlementStatus(),
+        e.getAvailabilityStatus(),
+        e.getAvailableVerifiedAt(),
+        blockedAt,
+        ticketCount,
+        e.getVersion());
+  }
 }

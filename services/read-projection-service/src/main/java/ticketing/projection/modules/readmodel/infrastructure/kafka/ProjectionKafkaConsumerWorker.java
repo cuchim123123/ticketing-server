@@ -5,8 +5,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,7 +23,6 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
-import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
@@ -38,7 +39,8 @@ import ticketing.projection.modules.readmodel.application.models.LaneAvailabilit
 
 /**
  * Production Kafka integration-event consumer updating MongoDB materialized views, S3/Redis
- * generation-fenced public snapshots, and Projection Redis Pub/Sub realtime SSE streams.
+ * generation-fenced public snapshots, and Projection Redis Pub/Sub realtime SSE streams. Commits
+ * offsets strictly after durable projection persistence.
  */
 public final class ProjectionKafkaConsumerWorker {
   private static final Logger LOGGER = LoggerFactory.getLogger(ProjectionKafkaConsumerWorker.class);
@@ -90,7 +92,7 @@ public final class ProjectionKafkaConsumerWorker {
       return;
     }
     running.set(true);
-    executor.execute(this::consumeLoop);
+    executor.execute(this::consumeLoopGuarded);
     LOGGER.info("ProjectionKafkaConsumerWorker started subscribing to {}", TOPICS);
   }
 
@@ -102,6 +104,24 @@ public final class ProjectionKafkaConsumerWorker {
       c.wakeup();
     }
     executor.shutdownNow();
+  }
+
+  private void consumeLoopGuarded() {
+    while (running.get()) {
+      try {
+        consumeLoop();
+      } catch (WakeupException ex) {
+        if (!running.get()) {
+          return;
+        }
+      } catch (RuntimeException ex) {
+        LOGGER.warn("Projection Kafka consumer error (will reconnect): {}", ex.getMessage());
+        pauseBriefly();
+      } catch (Throwable ex) {
+        LOGGER.error("Uncaught error in projection Kafka consumer: {}", ex.getMessage());
+        pauseBriefly();
+      }
+    }
   }
 
   private void consumeLoop() {
@@ -121,26 +141,37 @@ public final class ProjectionKafkaConsumerWorker {
         if (records.isEmpty()) {
           continue;
         }
+        boolean batchDurable = true;
         for (ConsumerRecord<String, String> record : records) {
-          processRecord(record.topic(), record.value());
+          if (!processRecord(record)) {
+            batchDurable = false;
+            break;
+          }
         }
-        kafkaConsumer.commitSync();
+        if (batchDurable) {
+          kafkaConsumer.commitSync();
+        } else {
+          // Do not advance offsets on transient store failure; force seek/re-poll on next session
+          return;
+        }
       }
-    } catch (WakeupException ex) {
-      LOGGER.debug("Projection Kafka consumer wakeup for graceful shutdown: {}", ex.getMessage());
-    } catch (KafkaException ex) {
-      LOGGER.warn("Projection Kafka consumer error: {}", ex.getMessage());
+    } finally {
+      this.consumer = null;
     }
   }
 
-  private void processRecord(String topic, String rawValue) {
+  private boolean processRecord(ConsumerRecord<String, String> record) {
+    String topic = record.topic();
+    String rawValue = record.value();
     try {
       JsonNode root = objectMapper.readTree(rawValue);
       String eventType = root.path("eventType").asText("");
       UUID eventId =
-          root.hasNonNull("eventId")
+          root.hasNonNull("eventId") && !root.get("eventId").asText().isBlank()
               ? UUID.fromString(root.get("eventId").asText())
-              : UUID.randomUUID();
+              : UUID.nameUUIDFromBytes(
+                  (topic + ":" + record.partition() + ":" + record.offset())
+                      .getBytes(StandardCharsets.UTF_8));
       JsonNode payload = root;
       if (root.has("payloadJson") && root.get("payloadJson").isTextual()) {
         payload = objectMapper.readTree(root.get("payloadJson").asText());
@@ -158,33 +189,33 @@ public final class ProjectionKafkaConsumerWorker {
                 payload.path("status").asText("PUBLISHED"),
                 payload.path("sourceVersion").asLong(1L)));
       } else if ("ticketing.campaign.events.v1".equals(topic) && payload.hasNonNull("campaignId")) {
+        UUID catalogEventId =
+            payload.hasNonNull("eventId") && !payload.get("eventId").asText().isBlank()
+                ? UUID.fromString(payload.get("eventId").asText())
+                : UUID.fromString(payload.get("campaignId").asText());
         campaignHandler.handle(
             new ApplyCampaignEventCommand(
                 eventId,
                 UUID.fromString(payload.get("campaignId").asText()),
-                UUID.fromString(payload.path("eventId").asText(UUID.randomUUID().toString())),
+                catalogEventId,
                 payload.path("name").asText("Campaign"),
+                payload.path("visibility").asText("RESTRICTED"),
                 payload.path("status").asText("ACTIVE"),
-                payload.path("visibility").asText("PUBLIC"),
                 payload.path("revision").asLong(1L)));
       } else if ("ticketing.inventory.events.v1".equals(topic)
           && payload.hasNonNull("performanceId")
-          && payload.hasNonNull("offerId")) {
+          && payload.hasNonNull("offerId")
+          && payload.hasNonNull("categoryId")) {
+        List<LaneAvailabilityInput> lanes = parseLanes(payload);
         availabilityHandler.handle(
             new ApplyAvailabilitySnapshotCommand(
                 eventId,
                 UUID.fromString(payload.get("performanceId").asText()),
                 UUID.fromString(payload.get("offerId").asText()),
-                UUID.fromString(payload.path("categoryId").asText(UUID.randomUUID().toString())),
+                UUID.fromString(payload.get("categoryId").asText()),
                 payload.path("sourceType").asText("GENERAL"),
-                payload.path("sequence").asLong(1L),
-                List.of(
-                    new LaneAvailabilityInput(
-                        payload.path("laneId").asInt(0),
-                        payload.path("available").asInt(0),
-                        payload.hasNonNull("remainingQuota")
-                            ? payload.get("remainingQuota").asInt()
-                            : null))));
+                payload.path("sequence").asLong(payload.path("sourceVersion").asLong(1L)),
+                lanes));
       } else if (("ticketing.booking.events.v1".equals(topic)
               || "ticketing.entitlement.events.v1".equals(topic))
           && payload.hasNonNull("bookingId")
@@ -201,8 +232,54 @@ public final class ProjectionKafkaConsumerWorker {
                 eventType.isBlank() ? "BookingUpdated" : eventType,
                 payload.toString()));
       }
+      return true;
     } catch (JsonProcessingException | IllegalArgumentException ex) {
-      LOGGER.warn("Skipping non-projectable Kafka record on {}: {}", topic, ex.getMessage());
+      LOGGER.warn("Skipping malformed Kafka record on {}: {}", topic, ex.getMessage());
+      return true;
+    } catch (RuntimeException ex) {
+      LOGGER.warn(
+          "Transient projection persistence failure on {} offset={} (will retry): {}",
+          topic,
+          record.offset(),
+          ex.getMessage());
+      return false;
+    }
+  }
+
+  private static List<LaneAvailabilityInput> parseLanes(JsonNode payload) {
+    JsonNode lanesNode = payload.get("lanes");
+    if (lanesNode != null && lanesNode.isArray() && !lanesNode.isEmpty()) {
+      List<LaneAvailabilityInput> result = new ArrayList<>(lanesNode.size());
+      for (JsonNode l : lanesNode) {
+        int laneId = l.path("laneId").asInt(0);
+        int avail =
+            l.hasNonNull("availableSourceStock")
+                ? l.get("availableSourceStock").asInt(0)
+                : l.path("available").asInt(0);
+        Integer quota = null;
+        if (l.hasNonNull("remainingOfferQuota")) {
+          quota = Integer.valueOf(l.get("remainingOfferQuota").asInt());
+        } else if (l.hasNonNull("remainingQuota")) {
+          quota = Integer.valueOf(l.get("remainingQuota").asInt());
+        }
+        result.add(new LaneAvailabilityInput(laneId, avail, quota));
+      }
+      return List.copyOf(result);
+    }
+    Integer singleQuota =
+        payload.hasNonNull("remainingQuota")
+            ? Integer.valueOf(payload.get("remainingQuota").asInt())
+            : null;
+    return List.of(
+        new LaneAvailabilityInput(
+            payload.path("laneId").asInt(0), payload.path("available").asInt(0), singleQuota));
+  }
+
+  private static void pauseBriefly() {
+    try {
+      Thread.sleep(500L);
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
     }
   }
 }

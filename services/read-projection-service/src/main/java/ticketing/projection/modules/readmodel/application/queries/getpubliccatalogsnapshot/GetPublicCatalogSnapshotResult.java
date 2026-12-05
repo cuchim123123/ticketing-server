@@ -6,6 +6,7 @@ import ticketing.projection.modules.readmodel.application.models.EventListingVie
 
 public record GetPublicCatalogSnapshotResult(
     long activeGeneration,
+    String etag,
     List<EventListingView> publicEvents,
     List<CampaignProjectionView> publicCampaigns) {
   public GetPublicCatalogSnapshotResult {

@@ -70,6 +70,8 @@ ticketing:
       events-topic: ${CAMPAIGN_EVENTS_TOPIC:ticketing.campaign.events.v1}
       catalog-grpc-host: ${CATALOG_GRPC_HOST:127.0.0.1}
       catalog-grpc-port: ${CATALOG_GRPC_PORT:9183}
+      grpc-bind-address: ${GRPC_BIND_ADDRESS:127.0.0.1}
       grpc-port: ${GRPC_PORT:9184}
+      grpc-internal-auth-token: ${GRPC_INTERNAL_AUTH_TOKEN:}
       workers-enabled: ${CAMPAIGN_WORKERS_ENABLED:true}
       kafka-relay-enabled: ${CAMPAIGN_KAFKA_RELAY_ENABLED:true}

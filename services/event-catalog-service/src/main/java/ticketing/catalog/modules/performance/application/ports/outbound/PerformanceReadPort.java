@@ -12,4 +12,8 @@ public interface PerformanceReadPort {
   List<PerformanceView> listViewsByEventId(UUID eventId);
 
   Optional<CatalogValidationView> validateTarget(UUID performanceId, UUID categoryId);
+
+  default List<PerformanceView> listAllViews() {
+    return List.of();
+  }
 }

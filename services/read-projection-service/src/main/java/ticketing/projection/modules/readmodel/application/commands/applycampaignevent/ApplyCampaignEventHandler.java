@@ -54,6 +54,9 @@ public final class ApplyCampaignEventHandler {
     if (tombRev != null && command.revision() <= tombRev) {
       return new ApplyCampaignEventResult(command.campaignId(), false, false, true, gen);
     }
+    if (tombRev != null && command.revision() > tombRev) {
+      store.clearPrivacyTombstoneIfSuperseded(command.campaignId(), command.revision());
+    }
     boolean applied =
         store.upsertCampaign(
             gen,

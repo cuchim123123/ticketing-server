@@ -1,78 +1,66 @@
 package ticketing.payment.modules.payment.infrastructure.grpc;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerServiceDefinition;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import ticketing.payment.modules.payment.application.exceptions.PaymentSessionNotFoundException;
-import ticketing.payment.modules.payment.application.queries.getpaymentsessionbybooking.GetPaymentSessionByBookingHandler;
-import ticketing.payment.modules.payment.application.queries.getpaymentsessionbybooking.GetPaymentSessionByBookingQuery;
-import ticketing.payment.modules.payment.application.queries.listpaymentproviders.ListPaymentProvidersHandler;
-import ticketing.payment.modules.payment.application.queries.listpaymentproviders.ListPaymentProvidersQuery;
+import ticketing.contracts.payment.v1.GetPaymentSessionEvidenceRequest;
+import ticketing.contracts.payment.v1.GetPaymentSessionEvidenceResponse;
+import ticketing.contracts.payment.v1.GetPerformancePaymentGateRequest;
+import ticketing.contracts.payment.v1.GetPerformancePaymentGateResponse;
+import ticketing.contracts.payment.v1.PaymentInternalServiceGrpc;
+import ticketing.payment.modules.payment.application.models.PaymentProviderView;
+import ticketing.payment.modules.payment.application.ports.outbound.PaymentReadPort;
 
 /**
- * Production Netty HTTP/2 gRPC server implementing {@code
- * ticketing.payment.v1.PaymentInternalService}.
+ * Production typed Netty HTTP/2 gRPC server generated from {@code
+ * contracts/grpc/proto/payment/v1/payment_internal.proto}.
  */
 public final class PaymentGrpcServer {
   private static final Logger LOGGER = LoggerFactory.getLogger(PaymentGrpcServer.class);
-  public static final String SERVICE_NAME = "ticketing.payment.v1.PaymentInternalService";
+  public static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
 
-  public static final MethodDescriptor<Struct, Struct> GET_SESSION_BY_BOOKING =
-      unaryMethod(SERVICE_NAME, "GetPaymentSessionByBooking");
-  public static final MethodDescriptor<Struct, Struct> LIST_PROVIDERS =
-      unaryMethod(SERVICE_NAME, "ListPaymentProviders");
-
+  private final String bindAddress;
   private final int port;
-  private final GetPaymentSessionByBookingHandler getSessionHandler;
-  private final ListPaymentProvidersHandler listProvidersHandler;
-  private final ObjectMapper objectMapper;
+  private final String internalAuthToken;
+  private final PaymentReadPort paymentReadPort;
   private Server server;
 
   public PaymentGrpcServer(
-      int port,
-      GetPaymentSessionByBookingHandler getSessionHandler,
-      ListPaymentProvidersHandler listProvidersHandler,
-      ObjectMapper objectMapper) {
+      String bindAddress, int port, String internalAuthToken, PaymentReadPort paymentReadPort) {
+    this.bindAddress =
+        bindAddress != null && !bindAddress.isBlank() ? bindAddress.trim() : "127.0.0.1";
     this.port = port;
-    this.getSessionHandler =
-        Objects.requireNonNull(getSessionHandler, "getSessionHandler required");
-    this.listProvidersHandler =
-        Objects.requireNonNull(listProvidersHandler, "listProvidersHandler required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
+    this.paymentReadPort = Objects.requireNonNull(paymentReadPort, "paymentReadPort required");
   }
 
   @PostConstruct
   public void start() throws IOException {
-    ServerServiceDefinition def =
-        ServerServiceDefinition.builder(SERVICE_NAME)
-            .addMethod(GET_SESSION_BY_BOOKING, ServerCalls.asyncUnaryCall(this::handleGetSession))
-            .addMethod(LIST_PROVIDERS, ServerCalls.asyncUnaryCall(this::handleListProviders))
-            .build();
-    this.server =
-        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
-            .addService(def)
-            .build()
-            .start();
-    LOGGER.info("PaymentGrpcServer listening on 127.0.0.1:{}", server.getPort());
+    NettyServerBuilder builder =
+        NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port))
+            .addService(new ServiceImpl());
+    if (!internalAuthToken.isBlank()) {
+      builder.intercept(new InternalTokenAuthInterceptor(internalAuthToken));
+    }
+    this.server = builder.build().start();
+    LOGGER.info("PaymentGrpcServer listening on {}:{}", bindAddress, server.getPort());
   }
 
   @PreDestroy
@@ -82,61 +70,103 @@ public final class PaymentGrpcServer {
     }
   }
 
-  private void handleGetSession(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID bookingId = UUID.fromString(node.path("bookingId").asText());
-      responseObserver.onNext(
-          toStruct(getSessionHandler.handle(new GetPaymentSessionByBookingQuery(bookingId))));
-      responseObserver.onCompleted();
-    } catch (PaymentSessionNotFoundException ex) {
-      responseObserver.onError(
-          Status.NOT_FOUND.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
+  public int listeningPort() {
+    return server == null ? port : server.getPort();
+  }
+
+  private final class ServiceImpl
+      extends PaymentInternalServiceGrpc.PaymentInternalServiceImplBase {
+    @Override
+    public void getPaymentSessionEvidence(
+        GetPaymentSessionEvidenceRequest request,
+        StreamObserver<GetPaymentSessionEvidenceResponse> responseObserver) {
+      try {
+        UUID bookingId = UUID.fromString(request.getBookingId());
+        Optional<PaymentProviderView.SessionView> opt =
+            paymentReadPort.findSessionByBookingId(bookingId);
+        if (opt.isEmpty()) {
+          responseObserver.onNext(
+              GetPaymentSessionEvidenceResponse.newBuilder()
+                  .setSessionExists(false)
+                  .setBookingId(bookingId.toString())
+                  .setSafeForUnpaidRelease(false)
+                  .build());
+          responseObserver.onCompleted();
+          return;
+        }
+        PaymentProviderView.SessionView s = opt.get();
+        responseObserver.onNext(
+            GetPaymentSessionEvidenceResponse.newBuilder()
+                .setSessionExists(true)
+                .setPaymentSessionId(s.paymentSessionId().toString())
+                .setBookingId(s.bookingId().toString())
+                .setInitiationGateStatus(s.initiationGateStatus())
+                .setCollectionStatus(s.collectionStatus())
+                .setActiveProviderCode(s.activeProviderCode() == null ? "" : s.activeProviderCode())
+                .setCollectedProviderCode(
+                    s.collectedProviderCode() == null ? "" : s.collectedProviderCode())
+                .setSafeForUnpaidRelease(s.safeForUnpaidRelease())
+                .setVersion(s.version())
+                .build());
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void getPerformancePaymentGate(
+        GetPerformancePaymentGateRequest request,
+        StreamObserver<GetPerformancePaymentGateResponse> responseObserver) {
+      try {
+        UUID performanceId = UUID.fromString(request.getPerformanceId());
+        Optional<PaymentReadPort.PerformancePaymentGateView> opt =
+            paymentReadPort.findPerformancePaymentGate(performanceId);
+        if (opt.isEmpty()) {
+          responseObserver.onNext(
+              GetPerformancePaymentGateResponse.newBuilder()
+                  .setPerformanceId(performanceId.toString())
+                  .setGateStatus("OPEN")
+                  .setUpdatedAt("")
+                  .build());
+          responseObserver.onCompleted();
+          return;
+        }
+        PaymentReadPort.PerformancePaymentGateView gate = opt.get();
+        responseObserver.onNext(
+            GetPerformancePaymentGateResponse.newBuilder()
+                .setPerformanceId(gate.performanceId().toString())
+                .setGateStatus(gate.gateStatus())
+                .setUpdatedAt(gate.updatedAt() == null ? "" : gate.updatedAt().toString())
+                .build());
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
     }
   }
 
-  private void handleListProviders(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      responseObserver.onNext(
-          toStruct(listProvidersHandler.handle(new ListPaymentProvidersQuery())));
-      responseObserver.onCompleted();
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
+  private static final class InternalTokenAuthInterceptor implements ServerInterceptor {
+    private final byte[] expectedBytes;
+
+    InternalTokenAuthInterceptor(String expectedToken) {
+      this.expectedBytes = expectedToken.getBytes(StandardCharsets.UTF_8);
     }
-  }
 
-  private JsonNode toJsonNode(Struct struct) throws IOException {
-    return objectMapper.readTree(
-        JsonFormat.printer().omittingInsignificantWhitespace().print(struct));
-  }
-
-  private Struct toStruct(Object obj) throws IOException {
-    try {
-      Struct.Builder builder = Struct.newBuilder();
-      JsonFormat.parser()
-          .ignoringUnknownFields()
-          .merge(objectMapper.writeValueAsString(obj), builder);
-      return builder.build();
-    } catch (JsonProcessingException ex) {
-      return Struct.newBuilder()
-          .putFields("error", Value.newBuilder().setStringValue(ex.getMessage()).build())
-          .build();
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      String provided = headers.get(INTERNAL_TOKEN_HEADER);
+      if (provided == null
+          || !MessageDigest.isEqual(expectedBytes, provided.getBytes(StandardCharsets.UTF_8))) {
+        call.close(
+            Status.UNAUTHENTICATED.withDescription("Missing or invalid internal gRPC caller token"),
+            new Metadata());
+        return new ServerCall.Listener<>() {};
+      }
+      return next.startCall(call, headers);
     }
-  }
-
-  private static MethodDescriptor<Struct, Struct> unaryMethod(String service, String method) {
-    return MethodDescriptor.<Struct, Struct>newBuilder()
-        .setType(MethodDescriptor.MethodType.UNARY)
-        .setFullMethodName(MethodDescriptor.generateFullMethodName(service, method))
-        .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .build();
   }
 }

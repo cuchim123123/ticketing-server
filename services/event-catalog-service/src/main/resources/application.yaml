@@ -58,7 +58,9 @@ ticketing:
     public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
     jwks-uri: ${JWT_JWKS_URI:http://127.0.0.1:8082/.well-known/jwks.json}
   catalog:
+    grpc-bind-address: ${GRPC_BIND_ADDRESS:127.0.0.1}
     grpc-port: ${CATALOG_GRPC_PORT:9183}
+    grpc-internal-auth-token: ${GRPC_INTERNAL_AUTH_TOKEN:}
     aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
     sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
     aws-access-key: ${AWS_ACCESS_KEY_ID:local}

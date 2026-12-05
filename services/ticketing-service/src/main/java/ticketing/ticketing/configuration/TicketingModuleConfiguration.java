@@ -200,12 +200,12 @@ public class TicketingModuleConfiguration {
   @Bean
   @Profile("!test")
   TicketingGrpcServer ticketingGrpcServer(
-      TicketingInfrastructureProperties props,
-      GetTicketCredentialHandler getCredentialHandler,
-      ListCustomerTicketsHandler listCustomerTicketsHandler,
-      ObjectMapper objectMapper) {
+      TicketingInfrastructureProperties props, TicketReadPort ticketReadPort) {
     return new TicketingGrpcServer(
-        props.effectiveGrpcPort(), getCredentialHandler, listCustomerTicketsHandler, objectMapper);
+        props.effectiveGrpcBindAddress(),
+        props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
+        ticketReadPort);
   }
 
   @Bean

@@ -65,18 +65,21 @@ public class ReadProjectionModuleConfiguration {
     return new MongoGenerationProjectionStore(mongoClient, props.mongoDatabase(), objectMapper);
   }
 
-  @Bean
+  @Bean(destroyMethod = "close")
   @Profile("!test")
   S3Client projectionS3Client(ProjectionInfrastructureProperties props) {
     S3ClientBuilder builder =
         S3Client.builder()
-            .region(Region.of(props.awsRegion()))
-            .credentialsProvider(
-                StaticCredentialsProvider.create(
-                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())))
+            .region(Region.of(props.effectiveAwsRegion()))
             .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
-    if (props.s3Endpoint() != null && !props.s3Endpoint().isBlank()) {
-      builder.endpointOverride(URI.create(props.s3Endpoint()));
+    if (!props.effectiveAwsAccessKey().isBlank() && !props.effectiveAwsSecretKey().isBlank()) {
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(
+              AwsBasicCredentials.create(
+                  props.effectiveAwsAccessKey(), props.effectiveAwsSecretKey())));
+    }
+    if (!props.effectiveS3Endpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.effectiveS3Endpoint()));
     }
     return builder.build();
   }
@@ -187,8 +190,9 @@ public class ReadProjectionModuleConfiguration {
   }
 
   @Bean
-  GetPublicCatalogSnapshotHandler getPublicCatalogSnapshotHandler(ProjectionStorePort store) {
-    return new GetPublicCatalogSnapshotHandler(store);
+  GetPublicCatalogSnapshotHandler getPublicCatalogSnapshotHandler(
+      ProjectionStorePort store, PublicSnapshotStorePort snapshotStore) {
+    return new GetPublicCatalogSnapshotHandler(store, snapshotStore);
   }
 
   @Bean
@@ -202,17 +206,32 @@ public class ReadProjectionModuleConfiguration {
   }
 
   @Bean
-  FilterRegistrationBean<ProjectionAuthAndSseFilter> projectionAuthAndSseFilter(
+  ProjectionAuthAndSseFilter projectionAuthAndSseFilterBean(
       RsaJwtVerifier jwtVerifier,
       GetBookingStreamSnapshotHandler streamSnapshotHandler,
       RealtimeBrokerPort realtimeBroker,
+      ProjectionInfrastructureProperties props,
       ObjectMapper objectMapper,
       Clock clock) {
+    return new ProjectionAuthAndSseFilter(
+        jwtVerifier,
+        streamSnapshotHandler,
+        realtimeBroker,
+        objectMapper,
+        clock,
+        props.effectiveSseMaxConnections(),
+        props.effectiveSseHeartbeatIntervalMs(),
+        props.effectiveSseSessionTimeoutMs(),
+        props.effectiveSseQueueCapacity());
+  }
+
+  @Bean
+  FilterRegistrationBean<ProjectionAuthAndSseFilter> projectionAuthAndSseFilter(
+      ProjectionAuthAndSseFilter filter) {
     FilterRegistrationBean<ProjectionAuthAndSseFilter> reg = new FilterRegistrationBean<>();
-    reg.setFilter(
-        new ProjectionAuthAndSseFilter(
-            jwtVerifier, streamSnapshotHandler, realtimeBroker, objectMapper, clock));
+    reg.setFilter(filter);
     reg.addUrlPatterns("/*");
+    reg.setAsyncSupported(true);
     reg.setOrder(1);
     return reg;
   }

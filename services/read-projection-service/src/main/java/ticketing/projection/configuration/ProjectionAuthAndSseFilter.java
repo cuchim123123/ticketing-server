@@ -1,19 +1,38 @@
 package ticketing.projection.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
+import jakarta.servlet.AsyncContext;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Instant;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.filter.OncePerRequestFilter;
 import ticketing.projection.modules.readmodel.application.exceptions.ProjectionAccessDeniedException;
 import ticketing.projection.modules.readmodel.application.exceptions.ProjectionNotFoundException;
@@ -24,12 +43,15 @@ import ticketing.projection.modules.readmodel.application.queries.getbookingstre
 import ticketing.projection.modules.readmodel.application.queries.getbookingstreamsnapshot.GetBookingStreamSnapshotResult;
 
 /**
- * Enforces RS256 Bearer authentication on internal projection endpoints and serves authenticated
- * private SSE streams at GET /api/v1/bookings/{bookingId}/stream (Authorization: Bearer ONLY —
- * strictly rejecting ?token=... query params per SEC-004, subscribe-before-snapshot handshake,
- * Last-Event-ID cursor replay, and Cache-Control: no-store).
+ * Enforces RS256 Bearer authentication on internal projection endpoints and serves continuous,
+ * non-blocking Servlet AsyncContext SSE streams at GET /api/v1/bookings/{bookingId}/stream
+ * (Authorization: Bearer ONLY — rejecting ?token= per SEC-004, duplicate Authorization headers with
+ * 401, subscribe-before-snapshot handshake, monotonic Last-Event-ID replay without duplicates,
+ * periodic heartbeats, bounded concurrent connections and per-session queues, and clean disconnect
+ * cleanup).
  */
 public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
+  private static final Logger LOGGER = LoggerFactory.getLogger(ProjectionAuthAndSseFilter.class);
   private static final Pattern SSE_PATH =
       Pattern.compile("^/api/v1/bookings/([0-9a-fA-F\\-]{36})/stream$");
 
@@ -38,19 +60,52 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
   private final RealtimeBrokerPort realtimeBroker;
   private final ObjectMapper objectMapper;
   private final Clock clock;
+  private final int maxConnections;
+  private final long heartbeatIntervalMs;
+  private final long sessionTimeoutMs;
+  private final int queueCapacity;
+  private final AtomicInteger activeConnectionCount = new AtomicInteger(0);
+  private final Map<UUID, SseSession> activeSessions = new ConcurrentHashMap<>();
+  private final ScheduledExecutorService heartbeatExecutor =
+      Executors.newSingleThreadScheduledExecutor();
 
   public ProjectionAuthAndSseFilter(
       RsaJwtVerifier jwtVerifier,
       GetBookingStreamSnapshotHandler streamSnapshotHandler,
       RealtimeBrokerPort realtimeBroker,
       ObjectMapper objectMapper,
-      Clock clock) {
+      Clock clock,
+      int maxConnections,
+      long heartbeatIntervalMs,
+      long sessionTimeoutMs,
+      int queueCapacity) {
     this.jwtVerifier = Objects.requireNonNull(jwtVerifier, "jwtVerifier required");
     this.streamSnapshotHandler =
         Objects.requireNonNull(streamSnapshotHandler, "streamSnapshotHandler required");
     this.realtimeBroker = Objects.requireNonNull(realtimeBroker, "realtimeBroker required");
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.maxConnections = Math.max(1, maxConnections);
+    this.heartbeatIntervalMs = Math.max(200L, heartbeatIntervalMs);
+    this.sessionTimeoutMs = Math.max(1_000L, sessionTimeoutMs);
+    this.queueCapacity = Math.max(8, queueCapacity);
+    this.heartbeatExecutor.scheduleWithFixedDelay(
+        this::sendHeartbeatsAndExpire,
+        this.heartbeatIntervalMs,
+        this.heartbeatIntervalMs,
+        TimeUnit.MILLISECONDS);
+  }
+
+  public int activeConnectionCount() {
+    return activeConnectionCount.get();
+  }
+
+  @PreDestroy
+  public void shutdown() {
+    for (SseSession session : activeSessions.values()) {
+      session.close();
+    }
+    heartbeatExecutor.shutdownNow();
   }
 
   @Override
@@ -65,15 +120,31 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
 
     // SEC-004: Reject bearer tokens passed in URL query string!
     if (request.getParameter("token") != null || request.getParameter("access_token") != null) {
-      response.sendError(
+      writeProblem(
+          response,
           HttpServletResponse.SC_BAD_REQUEST,
+          "Bad Request",
           "Tokens must be sent in Authorization Bearer header, never in query string");
       return;
     }
 
-    Optional<RsaJwtVerifier.VerifiedPrincipal> claimsOpt = authenticate(request);
+    List<String> authHeaders = Collections.list(request.getHeaders("Authorization"));
+    if (authHeaders.size() > 1) {
+      writeProblem(
+          response,
+          HttpServletResponse.SC_UNAUTHORIZED,
+          "Unauthorized",
+          "Multiple Authorization headers are forbidden");
+      return;
+    }
+
+    Optional<RsaJwtVerifier.VerifiedPrincipal> claimsOpt = authenticate(authHeaders);
     if (claimsOpt.isEmpty()) {
-      response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Valid RS256 Bearer token required");
+      writeProblem(
+          response,
+          HttpServletResponse.SC_UNAUTHORIZED,
+          "Unauthorized",
+          "Valid RS256 Bearer token required");
       return;
     }
     RsaJwtVerifier.VerifiedPrincipal claims = claimsOpt.get();
@@ -82,7 +153,8 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
       boolean internalAllowed =
           claims.roles().contains("INTERNAL_SERVICE") || claims.roles().contains("ORGANIZER_ADMIN");
       if (!internalAllowed) {
-        response.sendError(HttpServletResponse.SC_FORBIDDEN, "Internal role required");
+        writeProblem(
+            response, HttpServletResponse.SC_FORBIDDEN, "Forbidden", "Internal role required");
         return;
       }
       filterChain.doFilter(request, response);
@@ -91,75 +163,130 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
 
     Matcher sseMatch = SSE_PATH.matcher(path);
     if ("GET".equalsIgnoreCase(request.getMethod()) && sseMatch.matches()) {
-      servePrivateBookingSse(UUID.fromString(sseMatch.group(1)), claims, request, response);
+      serveContinuousBookingSse(UUID.fromString(sseMatch.group(1)), claims, request, response);
       return;
     }
 
     filterChain.doFilter(request, response);
   }
 
-  private void servePrivateBookingSse(
+  private void serveContinuousBookingSse(
       UUID bookingId,
       RsaJwtVerifier.VerifiedPrincipal claims,
       HttpServletRequest request,
       HttpServletResponse response)
       throws IOException {
+    if (activeConnectionCount.incrementAndGet() > maxConnections) {
+      activeConnectionCount.decrementAndGet();
+      writeProblem(
+          response,
+          HttpServletResponse.SC_SERVICE_UNAVAILABLE,
+          "Service Unavailable",
+          "Maximum concurrent SSE connections reached");
+      return;
+    }
+
     long afterSeq = parseLastEventId(request.getHeader("Last-Event-ID"));
     boolean admin = claims.roles().contains("ORGANIZER_ADMIN");
     UUID requesterId = claims.userId();
+    UUID sessionId = UUID.randomUUID();
+    Instant expiresAt = clock.instant().plusMillis(sessionTimeoutMs);
+    SseSession session = new SseSession(sessionId, response, expiresAt, queueCapacity);
 
-    // Subscribe-before-snapshot handshake guarantees zero lost events between read & stream!
-    List<BookingStreamEvent> buffered = new java.util.concurrent.CopyOnWriteArrayList<>();
-    AutoCloseable subscription = realtimeBroker.subscribe(bookingId, buffered::add);
+    // Subscribe-before-snapshot handshake guarantees zero lost events between read & live stream!
+    AutoCloseable subscription = realtimeBroker.subscribe(bookingId, session::onLiveEvent);
+    session.attachSubscription(subscription);
     try {
       GetBookingStreamSnapshotResult result =
           streamSnapshotHandler.handle(
               new GetBookingStreamSnapshotQuery(bookingId, requesterId, admin, afterSeq));
 
-      response.setStatus(HttpServletResponse.SC_OK);
-      response.setContentType("text/event-stream;charset=UTF-8");
-      response.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      response.setHeader("X-Accel-Buffering", "no");
+      AsyncContext async = request.startAsync(request, response);
+      async.setTimeout(sessionTimeoutMs);
+      session.attachAsync(async);
+      activeSessions.put(sessionId, session);
 
-      PrintWriter out = response.getWriter();
-      long latestSeq = result.snapshot().latestSequence();
-      out.write("id: " + latestSeq + "\n");
-      out.write("event: snapshot\n");
-      out.write("data: " + objectMapper.writeValueAsString(result.snapshot()) + "\n\n");
+      async.addListener(
+          new AsyncListener() {
+            @Override
+            public void onComplete(AsyncEvent event) {
+              session.close();
+            }
 
-      for (BookingStreamEvent missed : result.missedEvents()) {
-        out.write("id: " + missed.sequence() + "\n");
-        out.write("event: " + missed.eventType() + "\n");
-        out.write("data: " + missed.payloadJson() + "\n\n");
-      }
-      for (BookingStreamEvent live : buffered) {
-        if (live.sequence() > latestSeq) {
-          out.write("id: " + live.sequence() + "\n");
-          out.write("event: " + live.eventType() + "\n");
-          out.write("data: " + live.payloadJson() + "\n\n");
-        }
-      }
-      out.write(": heartbeat\n\n");
-      out.flush();
+            @Override
+            public void onTimeout(AsyncEvent event) {
+              session.close();
+            }
+
+            @Override
+            public void onError(AsyncEvent event) {
+              session.close();
+            }
+
+            @Override
+            public void onStartAsync(AsyncEvent event) {
+              // No-op
+            }
+          });
+
+      session.writeInitialHandshakeAndEnableLive(result, afterSeq);
     } catch (ProjectionAccessDeniedException ex) {
-      response.sendError(HttpServletResponse.SC_FORBIDDEN, ex.getMessage());
+      session.close();
+      writeProblem(response, HttpServletResponse.SC_FORBIDDEN, "Forbidden", ex.getMessage());
     } catch (ProjectionNotFoundException ex) {
-      response.sendError(HttpServletResponse.SC_NOT_FOUND, ex.getMessage());
-    } finally {
-      try {
-        subscription.close();
-      } catch (Exception ignored) {
-        response.setHeader("X-Stream-Closed", "true");
-      }
+      session.close();
+      writeProblem(response, HttpServletResponse.SC_NOT_FOUND, "Not Found", ex.getMessage());
+    } catch (IOException | RuntimeException ex) {
+      session.close();
+      throw ex;
     }
   }
 
-  private Optional<RsaJwtVerifier.VerifiedPrincipal> authenticate(HttpServletRequest request) {
-    String auth = request.getHeader("Authorization");
+  private void sendHeartbeatsAndExpire() {
+    try {
+      Instant now = clock.instant();
+      for (SseSession session : activeSessions.values()) {
+        if (!now.isBefore(session.expiresAt())) {
+          session.close();
+        } else {
+          session.sendHeartbeat();
+        }
+      }
+    } catch (Throwable ex) {
+      LOGGER.warn("SSE heartbeat sweep error: {}", ex.getMessage());
+    }
+  }
+
+  private Optional<RsaJwtVerifier.VerifiedPrincipal> authenticate(List<String> authHeaders) {
+    if (authHeaders.isEmpty()) {
+      return Optional.empty();
+    }
+    String auth = authHeaders.getFirst();
     if (auth == null || !auth.startsWith("Bearer ")) {
       return Optional.empty();
     }
     return jwtVerifier.verify(auth.substring("Bearer ".length()).trim(), clock.instant());
+  }
+
+  private static void writeProblem(
+      HttpServletResponse response, int status, String title, String detail) throws IOException {
+    if (response.isCommitted()) {
+      return;
+    }
+    String safeDetail = detail == null ? "" : detail.replace("\\", "\\\\").replace("\"", "\\\"");
+    response.setStatus(status);
+    response.setContentType("application/problem+json");
+    response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+    response
+        .getWriter()
+        .write(
+            "{\"title\":\""
+                + title
+                + "\",\"status\":"
+                + status
+                + ",\"detail\":\""
+                + safeDetail
+                + "\"}");
   }
 
   private static long parseLastEventId(String raw) {
@@ -170,6 +297,173 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
       return Math.max(0L, Long.parseLong(raw.trim()));
     } catch (NumberFormatException ex) {
       return 0L;
+    }
+  }
+
+  private final class SseSession {
+    private final UUID id;
+    private final HttpServletResponse response;
+    private final Instant expiresAt;
+    private final ArrayBlockingQueue<BookingStreamEvent> pendingQueue;
+    private final ReentrantLock writeLock = new ReentrantLock();
+    private final AtomicBoolean liveMode = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicLong lastSentSeq = new AtomicLong(0L);
+    private volatile AutoCloseable subscription;
+    private volatile AsyncContext asyncContext;
+
+    SseSession(UUID id, HttpServletResponse response, Instant expiresAt, int capacity) {
+      this.id = id;
+      this.response = Objects.requireNonNull(response, "response required");
+      this.expiresAt = expiresAt;
+      this.pendingQueue = new ArrayBlockingQueue<>(capacity);
+    }
+
+    Instant expiresAt() {
+      return expiresAt;
+    }
+
+    void attachSubscription(AutoCloseable sub) {
+      this.subscription = sub;
+    }
+
+    void attachAsync(AsyncContext async) {
+      this.asyncContext = async;
+    }
+
+    void writeInitialHandshakeAndEnableLive(
+        GetBookingStreamSnapshotResult result, long requestedAfterSeq) throws IOException {
+      writeLock.lock();
+      try {
+        if (closed.get()) {
+          return;
+        }
+        HttpServletResponse resp = this.response;
+        resp.setStatus(HttpServletResponse.SC_OK);
+        resp.setContentType("text/event-stream;charset=UTF-8");
+        resp.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        resp.setHeader("X-Accel-Buffering", "no");
+
+        PrintWriter out = resp.getWriter();
+        long snapshotSeq = result.snapshot().latestSequence();
+        out.write("id: " + snapshotSeq + "\n");
+        out.write("event: snapshot\n");
+        out.write("data: " + objectMapper.writeValueAsString(result.snapshot()) + "\n\n");
+
+        long watermark = requestedAfterSeq;
+        for (BookingStreamEvent missed : result.missedEvents()) {
+          if (missed.sequence() > watermark) {
+            writeEvent(out, missed);
+            watermark = missed.sequence();
+          }
+        }
+        lastSentSeq.set(Math.max(watermark, snapshotSeq));
+        drainQueueLocked(out);
+        out.write(": connected\n\n");
+        out.flush();
+        if (out.checkError()) {
+          close();
+          return;
+        }
+        liveMode.set(true);
+        drainQueueLocked(out);
+        out.flush();
+      } finally {
+        writeLock.unlock();
+      }
+    }
+
+    void onLiveEvent(BookingStreamEvent event) {
+      if (closed.get() || event == null) {
+        return;
+      }
+      if (!pendingQueue.offer(event)) {
+        LOGGER.warn("Closing slow SSE consumer session={} (queue overflow)", id);
+        close();
+        return;
+      }
+      if (!liveMode.get()) {
+        return;
+      }
+      writeLock.lock();
+      try {
+        if (closed.get()) {
+          return;
+        }
+        PrintWriter out = response.getWriter();
+        drainQueueLocked(out);
+        out.flush();
+        if (out.checkError()) {
+          close();
+        }
+      } catch (IOException | IllegalStateException ex) {
+        close();
+      } finally {
+        writeLock.unlock();
+      }
+    }
+
+    void sendHeartbeat() {
+      if (closed.get() || !liveMode.get()) {
+        return;
+      }
+      writeLock.lock();
+      try {
+        if (closed.get()) {
+          return;
+        }
+        PrintWriter out = response.getWriter();
+        out.write(": heartbeat\n\n");
+        out.flush();
+        if (out.checkError()) {
+          close();
+        }
+      } catch (IOException | IllegalStateException ex) {
+        close();
+      } finally {
+        writeLock.unlock();
+      }
+    }
+
+    private void drainQueueLocked(PrintWriter out) {
+      BookingStreamEvent next;
+      while ((next = pendingQueue.poll()) != null) {
+        long current = lastSentSeq.get();
+        if (next.sequence() > current) {
+          writeEvent(out, next);
+          lastSentSeq.set(next.sequence());
+        }
+      }
+    }
+
+    private void writeEvent(PrintWriter out, BookingStreamEvent evt) {
+      out.write("id: " + evt.sequence() + "\n");
+      out.write("event: " + evt.eventType() + "\n");
+      out.write("data: " + evt.payloadJson() + "\n\n");
+    }
+
+    void close() {
+      if (!closed.compareAndSet(false, true)) {
+        return;
+      }
+      activeSessions.remove(id);
+      activeConnectionCount.decrementAndGet();
+      AutoCloseable sub = this.subscription;
+      if (sub != null) {
+        try {
+          sub.close();
+        } catch (Exception ex) {
+          LOGGER.debug("Error closing SSE subscription session={}: {}", id, ex.getMessage());
+        }
+      }
+      AsyncContext async = this.asyncContext;
+      if (async != null) {
+        try {
+          async.complete();
+        } catch (IllegalStateException ex) {
+          LOGGER.debug("SSE async context already completed session={}: {}", id, ex.getMessage());
+        }
+      }
     }
   }
 }

@@ -14,20 +14,43 @@ public final class JpaPaymentReadDao implements PaymentReadPort {
   private final SpringDataPaymentSessionRepository sessionRepository;
   private final SpringDataPaymentAttemptRepository attemptRepository;
   private final SpringDataPaymentQuarantineRepository quarantineRepository;
+  private final SpringDataPerformancePaymentGateRepository performanceGateRepository;
 
   public JpaPaymentReadDao(
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
       SpringDataPaymentQuarantineRepository quarantineRepository) {
+    this(sessionRepository, attemptRepository, quarantineRepository, null);
+  }
+
+  public JpaPaymentReadDao(
+      SpringDataPaymentSessionRepository sessionRepository,
+      SpringDataPaymentAttemptRepository attemptRepository,
+      SpringDataPaymentQuarantineRepository quarantineRepository,
+      SpringDataPerformancePaymentGateRepository performanceGateRepository) {
     this.sessionRepository = Objects.requireNonNull(sessionRepository, "sessionRepository");
     this.attemptRepository = Objects.requireNonNull(attemptRepository, "attemptRepository");
     this.quarantineRepository =
         Objects.requireNonNull(quarantineRepository, "quarantineRepository");
+    this.performanceGateRepository = performanceGateRepository;
   }
 
   @Override
   public Optional<PaymentProviderView.SessionView> findSessionByBookingId(UUID bookingId) {
     return sessionRepository.findByBookingId(bookingId).map(this::toSessionView);
+  }
+
+  @Override
+  public Optional<PerformancePaymentGateView> findPerformancePaymentGate(UUID performanceId) {
+    if (performanceGateRepository == null) {
+      return Optional.empty();
+    }
+    return performanceGateRepository
+        .findById(performanceId)
+        .map(
+            g ->
+                new PerformancePaymentGateView(
+                    g.getPerformanceId(), g.getGateStatus(), g.getUpdatedAt()));
   }
 
   @Override

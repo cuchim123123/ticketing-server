@@ -16,6 +16,8 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,8 +36,11 @@ public final class RedisPubSubRealtimeBroker implements RealtimeBrokerPort {
   private final ObjectMapper objectMapper;
   private final Map<UUID, List<Consumer<BookingStreamEvent>>> localListeners =
       new ConcurrentHashMap<>();
-  private volatile StatefulRedisConnection<String, String> publishConnection;
-  private volatile StatefulRedisPubSubConnection<String, String> subscribeConnection;
+  private final AtomicReference<StatefulRedisConnection<String, String>> publishConnection =
+      new AtomicReference<>();
+  private final AtomicReference<StatefulRedisPubSubConnection<String, String>> subscribeConnection =
+      new AtomicReference<>();
+  private final ReentrantLock connectLock = new ReentrantLock();
 
   public RedisPubSubRealtimeBroker(
       String host, int port, String username, String password, ObjectMapper objectMapper) {
@@ -61,11 +66,11 @@ public final class RedisPubSubRealtimeBroker implements RealtimeBrokerPort {
 
   @PreDestroy
   public void stop() {
-    StatefulRedisPubSubConnection<String, String> sub = subscribeConnection;
+    StatefulRedisPubSubConnection<String, String> sub = subscribeConnection.getAndSet(null);
     if (sub != null) {
       sub.close();
     }
-    StatefulRedisConnection<String, String> pub = publishConnection;
+    StatefulRedisConnection<String, String> pub = publishConnection.getAndSet(null);
     if (pub != null) {
       pub.close();
     }
@@ -103,12 +108,13 @@ public final class RedisPubSubRealtimeBroker implements RealtimeBrokerPort {
   }
 
   private void ensureSubscribed() {
-    StatefulRedisPubSubConnection<String, String> sub = subscribeConnection;
+    StatefulRedisPubSubConnection<String, String> sub = subscribeConnection.get();
     if (sub != null && sub.isOpen()) {
       return;
     }
-    synchronized (this) {
-      sub = subscribeConnection;
+    connectLock.lock();
+    try {
+      sub = subscribeConnection.get();
       if (sub != null && sub.isOpen()) {
         return;
       }
@@ -127,22 +133,28 @@ public final class RedisPubSubRealtimeBroker implements RealtimeBrokerPort {
             }
           });
       sub.sync().psubscribe(CHANNEL_PREFIX + "*");
-      subscribeConnection = sub;
+      subscribeConnection.set(sub);
+    } finally {
+      connectLock.unlock();
     }
   }
 
   private StatefulRedisConnection<String, String> publisher() {
-    StatefulRedisConnection<String, String> pub = publishConnection;
-    if (pub == null || !pub.isOpen()) {
-      synchronized (this) {
-        pub = publishConnection;
-        if (pub == null || !pub.isOpen()) {
-          pub = redisClient.connect();
-          publishConnection = pub;
-        }
-      }
+    StatefulRedisConnection<String, String> pub = publishConnection.get();
+    if (pub != null && pub.isOpen()) {
+      return pub;
     }
-    return pub;
+    connectLock.lock();
+    try {
+      pub = publishConnection.get();
+      if (pub == null || !pub.isOpen()) {
+        pub = redisClient.connect();
+        publishConnection.set(pub);
+      }
+      return pub;
+    } finally {
+      connectLock.unlock();
+    }
   }
 
   private void dispatchLocal(BookingStreamEvent event) {

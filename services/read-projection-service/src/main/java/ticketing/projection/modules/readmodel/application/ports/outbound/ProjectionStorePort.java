@@ -32,6 +32,8 @@ public interface ProjectionStorePort {
 
   void recordPrivacyTombstone(UUID campaignId, long revision, Instant purgedAt);
 
+  void clearPrivacyTombstoneIfSuperseded(UUID campaignId, long revision);
+
   Optional<Long> findPrivacyTombstoneRevision(UUID campaignId);
 
   boolean upsertOfferAvailability(long generation, OfferAvailabilityView availability);
@@ -55,6 +57,8 @@ public interface ProjectionStorePort {
   List<BookingStreamEvent> listBookingEventsAfter(UUID bookingId, long afterSequence);
 
   long allocateShadowGeneration();
+
+  void copyUnrebuiltCollections(long fromGeneration, long toGeneration);
 
   void cutoverActiveGeneration(long shadowGeneration);
 }

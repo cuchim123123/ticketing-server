@@ -14,7 +14,7 @@ try {
     if ($LASTEXITCODE) { throw "Maven resolution failed with exit $LASTEXITCODE." }
     $entries = [Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
     Get-ChildItem -LiteralPath $scratch.FullName -File -Recurse |
-        Where-Object Extension -in @('.jar', '.pom') | ForEach-Object {
+        Where-Object Extension -in @('.jar', '.pom', '.exe') | ForEach-Object {
             $path = [IO.Path]::GetRelativePath($scratch.FullName, $_.FullName).Replace('\', '/')
             $entries.Add($path, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())
         }

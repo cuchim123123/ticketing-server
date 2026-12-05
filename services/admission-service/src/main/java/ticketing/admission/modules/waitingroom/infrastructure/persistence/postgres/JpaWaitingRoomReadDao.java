@@ -33,24 +33,55 @@ public final class JpaWaitingRoomReadDao implements WaitingRoomReadPort {
 
   @Override
   public Optional<PublicRoomSnapshotView> findPublicSnapshot(UUID campaignId, Instant now) {
-    return roomRepository
-        .findById(campaignId)
-        .map(
-            room -> {
-              long waiting = entryRepository.countByCampaignIdAndStatus(campaignId, "WAITING");
-              long grants =
-                  grantRepository.countByCampaignIdAndStatusAndExpiresAtAfter(
-                      campaignId, "ISSUED", now);
-              return new PublicRoomSnapshotView(
-                  room.getCampaignId(),
-                  room.getStatus(),
-                  room.isCohortFrozen(),
-                  waiting,
-                  grants,
-                  room.getServedPosition(),
-                  room.getSalesStartsAt(),
-                  room.getSalesEndsAt());
+    return roomRepository.findById(campaignId).map(room -> toSnapshot(room, now));
+  }
+
+  @Override
+  public List<PublicRoomSnapshotView> listAllPublicSnapshots(Instant now) {
+    return roomRepository.findAll().stream().map(room -> toSnapshot(room, now)).toList();
+  }
+
+  @Override
+  public Optional<GrantBindingResolutionView> findGrantBinding(
+      UUID grantId, long bindingGeneration) {
+    return grantRepository
+        .findById(grantId)
+        .flatMap(
+            grant -> {
+              Optional<GrantBindingJpaEntity> binding =
+                  bindingGeneration > 0
+                      ? bindingRepository.findByGrantIdAndBindingGeneration(
+                          grantId, bindingGeneration)
+                      : bindingRepository.findFirstByGrantIdOrderByBindingGenerationDesc(grantId);
+              return binding.map(
+                  b ->
+                      new GrantBindingResolutionView(
+                          grant.getId(),
+                          grant.getCampaignId(),
+                          grant.getCustomerId(),
+                          b.getPerformanceId(),
+                          b.getLaneId(),
+                          b.getBindingGeneration(),
+                          b.getStatus(),
+                          grant.getStatus(),
+                          grant.getExpiresAt()));
             });
+  }
+
+  private PublicRoomSnapshotView toSnapshot(WaitingRoomJpaEntity room, Instant now) {
+    long waiting = entryRepository.countByCampaignIdAndStatus(room.getCampaignId(), "WAITING");
+    long grants =
+        grantRepository.countByCampaignIdAndStatusAndExpiresAtAfter(
+            room.getCampaignId(), "ISSUED", now);
+    return new PublicRoomSnapshotView(
+        room.getCampaignId(),
+        room.getStatus(),
+        room.isCohortFrozen(),
+        waiting,
+        grants,
+        room.getServedPosition(),
+        room.getSalesStartsAt(),
+        room.getSalesEndsAt());
   }
 
   @Override

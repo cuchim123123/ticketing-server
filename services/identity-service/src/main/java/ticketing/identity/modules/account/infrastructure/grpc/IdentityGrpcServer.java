@@ -1,84 +1,91 @@
 package ticketing.identity.modules.account.infrastructure.grpc;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
-import com.google.protobuf.util.JsonFormat;
-import io.grpc.MethodDescriptor;
+import io.grpc.Metadata;
 import io.grpc.Server;
-import io.grpc.ServerServiceDefinition;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
-import io.grpc.protobuf.ProtoUtils;
-import io.grpc.stub.ServerCalls;
 import io.grpc.stub.StreamObserver;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ticketing.contracts.identity.v1.ExportUsersSnapshotRequest;
+import ticketing.contracts.identity.v1.ExportUsersSnapshotResponse;
+import ticketing.contracts.identity.v1.GetUserEligibilityRequest;
+import ticketing.contracts.identity.v1.GetUserEligibilityResponse;
+import ticketing.contracts.identity.v1.IdentityInternalServiceGrpc;
+import ticketing.contracts.identity.v1.IssueAuthorizationLeaseRequest;
+import ticketing.contracts.identity.v1.IssueAuthorizationLeaseResponse;
+import ticketing.contracts.identity.v1.UserSnapshotItem;
+import ticketing.contracts.identity.v1.ValidateCustomerGroupsRequest;
+import ticketing.contracts.identity.v1.ValidateCustomerGroupsResponse;
 import ticketing.identity.modules.account.application.commands.issueauthorizationlease.IssueAuthorizationLeaseCommand;
 import ticketing.identity.modules.account.application.commands.issueauthorizationlease.IssueAuthorizationLeaseHandler;
-import ticketing.identity.modules.account.application.queries.getcurrentprofile.GetCurrentProfileHandler;
-import ticketing.identity.modules.account.application.queries.getcurrentprofile.GetCurrentProfileQuery;
-import ticketing.identity.modules.account.application.queries.listusers.ListUsersHandler;
-import ticketing.identity.modules.account.application.queries.listusers.ListUsersQuery;
+import ticketing.identity.modules.account.application.commands.issueauthorizationlease.IssueAuthorizationLeaseResult;
+import ticketing.identity.modules.account.application.exceptions.UserNotFoundException;
+import ticketing.identity.modules.account.application.models.UserSummary;
+import ticketing.identity.modules.account.application.ports.outbound.AccountReadPort;
 
 /**
- * Production Netty HTTP/2 gRPC server implementing {@code
- * ticketing.identity.v1.IdentityInternalService} ({@code
- * contracts/grpc/proto/identity/v1/identity_internal.proto}).
+ * Production typed Netty HTTP/2 gRPC server generated from {@code
+ * contracts/grpc/proto/identity/v1/identity_internal.proto}. Exposes PII-free eligibility,
+ * customer-group validation, authorization leases, and paginated user snapshots with configurable
+ * bind address and internal caller token authentication.
  */
 public final class IdentityGrpcServer {
   private static final Logger LOGGER = LoggerFactory.getLogger(IdentityGrpcServer.class);
-  public static final String SERVICE_NAME = "ticketing.identity.v1.IdentityInternalService";
+  public static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
+      Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
 
-  public static final MethodDescriptor<Struct, Struct> GET_USER_ELIGIBILITY =
-      unaryMethod(SERVICE_NAME, "GetUserEligibility");
-  public static final MethodDescriptor<Struct, Struct> ISSUE_AUTHORIZATION_LEASE =
-      unaryMethod(SERVICE_NAME, "IssueAuthorizationLease");
-  public static final MethodDescriptor<Struct, Struct> EXPORT_USERS_SNAPSHOT =
-      unaryMethod(SERVICE_NAME, "ExportUsersSnapshot");
-
+  private final String bindAddress;
   private final int port;
-  private final GetCurrentProfileHandler profileHandler;
+  private final String internalAuthToken;
+  private final AccountReadPort accountReadPort;
   private final IssueAuthorizationLeaseHandler leaseHandler;
-  private final ListUsersHandler listUsersHandler;
-  private final ObjectMapper objectMapper;
+  private final Function<List<UUID>, List<UUID>> missingGroupsResolver;
   private Server server;
 
   public IdentityGrpcServer(
+      String bindAddress,
       int port,
-      GetCurrentProfileHandler profileHandler,
+      String internalAuthToken,
+      AccountReadPort accountReadPort,
       IssueAuthorizationLeaseHandler leaseHandler,
-      ListUsersHandler listUsersHandler,
-      ObjectMapper objectMapper) {
+      Function<List<UUID>, List<UUID>> missingGroupsResolver) {
+    this.bindAddress =
+        bindAddress != null && !bindAddress.isBlank() ? bindAddress.trim() : "127.0.0.1";
     this.port = port;
-    this.profileHandler = Objects.requireNonNull(profileHandler, "profileHandler required");
+    this.internalAuthToken = internalAuthToken == null ? "" : internalAuthToken.trim();
+    this.accountReadPort = Objects.requireNonNull(accountReadPort, "accountReadPort required");
     this.leaseHandler = Objects.requireNonNull(leaseHandler, "leaseHandler required");
-    this.listUsersHandler = Objects.requireNonNull(listUsersHandler, "listUsersHandler required");
-    this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.missingGroupsResolver =
+        Objects.requireNonNull(missingGroupsResolver, "missingGroupsResolver required");
   }
 
   @PostConstruct
   public void start() throws IOException {
-    ServerServiceDefinition def =
-        ServerServiceDefinition.builder(SERVICE_NAME)
-            .addMethod(GET_USER_ELIGIBILITY, ServerCalls.asyncUnaryCall(this::handleEligibility))
-            .addMethod(ISSUE_AUTHORIZATION_LEASE, ServerCalls.asyncUnaryCall(this::handleLease))
-            .addMethod(EXPORT_USERS_SNAPSHOT, ServerCalls.asyncUnaryCall(this::handleExportUsers))
-            .build();
-    this.server =
-        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", port))
-            .addService(def)
-            .build()
-            .start();
-    LOGGER.info("IdentityGrpcServer listening on 127.0.0.1:{}", server.getPort());
+    NettyServerBuilder builder =
+        NettyServerBuilder.forAddress(new InetSocketAddress(bindAddress, port))
+            .addService(new ServiceImpl());
+    if (!internalAuthToken.isBlank()) {
+      builder.intercept(new InternalTokenAuthInterceptor(internalAuthToken));
+    }
+    this.server = builder.build().start();
+    LOGGER.info("IdentityGrpcServer listening on {}:{}", bindAddress, server.getPort());
   }
 
   @PreDestroy
@@ -88,76 +95,154 @@ public final class IdentityGrpcServer {
     }
   }
 
-  private void handleEligibility(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID userId = UUID.fromString(node.path("userId").asText());
-      responseObserver.onNext(toStruct(profileHandler.handle(new GetCurrentProfileQuery(userId))));
+  public int listeningPort() {
+    return server == null ? port : server.getPort();
+  }
+
+  private final class ServiceImpl
+      extends IdentityInternalServiceGrpc.IdentityInternalServiceImplBase {
+    @Override
+    public void getUserEligibility(
+        GetUserEligibilityRequest request,
+        StreamObserver<GetUserEligibilityResponse> responseObserver) {
+      try {
+        UUID userId = UUID.fromString(request.getUserId());
+        UserSummary user =
+            accountReadPort
+                .findSummaryById(userId)
+                .orElseThrow(() -> new UserNotFoundException(userId));
+        Set<UUID> groupIds = accountReadPort.findActiveGroupIdsByUserId(userId);
+        // Strictly PII-free: email and displayName are never returned on internal gRPC.
+        GetUserEligibilityResponse.Builder resp =
+            GetUserEligibilityResponse.newBuilder()
+                .setUserId(user.userId().toString())
+                .setActive("ACTIVE".equalsIgnoreCase(user.status()))
+                .setEligibilityVersion(user.eligibilityVersion())
+                .addAllRoles(user.roles().stream().sorted().toList());
+        for (UUID gid : groupIds.stream().sorted().toList()) {
+          resp.addCustomerGroupIds(gid.toString());
+        }
+        responseObserver.onNext(resp.build());
+        responseObserver.onCompleted();
+      } catch (UserNotFoundException ex) {
+        responseObserver.onError(
+            Status.NOT_FOUND.withDescription(ex.getMessage()).asRuntimeException());
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void validateCustomerGroups(
+        ValidateCustomerGroupsRequest request,
+        StreamObserver<ValidateCustomerGroupsResponse> responseObserver) {
+      try {
+        List<UUID> requestedIds = new ArrayList<>(request.getCustomerGroupIdsCount());
+        for (String raw : request.getCustomerGroupIdsList()) {
+          requestedIds.add(UUID.fromString(raw));
+        }
+        List<UUID> missingOrInactive = missingGroupsResolver.apply(requestedIds);
+        ValidateCustomerGroupsResponse.Builder resp =
+            ValidateCustomerGroupsResponse.newBuilder()
+                .setAllValidAndActive(missingOrInactive.isEmpty());
+        for (UUID missing : missingOrInactive) {
+          resp.addMissingOrInactiveGroupIds(missing.toString());
+        }
+        responseObserver.onNext(resp.build());
+        responseObserver.onCompleted();
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void issueAuthorizationLease(
+        IssueAuthorizationLeaseRequest request,
+        StreamObserver<IssueAuthorizationLeaseResponse> responseObserver) {
+      try {
+        UUID userId = UUID.fromString(request.getUserId());
+        UUID campaignId =
+            request.getCampaignId().isBlank() ? null : UUID.fromString(request.getCampaignId());
+        String scope = request.getScope().isBlank() ? "RESERVE" : request.getScope();
+        IssueAuthorizationLeaseResult result =
+            leaseHandler.handle(new IssueAuthorizationLeaseCommand(userId, campaignId, scope));
+        responseObserver.onNext(
+            IssueAuthorizationLeaseResponse.newBuilder()
+                .setLeaseToken(result.leaseToken())
+                .setKeyId(result.keyId())
+                .setEligibilityVersion(result.eligibilityVersion())
+                .setIssuedAt(result.issuedAt().toString())
+                .setExpiresAt(result.expiresAt().toString())
+                .build());
+        responseObserver.onCompleted();
+      } catch (UserNotFoundException ex) {
+        responseObserver.onError(
+            Status.NOT_FOUND.withDescription(ex.getMessage()).asRuntimeException());
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void exportUsersSnapshot(
+        ExportUsersSnapshotRequest request,
+        StreamObserver<ExportUsersSnapshotResponse> responseObserver) {
+      int pageSize = request.getPageSize() > 0 ? Math.min(request.getPageSize(), 500) : 100;
+      String cursor = request.getCursor() == null ? "" : request.getCursor().trim();
+      List<UserSummary> all =
+          accountReadPort.listAllSummaries().stream()
+              .sorted(Comparator.comparing(u -> u.userId().toString()))
+              .filter(u -> cursor.isBlank() || u.userId().toString().compareTo(cursor) > 0)
+              .toList();
+      int count = Math.min(pageSize, all.size());
+      List<UserSummary> page = all.subList(0, count);
+      ExportUsersSnapshotResponse.Builder resp = ExportUsersSnapshotResponse.newBuilder();
+      long watermark = 0L;
+      for (UserSummary user : page) {
+        watermark = Math.max(watermark, user.eligibilityVersion());
+        Set<UUID> groups = accountReadPort.findActiveGroupIdsByUserId(user.userId());
+        UserSnapshotItem.Builder item =
+            UserSnapshotItem.newBuilder()
+                .setUserId(user.userId().toString())
+                .setStatus(user.status())
+                .setEligibilityVersion(user.eligibilityVersion())
+                .addAllRoles(user.roles().stream().sorted().toList());
+        for (UUID gid : groups.stream().sorted().toList()) {
+          item.addCustomerGroupIds(gid.toString());
+        }
+        resp.addItems(item.build());
+      }
+      if (all.size() > count && !page.isEmpty()) {
+        resp.setNextCursor(page.getLast().userId().toString());
+      }
+      resp.setSnapshotWatermark(watermark);
+      responseObserver.onNext(resp.build());
       responseObserver.onCompleted();
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
     }
   }
 
-  private void handleLease(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      JsonNode node = toJsonNode(request);
-      UUID userId = UUID.fromString(node.path("userId").asText());
-      UUID campaignId =
-          node.hasNonNull("campaignId") ? UUID.fromString(node.get("campaignId").asText()) : null;
-      String scope = node.path("scope").asText("RESERVE");
-      responseObserver.onNext(
-          toStruct(
-              leaseHandler.handle(new IssueAuthorizationLeaseCommand(userId, campaignId, scope))));
-      responseObserver.onCompleted();
-    } catch (IllegalArgumentException ex) {
-      responseObserver.onError(
-          Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
+  private static final class InternalTokenAuthInterceptor implements ServerInterceptor {
+    private final byte[] expectedBytes;
+
+    InternalTokenAuthInterceptor(String expectedToken) {
+      this.expectedBytes = expectedToken.getBytes(StandardCharsets.UTF_8);
     }
-  }
 
-  private void handleExportUsers(Struct request, StreamObserver<Struct> responseObserver) {
-    try {
-      responseObserver.onNext(toStruct(listUsersHandler.handle(new ListUsersQuery())));
-      responseObserver.onCompleted();
-    } catch (IOException ex) {
-      responseObserver.onError(
-          Status.INTERNAL.withDescription(ex.getMessage()).asRuntimeException());
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      String provided = headers.get(INTERNAL_TOKEN_HEADER);
+      if (provided == null
+          || !MessageDigest.isEqual(expectedBytes, provided.getBytes(StandardCharsets.UTF_8))) {
+        call.close(
+            Status.UNAUTHENTICATED.withDescription("Missing or invalid internal gRPC caller token"),
+            new Metadata());
+        return new ServerCall.Listener<>() {};
+      }
+      return next.startCall(call, headers);
     }
-  }
-
-  private JsonNode toJsonNode(Struct struct) throws IOException {
-    return objectMapper.readTree(
-        JsonFormat.printer().omittingInsignificantWhitespace().print(struct));
-  }
-
-  private Struct toStruct(Object obj) throws IOException {
-    try {
-      Struct.Builder builder = Struct.newBuilder();
-      JsonFormat.parser()
-          .ignoringUnknownFields()
-          .merge(objectMapper.writeValueAsString(obj), builder);
-      return builder.build();
-    } catch (JsonProcessingException ex) {
-      return Struct.newBuilder()
-          .putFields("error", Value.newBuilder().setStringValue(ex.getMessage()).build())
-          .build();
-    }
-  }
-
-  private static MethodDescriptor<Struct, Struct> unaryMethod(String service, String method) {
-    return MethodDescriptor.<Struct, Struct>newBuilder()
-        .setType(MethodDescriptor.MethodType.UNARY)
-        .setFullMethodName(MethodDescriptor.generateFullMethodName(service, method))
-        .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .setResponseMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
-        .build();
   }
 }

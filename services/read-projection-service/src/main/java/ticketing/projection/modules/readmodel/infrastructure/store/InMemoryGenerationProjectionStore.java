@@ -77,8 +77,15 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
     bucket.campaigns.compute(
         campaign.campaignId(),
         (k, existing) -> {
-          if (existing != null && campaign.revision() < existing.revision()) {
-            return existing;
+          if (existing != null) {
+            if (campaign.revision() < existing.revision()) {
+              return existing;
+            }
+            if (campaign.revision() == existing.revision()
+                && "RESTRICTED".equalsIgnoreCase(existing.visibility())
+                && !"RESTRICTED".equalsIgnoreCase(campaign.visibility())) {
+              return existing;
+            }
           }
           applied[0] = true;
           return campaign;
@@ -107,6 +114,12 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
   @Override
   public void recordPrivacyTombstone(UUID campaignId, long revision, Instant purgedAt) {
     privacyTombstones.merge(campaignId, revision, Math::max);
+  }
+
+  @Override
+  public void clearPrivacyTombstoneIfSuperseded(UUID campaignId, long revision) {
+    privacyTombstones.computeIfPresent(
+        campaignId, (k, existing) -> revision > existing ? null : existing);
   }
 
   @Override
@@ -158,8 +171,10 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
         new BookingStreamEvent(seq, bookingId, eventType, payloadJson, occurredAt);
     List<BookingStreamEvent> log =
         bookingEventLogs.computeIfAbsent(bookingId, k -> new ArrayList<>());
+    List<BookingStreamEvent> snapshot;
     synchronized (log) {
       log.add(event);
+      snapshot = List.copyOf(log);
     }
     GenerationBucket bucket = bucket(generation);
     bucket.bookings.compute(
@@ -167,10 +182,6 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
         (k, existing) -> {
           if (existing != null && sourceVersion < existing.sourceVersion()) {
             return existing;
-          }
-          List<BookingStreamEvent> snapshot;
-          synchronized (log) {
-            snapshot = List.copyOf(log);
           }
           return new BookingProjectionView(
               bookingId,
@@ -207,6 +218,18 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
     long next = maxAllocatedGen.incrementAndGet();
     buckets.put(next, new GenerationBucket());
     return next;
+  }
+
+  @Override
+  public void copyUnrebuiltCollections(long fromGeneration, long toGeneration) {
+    GenerationBucket from = bucket(fromGeneration);
+    GenerationBucket to = bucket(toGeneration);
+    for (Map.Entry<String, OfferAvailabilityView> entry : from.availability.entrySet()) {
+      to.availability.putIfAbsent(entry.getKey(), entry.getValue());
+    }
+    for (Map.Entry<UUID, BookingProjectionView> entry : from.bookings.entrySet()) {
+      to.bookings.putIfAbsent(entry.getKey(), entry.getValue());
+    }
   }
 
   @Override

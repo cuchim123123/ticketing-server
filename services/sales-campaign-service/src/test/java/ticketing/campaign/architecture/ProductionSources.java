@@ -28,6 +28,10 @@ final class ProductionSources {
     var inputFiles =
         JavaSources.find(
             build.resolve("maven-status/maven-compiler-plugin/compile"), "inputFiles.lst");
+    var generatedContracts =
+        build.toAbsolutePath().normalize().resolve("generated-sources/protobuf");
+    var realGeneratedContracts =
+        Files.exists(generatedContracts) ? generatedContracts.toRealPath() : generatedContracts;
     var sources = JavaSources.find(canonical, ".java");
     Set<Path> expected = new HashSet<>(sources);
     Set<Path> compiled = new HashSet<>();
@@ -36,6 +40,10 @@ final class ProductionSources {
         if (!input.isBlank()) {
           var file = Path.of(input).toAbsolutePath().normalize();
           var actual = file.toRealPath();
+          if (actual.startsWith(realGeneratedContracts)
+              && actual.toString().replace('\\', '/').contains("/ticketing/contracts/")) {
+            continue;
+          }
           if (!expected.contains(actual)
               || !rebase(projectPath, realProject, file).equals(actual)) {
             throw new AssertionError(

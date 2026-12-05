@@ -79,5 +79,7 @@ ticketing:
     campaign-replies-queue-name: ${CAMPAIGN_REPLIES_QUEUE:campaign-replies.fifo}
     kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
     events-topic: ${INVENTORY_EVENTS_TOPIC:ticketing.inventory.events.v1}
+    grpc-bind-address: ${GRPC_BIND_ADDRESS:127.0.0.1}
     grpc-port: ${INVENTORY_GRPC_PORT:9181}
+    grpc-internal-auth-token: ${GRPC_INTERNAL_AUTH_TOKEN:}
     workers-enabled: ${INVENTORY_WORKERS_ENABLED:true}

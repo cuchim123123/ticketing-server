@@ -131,8 +131,10 @@ public class PaymentModuleConfiguration {
   PaymentReadPort paymentReadPort(
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
-      SpringDataPaymentQuarantineRepository quarantineRepository) {
-    return new JpaPaymentReadDao(sessionRepository, attemptRepository, quarantineRepository);
+      SpringDataPaymentQuarantineRepository quarantineRepository,
+      SpringDataPerformancePaymentGateRepository performanceGateRepository) {
+    return new JpaPaymentReadDao(
+        sessionRepository, attemptRepository, quarantineRepository, performanceGateRepository);
   }
 
   @Bean
@@ -254,12 +256,12 @@ public class PaymentModuleConfiguration {
   @Bean
   @Profile("!test")
   PaymentGrpcServer paymentGrpcServer(
-      PaymentInfrastructureProperties props,
-      GetPaymentSessionByBookingHandler getSessionHandler,
-      ListPaymentProvidersHandler listProvidersHandler,
-      ObjectMapper objectMapper) {
+      PaymentInfrastructureProperties props, PaymentReadPort paymentReadPort) {
     return new PaymentGrpcServer(
-        props.effectiveGrpcPort(), getSessionHandler, listProvidersHandler, objectMapper);
+        props.effectiveGrpcBindAddress(),
+        props.effectiveGrpcPort(),
+        props.effectiveGrpcInternalAuthToken(),
+        paymentReadPort);
   }
 
   @Bean

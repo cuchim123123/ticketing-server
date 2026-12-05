@@ -53,6 +53,31 @@ public final class JpaBookingReadDao implements BookingReadPort {
         .toList();
   }
 
+  @Override
+  public Optional<BookingCommercialSummaryView> findCommercialSummaryById(UUID bookingId) {
+    return bookingRepo.findById(bookingId).map(this::toCommercialSummary);
+  }
+
+  @Override
+  public List<BookingCommercialSummaryView> listAllCommercialSummaries() {
+    return bookingRepo.findAll().stream().map(this::toCommercialSummary).toList();
+  }
+
+  private BookingCommercialSummaryView toCommercialSummary(BookingJpaEntity e) {
+    return new BookingCommercialSummaryView(
+        e.getId(),
+        e.getReservationId(),
+        e.getCustomerId(),
+        e.getCampaignId(),
+        e.getPerformanceId(),
+        e.getBookingStatus(),
+        e.getFulfillmentStatus(),
+        e.getTotalAmountMinor(),
+        e.getCurrency(),
+        e.getCheckoutDeadline(),
+        e.getVersion());
+  }
+
   private BookingSummary toSummary(BookingJpaEntity e) {
     return new BookingSummary(
         e.getId(),
