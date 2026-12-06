@@ -42,12 +42,23 @@ $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
             return
         }
     }
-    $arguments = @('--fail', '--silent', '--show-error', '--retry', '4', '--retry-all-errors',
-        '--connect-timeout', '15', '--max-time', '60', '--output', $destination,
-        "https://repo.maven.apache.org/maven2/$path")
+    $mirrors = @(
+        "https://repo.maven.apache.org/maven2/$path",
+        "https://maven-central.storage-download.googleapis.com/maven2/$path"
+    )
     $errorLog = "$destination.download-error"
-    & $using:curl @arguments 2> $errorLog
-    if ($LASTEXITCODE -ne 0) {
+    $downloaded = $false
+    foreach ($url in $mirrors) {
+        $arguments = @('--fail', '--silent', '--show-error', '--retry', '6', '--retry-delay', '2',
+            '--retry-max-time', '120', '--retry-all-errors', '--connect-timeout', '15', '--max-time', '60',
+            '--output', $destination, $url)
+        & $using:curl @arguments 2> $errorLog
+        if ($LASTEXITCODE -eq 0) {
+            $downloaded = $true
+            break
+        }
+    }
+    if (-not $downloaded) {
         throw "Could not download $path (curl exit $LASTEXITCODE). $(Get-Content -Raw -LiteralPath $errorLog)"
     }
     Remove-Item -LiteralPath $errorLog
@@ -65,7 +76,7 @@ $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
         }
     }
     $path
-} -ThrottleLimit 6)
+} -ThrottleLimit 4)
 
 if ($verified.Count -ne $entries.Count) {
     throw "Verified $($verified.Count) of $($entries.Count) locked Maven artifacts."
