@@ -1,18 +1,35 @@
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
-$javaExe = Join-Path (Join-Path $env:TEMP 'ticketing-foundation-tools\jdk-21.0.13.1+2\bin') 'java.exe'
-$logsDir = Join-Path $PSScriptRoot 'logs'
-$pidsFile = Join-Path $PSScriptRoot 'pids.json'
+
+$javaCmd = if ($env:JAVA_BIN) {
+  $env:JAVA_BIN
+} elseif ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+  Join-Path $env:JAVA_HOME 'bin\java.exe'
+} else {
+  (Get-Command java -ErrorAction Stop).Source
+}
+
+$pythonCmd = if ($env:PYTHON_BIN) { $env:PYTHON_BIN } else { (Get-Command python -ErrorAction Stop).Source }
+$logsDir = if ($env:TICKETING_LIVE_LOG_DIR) { $env:TICKETING_LIVE_LOG_DIR } else { Join-Path ([System.IO.Path]::GetTempPath()) 'ticketing-live-logs' }
+$pidsFile = if ($env:TICKETING_LIVE_PID_FILE) { $env:TICKETING_LIVE_PID_FILE } else { Join-Path ([System.IO.Path]::GetTempPath()) 'ticketing-live-pids.json' }
 New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
 if (Test-Path $pidsFile) {
   & (Join-Path $PSScriptRoot 'stop-services.ps1')
 }
 
+$egressToken = if ($env:EGRESS_INTERNAL_AUTH_TOKEN) { $env:EGRESS_INTERNAL_AUTH_TOKEN } else { 'local-egress-internal-token' }
+$grpcToken = if ($env:GRPC_INTERNAL_AUTH_TOKEN) { $env:GRPC_INTERNAL_AUTH_TOKEN } else { 'local-grpc-internal-token' }
+$stripePort = if ($env:STRIPE_SIM_PORT) { $env:STRIPE_SIM_PORT } else { '18099' }
+$gwRateLimit = if ($env:GATEWAY_RATE_LIMIT_PER_MIN) { $env:GATEWAY_RATE_LIMIT_PER_MIN } else { '600' }
+$kafkaRelay = if ($env:KAFKA_RELAY_ENABLED) { $env:KAFKA_RELAY_ENABLED } else { 'true' }
+
 $pids = @{}
 
-$stripeProc = Start-Process -FilePath 'node' `
-  -ArgumentList @('tests\live\local-stripe-sim.mjs') `
+$env:STRIPE_SIM_HOST = '127.0.0.1'
+$env:STRIPE_SIM_PORT = $stripePort
+$stripeProc = Start-Process -FilePath $pythonCmd `
+  -ArgumentList @('-u', 'tests\live\local-stripe-sim.py') `
   -WorkingDirectory $root `
   -RedirectStandardOutput (Join-Path $logsDir 'local-stripe-sim.out.log') `
   -RedirectStandardError (Join-Path $logsDir 'local-stripe-sim.err.log') `
@@ -22,8 +39,12 @@ $pids['local-stripe-sim'] = $stripeProc.Id
 $services = @(
   @{ name = 'identity-service'; port = 8082; mgmt = 9082; grpc = 9182; env = @{} },
   @{ name = 'payment-egress-gateway'; port = 8090; mgmt = 9090; grpc = 0; env = @{
+      EGRESS_INTERNAL_AUTH_TOKEN = $egressToken
       TICKETING_EGRESS_ALLOW_INSECURE_LOCAL_FOR_TESTS = 'true'
-      TICKETING_EGRESS_ALLOWED_HOSTS = 'api.stripe.com,127.0.0.1'
+      TICKETING_EGRESS_ALLOWED_HOSTS_0 = 'api.stripe.com'
+      TICKETING_EGRESS_ALLOWED_HOSTS_1 = '127.0.0.1'
+      TICKETING_EGRESS_PROVIDER_ALLOWED_HOSTS_STRIPE_0 = 'api.stripe.com'
+      TICKETING_EGRESS_PROVIDER_ALLOWED_HOSTS_STRIPE_1 = '127.0.0.1'
   }},
   @{ name = 'inventory-reservation-service'; port = 8081; mgmt = 9081; grpc = 9181; env = @{} },
   @{ name = 'event-catalog-service'; port = 8083; mgmt = 9083; grpc = 9183; env = @{} },
@@ -31,22 +52,33 @@ $services = @(
   @{ name = 'payment-integration-service'; port = 8085; mgmt = 9085; grpc = 9185; env = @{
       STRIPE_SECRET_KEY = 'sk_test_local_e2e_only'
       STRIPE_WEBHOOK_SECRET = 'whsec_local_e2e_only'
-      STRIPE_API_BASE_URL = 'http://127.0.0.1:18099'
+      STRIPE_API_BASE_URL = "http://127.0.0.1:$stripePort"
       PAYMENT_EGRESS_URL = 'http://127.0.0.1:8090'
+      PAYMENT_EGRESS_TOKEN = $egressToken
   }},
   @{ name = 'admission-service'; port = 8086; mgmt = 9086; grpc = 9186; env = @{} },
   @{ name = 'booking-service'; port = 8087; mgmt = 9087; grpc = 9187; env = @{} },
   @{ name = 'ticketing-service'; port = 8088; mgmt = 9088; grpc = 9188; env = @{} },
   @{ name = 'read-projection-service'; port = 8089; mgmt = 9089; grpc = 0; env = @{} },
-  @{ name = 'api-gateway'; port = 8080; mgmt = 9080; grpc = 0; env = @{} }
+  @{ name = 'api-gateway'; port = 8080; mgmt = 9080; grpc = 0; env = @{
+      GATEWAY_RATE_LIMIT_PER_MIN = $gwRateLimit
+  }}
 )
 
 $commonEnv = @{
   OTEL_TRACES_EXPORT_ENABLED = 'false'
-  AWS_ACCESS_KEY_ID = 'test'
-  AWS_SECRET_ACCESS_KEY = 'test'
+  AWS_ACCESS_KEY_ID = 'local'
+  AWS_SECRET_ACCESS_KEY = 'local'
   AWS_REGION = 'ap-southeast-1'
   AWS_DEFAULT_REGION = 'ap-southeast-1'
+  GRPC_INTERNAL_AUTH_TOKEN = $grpcToken
+  IDENTITY_KAFKA_RELAY_ENABLED = $kafkaRelay
+  CATALOG_KAFKA_RELAY_ENABLED = $kafkaRelay
+  CAMPAIGN_KAFKA_RELAY_ENABLED = $kafkaRelay
+  ADMISSION_KAFKA_RELAY_ENABLED = $kafkaRelay
+  BOOKING_KAFKA_RELAY_ENABLED = $kafkaRelay
+  PAYMENT_KAFKA_RELAY_ENABLED = $kafkaRelay
+  TICKETING_KAFKA_RELAY_ENABLED = $kafkaRelay
 }
 
 foreach ($svc in $services) {
@@ -68,7 +100,7 @@ foreach ($svc in $services) {
     [System.Environment]::SetEnvironmentVariable($k, $merged[$k], 'Process')
   }
   try {
-    $proc = Start-Process -FilePath $javaExe `
+    $proc = Start-Process -FilePath $javaCmd `
       -ArgumentList @('-Xms128m', '-Xmx384m', '-jar', $relJar) `
       -WorkingDirectory $root `
       -RedirectStandardOutput $outPath `

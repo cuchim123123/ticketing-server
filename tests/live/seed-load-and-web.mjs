@@ -1,18 +1,32 @@
 #!/usr/bin/env node
 /**
- * Seeds fresh published Event, Performance (50,000 GA capacity), ACTIVE Direct & Controlled
- * campaigns, Gate Operator, 50 Customer JWTs, and 60 pre-prepared Bookings (with ready
- * PaymentSessions) on the live 11-service stack for ticketing-web live verification and k6 suites.
+ * Seeds a fresh published Event, high-capacity Performance (default 50,000 GA),
+ * ACTIVE Direct & Controlled campaigns, distinct customer JWTs (for unique-buyer
+ * steady-state reservation benchmarking), and pre-prepared Bookings with ready
+ * PaymentSessions (for fresh checkout benchmarking).
+ *
+ * Security hygiene:
+ *  - Writes seed file outside the tracked repo (SEED_OUT or os.tmpdir()) with 0600 permissions.
+ *  - Never writes plaintext passwords to the seed JSON file.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import { execSync } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GW = (process.env.GATEWAY_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
+const COMPOSE_PROJECT = process.env.COMPOSE_PROJECT_NAME || 'ticketing-live';
+const PG_CONTAINER = process.env.POSTGRES_CONTAINER || `${COMPOSE_PROJECT}-postgres-1`;
+const USE_WSL = (process.env.USE_WSL_DOCKER || (process.platform === 'win32' ? 'true' : 'false')) === 'true';
 const runId = crypto.randomBytes(4).toString('hex');
+
+function dockerExec(cmd) {
+  if (USE_WSL) {
+    return execSync(`wsl -d Ubuntu -- bash -c ${JSON.stringify(cmd)}`, { encoding: 'utf8' }).trim();
+  }
+  return execSync(cmd, { encoding: 'utf8' }).trim();
+}
 
 async function httpJson(url, { method = 'GET', token = null, headers = {}, body = undefined } = {}) {
   const h = { Accept: 'application/json', ...headers };
@@ -33,7 +47,7 @@ async function httpJson(url, { method = 'GET', token = null, headers = {}, body 
   return { status: res.status, json, text };
 }
 
-async function pollUntil(label, fn, timeoutMs = 25_000, intervalMs = 200) {
+async function pollUntil(label, fn, timeoutMs = 30_000, intervalMs = 200) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const val = await fn();
@@ -54,43 +68,43 @@ async function registerAndLogin(displayName, email, password) {
     body: { email, password },
   });
   if (login.status !== 200) throw new Error(`login failed: ${login.status} ${login.text}`);
-  return { userId: reg.json.userId || reg.json.accountId, email, password, accessToken: login.json.accessToken };
-}
-
-function wsl(cmd) {
-  return execSync(`wsl -d Ubuntu -- bash -c "${cmd.replace(/"/g, '\\"')}"`, { encoding: 'utf8' }).trim();
+  return { userId: reg.json.userId || reg.json.accountId, email, accessToken: login.json.accessToken };
 }
 
 async function main() {
-  console.log(`Seeding live stack at ${GW} (runId=${runId})...`);
-  const admin = await registerAndLogin('Load Admin', `load-admin-${runId}@ticketing.local`, 'AdminPass123!');
-  wsl(
-    `docker exec ticketing-live-postgres-1 psql -U ticketing_admin -d identity_db -c ` +
-    `"INSERT INTO user_roles (user_id, role_id) VALUES ('${admin.userId}', '01930000-0000-7000-8000-000000000002') ON CONFLICT DO NOTHING;"`,
+  const capacity = Number(process.env.PERFORMANCE_CAPACITY || '50000');
+  const numCustomers = Number(process.env.NUM_CUSTOMERS || '600');
+  const numCheckouts = Number(process.env.NUM_CHECKOUTS || '120');
+  const customerLimit = Number(process.env.CUSTOMER_LIMIT || '100');
+
+  console.log(`Seeding live stack at ${GW} (runId=${runId}, customers=${numCustomers}, checkouts=${numCheckouts})...`);
+
+  const adminPass = `Adm!${crypto.randomBytes(12).toString('hex')}`;
+  const admin = await registerAndLogin('Load Admin', `load-admin-${runId}@ticketing.local`, adminPass);
+  dockerExec(
+    `docker exec ${PG_CONTAINER} psql -U ticketing_admin -d identity_db -c ` +
+      `"INSERT INTO user_roles (user_id, role_id) VALUES ('${admin.userId}', '01930000-0000-7000-8000-000000000002') ON CONFLICT DO NOTHING;"`,
   );
   const adminLogin = await httpJson(`${GW}/api/v1/auth/login`, {
     method: 'POST',
-    body: { email: admin.email, password: admin.password },
+    body: { email: admin.email, password: adminPass },
   });
+  if (adminLogin.status !== 200) throw new Error(`admin re-login failed: ${adminLogin.status}`);
   admin.accessToken = adminLogin.json.accessToken;
-
-  const gateOp = await registerAndLogin('Load Gate Op', `load-gate-${runId}@ticketing.local`, 'GatePass123!');
-  const grantGate = await httpJson(`${GW}/api/v1/admin/users/${gateOp.userId}/roles/GATE_OPERATOR`, {
-    method: 'PUT',
-    token: admin.accessToken,
-  });
-  if (grantGate.status !== 200) throw new Error(`grant gate failed: ${grantGate.status} ${grantGate.text}`);
 
   const venue = await httpJson(`${GW}/api/v1/admin/venues`, {
     method: 'POST',
     token: admin.accessToken,
     body: { name: `Load Stadium ${runId}`, address: '99 Nguyen Hue, HCMC', timezone: 'Asia/Ho_Chi_Minh' },
   });
+  if (venue.status !== 201) throw new Error(`venue failed: ${venue.status} ${venue.text}`);
+
   const ev = await httpJson(`${GW}/api/v1/admin/events`, {
     method: 'POST',
     token: admin.accessToken,
     body: { slug: `load-concert-${runId}`, title: `Mega Flash Concert ${runId}`, description: 'High-capacity load benchmark event' },
   });
+  if (ev.status !== 201) throw new Error(`event failed: ${ev.status} ${ev.text}`);
   const eventId = ev.json.eventId;
 
   const now = Date.now();
@@ -113,7 +127,7 @@ async function main() {
   const catGa = await httpJson(`${GW}/api/v1/admin/performances/${perfId}/ticket-categories`, {
     method: 'POST',
     token: admin.accessToken,
-    body: { code: 'GA', name: 'General Admission', configuredCapacity: 50000 },
+    body: { code: 'GA', name: 'General Admission', configuredCapacity: capacity },
   });
   if (catGa.status !== 201) throw new Error(`catGa failed: ${catGa.status} ${catGa.text}`);
   const catGaId = catGa.json.categoryId;
@@ -130,7 +144,7 @@ async function main() {
     return p && p.status === 'PUBLISHED' ? p : null;
   });
 
-  // Direct high-capacity campaign (customerLimit = 5000 so 50 load VUs can reserve continuously)
+  // Direct campaign targeting ONE hot offer
   const directCamp = await httpJson(`${GW}/api/v1/admin/events/${eventId}/campaigns`, {
     method: 'POST',
     token: admin.accessToken,
@@ -142,7 +156,7 @@ async function main() {
       endsAt: new Date(now + 3600_000 * 4).toISOString(),
       admissionMode: 'DIRECT',
       permitTtlSeconds: 180,
-      customerLimit: 5000,
+      customerLimit,
     },
   });
   const directCampId = directCamp.json.campaign.campaignId;
@@ -155,7 +169,7 @@ async function main() {
       priceAmount: 500000,
       currency: 'VND',
       inventorySourceType: 'GENERAL',
-      quantityCap: 50000,
+      quantityCap: capacity,
     },
   });
   const directOfferId = directOffer.json.offer.offerId;
@@ -169,7 +183,7 @@ async function main() {
     return r.json?.campaign?.status === 'ACTIVE' ? r.json.campaign : null;
   });
 
-  // Controlled campaign for waiting-room flash-sale benchmark & web E2E
+  // Controlled campaign for waiting-room flash-sale workload
   const ctrlCamp = await httpJson(`${GW}/api/v1/admin/events/${eventId}/campaigns`, {
     method: 'POST',
     token: admin.accessToken,
@@ -183,7 +197,7 @@ async function main() {
       queueOrderPolicy: 'RANDOMIZED_PREQUEUE_THEN_FIFO',
       prequeueOpensAt: new Date(now - 600_000).toISOString(),
       permitTtlSeconds: 180,
-      customerLimit: 5000,
+      customerLimit,
     },
   });
   const ctrlCampId = ctrlCamp.json.campaign.campaignId;
@@ -196,7 +210,7 @@ async function main() {
       priceAmount: 650000,
       currency: 'VND',
       inventorySourceType: 'GENERAL',
-      quantityCap: 50000,
+      quantityCap: capacity,
     },
   });
   await httpJson(`${GW}/api/v1/admin/campaigns/${ctrlCampId}/activate`, {
@@ -209,23 +223,21 @@ async function main() {
     return r.json?.campaign?.status === 'ACTIVE' ? r.json.campaign : null;
   });
 
-  const numCustomers = Number(process.env.NUM_CUSTOMERS || '240');
-  const numCheckouts = Number(process.env.NUM_CHECKOUTS || '60');
-
-  // Register load customers in controlled batches of 16 so BCrypt stays smooth
+  // Register unique buyers in controlled batches of 16
+  const buyerPass = `Buy!${crypto.randomBytes(12).toString('hex')}`;
   const customers = [];
   for (let start = 0; start < numCustomers; start += 16) {
     const end = Math.min(start + 16, numCustomers);
     const batch = await Promise.all(
       Array.from({ length: end - start }, (_, idx) => {
         const i = start + idx;
-        return registerAndLogin(`Load Buyer ${i}`, `load-buyer-${runId}-${i}@ticketing.local`, 'BuyerPass123!');
+        return registerAndLogin(`Load Buyer ${i}`, `load-buyer-${runId}-${i}@ticketing.local`, buyerPass);
       }),
     );
     customers.push(...batch);
   }
 
-  // Pre-seed checkout bookings (using customers[0..numCheckouts-1]) with ready PaymentSessions
+  // Pre-seed distinct checkout bookings using customers[0..numCheckouts-1]
   const checkoutPairs = [];
   for (let i = 0; i < Math.min(numCheckouts, customers.length); i++) {
     const c = customers[i];
@@ -239,22 +251,21 @@ async function main() {
         items: [{ offerId: directOfferId, offerVersion: directActive.revision, quantity: 1 }],
       },
     });
-    if (r.status === 201) {
+    if (r.status === 201 || r.status === 202) {
       checkoutPairs.push({ customerIdx: i, token: c.accessToken, reservationId: r.json.reservationId });
     }
   }
 
-  // Wait for all seeded bookings & payment sessions to materialize automatically via SQS
   const preparedCheckouts = [];
   for (const pair of checkoutPairs) {
     const b = await pollUntil(`booking for res ${pair.reservationId}`, async () => {
       const r = await httpJson(`${GW}/api/v1/bookings`, { token: pair.token });
       return (r.json?.bookings || []).find((x) => x.reservationId === pair.reservationId) || null;
-    }, 35_000);
+    }, 45_000);
     await pollUntil(`payment session for booking ${b.bookingId}`, async () => {
       const r = await httpJson(`${GW}/api/v1/payment-sessions/by-booking/${b.bookingId}`, { token: pair.token });
       return r.status === 200 ? r.json : null;
-    }, 35_000);
+    }, 45_000);
     preparedCheckouts.push({ bookingId: b.bookingId, token: pair.token });
   }
 
@@ -262,8 +273,6 @@ async function main() {
     runId,
     gatewayUrl: GW,
     adminToken: admin.accessToken,
-    gateEmail: gateOp.email,
-    gatePassword: gateOp.password,
     eventId,
     perfId,
     catGaId,
@@ -277,11 +286,12 @@ async function main() {
     reservationTokens: customers.slice(numCheckouts).map((c) => c.accessToken),
     preparedCheckouts,
   };
-  const outPath = path.join(__dirname, 'load-seed.json');
-  fs.writeFileSync(outPath, JSON.stringify(out, null, 2));
+
+  const outPath = process.env.SEED_OUT || path.join(os.tmpdir(), `ticketing-load-seed-${runId}.json`);
+  fs.writeFileSync(outPath, JSON.stringify(out, null, 2), { mode: 0o600 });
   console.log(
-    `Seeded successfully! perfId=${perfId} directCamp=${directCampId} ctrlCamp=${ctrlCampId} ` +
-    `customers=${customers.length} preparedCheckouts=${preparedCheckouts.length} -> ${outPath}`,
+    `Seeded successfully (0600)! perfId=${perfId} directCamp=${directCampId} ` +
+      `uniqueReserveBuyers=${out.reservationTokens.length} preparedCheckouts=${preparedCheckouts.length} -> ${outPath}`,
   );
 }
 

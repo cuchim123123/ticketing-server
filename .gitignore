@@ -11,3 +11,5 @@ tests/live/logs/
 tests/live/e2e-results.json
 tests/live/load-seed.json
 tests/live/pids.json
+__pycache__/
+*.pyc
