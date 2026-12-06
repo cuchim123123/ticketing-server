@@ -22,7 +22,7 @@ sequenceDiagram
         INV-->>Client: 202 PROCESSING (operationId; client polls idempotently)
     end
     SQS->>W: Ordered delivery per perf:lane
-    W->>W: Contiguous prefix commit to DynamoDB ledger + outbox (or poison_staging)
+    W->>W: Contiguous prefix commit to DynamoDB inventory_journal_batches + inventory_outbox (or inventory_poison_staging)
 ```
 
 ```mermaid
@@ -31,7 +31,7 @@ stateDiagram-v2
     ACTIVE --> FENCING: Epoch increment / stale writer / failure
     FENCING --> SEALING: Emit same-group SEAL(oldEpoch) to SQS FIFO
     SEALING --> REBUILDING: Worker drains prefix up to SEAL(oldEpoch)
-    REBUILDING --> VERIFYING: Rebuild clean Redis incarnation from DynamoDB ledger
+    REBUILDING --> VERIFYING: Rebuild clean Redis incarnation from DynamoDB inventory_journal_batches
     VERIFYING --> ACTIVE: Conservation verified (C=G+sum(D)+H+S+X+T) -> newEpoch
     VERIFYING --> QUARANTINED: Conservation mismatch or poison batch unresolved
     QUARANTINED --> SEALING: Operator audited remediation (Runbook 01/02)
@@ -82,8 +82,8 @@ sequenceDiagram
     participant CMP as sales-campaign-service
     participant BKG as booking-service
 
-    ORG->>CAT: POST /api/v1/performances/{id}/cancel
-    CAT->>CAT: Transition PUBLISHED -> CANCELLING (Tx + 5 Barrier Commands)
+    ORG->>CAT: POST /api/v1/admin/performances/{performanceId}/cancel
+    CAT->>CAT: Transition PUBLISHED -> CANCELLATION_PENDING (Tx + 5 Barrier Commands)
     par 5-Participant Barrier (CV-15)
         CAT->>ADM: Freeze waiting room & stop grants -> ACK
         CAT->>INV: Fence lanes & enumerate sealed reservations -> ACK + Enumeration
@@ -93,7 +93,7 @@ sequenceDiagram
     end
     INV->>BKG: Sealed reservation enumeration (incl. unmaterialized holds)
     BKG->>PAY: SafeRelease unpaid / Idempotent Refund collected
-    CAT->>CAT: All 5 ACKs recorded -> Transition CANCELLING -> CANCELLED
+    CAT->>CAT: All 5 ACKs recorded -> Transition CANCELLATION_PENDING -> CANCELLED
 ```
 
 ## 4. ADR-08 / O-11 Projection Privacy Barrier & Shadow Rebuild
@@ -101,7 +101,7 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> PUBLIC_GEN_N
-    PUBLIC_GEN_N --> RESTRICTED_TOMBSTONE: ApplyCatalogEvent(PUBLIC -> RESTRICTED)
+    PUBLIC_GEN_N --> RESTRICTED_TOMBSTONE: ApplyCampaignEvent(PUBLIC -> RESTRICTED)
     RESTRICTED_TOMBSTONE --> RESTRICTED_TOMBSTONE: Delayed PUBLIC event rejected by tombstone
     PUBLIC_GEN_N --> SHADOW_GEN_N_PLUS_1: Export source snapshot + replay concurrent privacy deltas
     SHADOW_GEN_N_PLUS_1 --> PUBLIC_GEN_N_PLUS_1: Atomic generation cutover (stale gen N rejected)

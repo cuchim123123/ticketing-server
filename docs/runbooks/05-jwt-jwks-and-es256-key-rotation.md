@@ -1,25 +1,28 @@
-# Runbook 05 — Asymmetric JWT (RS256/JWKS) & QR Credential (ES256) Key Rotation (SEC-001 / SEC-003)
+# Runbook 05 — RS256 JWT/JWKS & ES256 QR/Admission Signing Key Rotation (`ADR-006` / `ADR-008`)
 
 ## Scope
 
-1. **Identity Service RS256 Access-Token Signing Keys** (`GET /.well-known/jwks.json`, `identity-service` is sole private-key holder).
-2. **Ticketing Service ES256 (P-256) QR Credential Signing Keys** (`ticketing-service` is sole private-key holder).
+Zero-downtime rotation of:
+1. **Identity RS256 Access/Lease Signing Keys** (`JWT_KEY_ID`, `JWT_PRIVATE_KEY_PEM`, `JWT_PUBLIC_KEY_PEM`, `JWT_VERIFICATION_PUBLIC_KEYS_PEM`)
+2. **Ticketing ES256 QR Credential Signing Keys** (`TICKETING_QR_KEY_ID`, `TICKETING_QR_PRIVATE_KEY_PEM`, `TICKETING_QR_PUBLIC_KEY_PEM`, `TICKETING_QR_VERIFICATION_PUBLIC_KEYS_PEM`)
+3. **Admission ES256 Grant Evidence Signing Keys** (`ADMISSION_SIGNING_KEY_ID`, `ADMISSION_SIGNING_PRIVATE_KEY_PEM`, `ADMISSION_SIGNING_PUBLIC_KEY_PEM`, `ADMISSION_SIGNING_VERIFICATION_PUBLIC_KEYS_PEM`)
 
-## Non-Negotiable Security Rules
+## Zero-Downtime 3-Phase Rotation Procedure
 
-- **Zero shared symmetric secrets** across services.
-- **Zero downtime overlap window:** Every new public key (`kid`) MUST be published and verified before signing new tokens/credentials, and the retiring public key MUST remain in the verification keyset until every outstanding token/ticket signed by it has expired or been rotated.
-- Never log private PEM keys, JWT access tokens, refresh tokens, or raw QR tokens.
+### Phase 1 — Publish New Public Key (Dual-Verify Window)
+1. Generate a new persistent keypair (`RSA-2048` for Identity, `EC P-256` for Ticketing/Admission) with a distinct `kid` (e.g., `identity-rsa-v2`, `ticketing-qr-v2`) in AWS Secrets Manager / KMS.
+2. Add the new public key to `*_VERIFICATION_PUBLIC_KEYS_PEM` (map of `kid -> PEM`) while keeping the active signing key on `v1`.
+3. Roll `identity-service` and verify `GET /.well-known/jwks.json` publishes **both** `v1` and `v2`:
+   ```bash
+   curl -fsS "http://<gateway-host>:8080/.well-known/jwks.json"
+   ```
+4. Wait `>= 60s` so all 9 downstream `RsaJwtVerifier` coalesced JWKS caches refresh cleanly.
 
-## Procedure
+### Phase 2 — Cut Over Active Signing `kid` (`v1 -> v2`)
+1. Update `JWT_KEY_ID` / `TICKETING_QR_KEY_ID` / `ADMISSION_SIGNING_KEY_ID` and `*_PRIVATE_KEY_PEM` to `v2`, keeping `v1` public key in `*_VERIFICATION_PUBLIC_KEYS_PEM`.
+2. Rolling-deploy the signing service. Newly minted tokens/QRs carry `kid=v2`; all existing `v1` QR credentials remain valid at `/api/v1/gate/check-in` across restarts and replicas.
 
-### A. Identity RS256 JWKS Rotation
-1. **Stage New Key (`T+0`):** Generate a new 2048-bit (or 3072-bit) RSA keypair in AWS Secrets Manager (`.../identity/rs256-signing-key`) with a unique `kid` (e.g. `id-rs256-2026-12`). Publish both old and new public keys in `GET /.well-known/jwks.json` while still signing with the old key.
-2. **Verify Propagation (`T+5m`):** Confirm `api-gateway` and all downstream services refresh bounded JWKS caches cleanly (or on unknown `kid` miss).
-3. **Cut Over Active Signer (`T+10m`):** Flip active signing `kid` in `identity-service` to the new key. Monitor `401` rate across `api-gateway` and all services (must remain baseline).
-4. **Retire Old Public Key (`T + accessTokenTtl + 10m`):** Once maximum access-token TTL (default 15m) plus safety margin has elapsed, remove the old `kid` from JWKS and schedule destruction of the old private key in Secrets Manager.
-
-### B. Ticketing ES256 QR Signing Key Rotation
-1. **Stage New P-256 Key (`T+0`):** Add new EC P-256 key (`kid`) to `ticketing-service` verification keyset via Secrets Manager (`.../ticketing/es256-qr-signing-key`).
-2. **Cut Over Active Signer:** Configure `ticketing-service` to sign newly issued/rotated QR credentials with the new `kid` while continuing to verify active tickets signed under the prior `kid` during check-in (`RedeemTicket`).
-3. **Emergency Compromise Rotation:** If a signing key is compromised, immediately revoke the compromised `kid` from the verifier keyset and invoke credential version bump (`credentialVersion + 1`) on affected active entitlements; holders automatically fetch fresh ES256 credentials via `GET /api/v1/tickets/{ticketId}/credential` (`Cache-Control: no-store, private`).
+### Phase 3 — Retire `v1` After Expiry Horizon
+1. **Identity RS256:** Wait `>= accessTokenTtl + clockSkew` (default 16 minutes), then remove `v1` from Secrets Manager / JWKS. Downstream verifiers automatically evict removed `kid`s on next TTL snapshot replacement (`ISS-022`).
+2. **Ticketing ES256:** Retain `v1` in `TICKETING_QR_VERIFICATION_PUBLIC_KEYS_PEM` until all performances with `v1`-signed tickets pass `checkInClosesAt` (`K`).
+3. **Emergency Compromise Revocation:** Skip Phase 3 wait, remove compromised `kid` immediately, rolling-restart affected services, and force re-issuance/re-authentication.

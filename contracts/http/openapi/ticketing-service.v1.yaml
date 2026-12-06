@@ -1,43 +1,637 @@
-openapi: 3.1.0
+openapi: "3.1.0"
 info:
-  title: Ticketing, ES256 QR Credentials & Gate Check-In Service API
-  version: 1.0.0
-  description: ADR-06 & ADR-07 authoritative ticket issuance, pre-issuance BLOCKED tombstones, ES256 QR retrieval (no-store), and atomic single-use gate check-in.
+  title: "Ticketing & Check-In Service API"
+  version: "1.1.0"
+  description: "Persistent ES256 QR credential issuance, Cache-Control: no-store retrieval, atomic single-use gate check-in, and pre-issuance entitlement blocking."
+servers:
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8088"
+    description: "Direct ticketing-service local listener"
 paths:
-  /api/v1/tickets:
+  "/api/v1/gate/check-in":
+    post:
+      operationId: "redeemTicket"
+      summary: "POST /api/v1/gate/check-in"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RedeemTicketRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RedeemTicketResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/block-entitlement":
+    post:
+      operationId: "blockBookingEntitlement"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/block-entitlement"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BlockBookingEntitlementRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BlockBookingEntitlementResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/issue-tickets":
+    post:
+      operationId: "issueTickets"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/issue-tickets"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IssueTicketsRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueTicketsResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/performance-gates":
+    post:
+      operationId: "registerPerformanceGate"
+      summary: "POST /api/v1/internal/performance-gates"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterPerformanceGateRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisterPerformanceGateResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/performance-gates/{performanceId}/close":
+    post:
+      operationId: "closePerformanceGate"
+      summary: "POST /api/v1/internal/performance-gates/{performanceId}/close"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClosePerformanceGateResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/tickets":
     get:
-      summary: List customer ticket metadata (without raw QR tokens)
+      operationId: "listCustomerTickets"
+      summary: "GET /api/v1/tickets"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Ticket list }
-  /api/v1/tickets/{ticketId}/credential:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListCustomerTicketsResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/tickets/{ticketId}/credential":
     get:
-      summary: Authoritative owner retrieval of live ES256 signed QR credential (Cache-Control no-store)
+      operationId: "getTicketCredential"
+      summary: "GET /api/v1/tickets/{ticketId}/credential"
+      parameters:
+        - name: "ticketId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Live credential }
-        '403': { description: Forbidden }
-        '409': { description: Ticket blocked }
-  /api/v1/gate/check-in:
-    post:
-      summary: Online single-use ES256 QR redemption for GATE_OPERATOR
-      responses:
-        '200': { description: Admission result (ADMITTED / ALREADY_USED / INVALID_SIGNATURE / ENTITLEMENT_BLOCKED / CHECKIN_WINDOW_CLOSED) }
-  /api/v1/internal/performance-gates:
-    post:
-      summary: Register or update performance check-in window and cancellation policy
-      responses:
-        '200': { description: Gate registered }
-  /api/v1/internal/performance-gates/{performanceId}/close:
-    post:
-      summary: Organizer performance cancellation gate closure barrier (CV-15)
-      responses:
-        '200': { description: Gate closed and entitlements blocked }
-  /api/v1/internal/bookings/{bookingId}/block-entitlement:
-    post:
-      summary: Irreversibly block booking entitlement (supporting pre-issuance BLOCKED tombstone, CV-10/25/26)
-      responses:
-        '200': { description: Entitlement blocked }
-  /api/v1/internal/bookings/{bookingId}/issue-tickets:
-    post:
-      summary: Issue exact cardinality of ES256 signed QR tickets with post-commit AVAILABLE verification before K
-      responses:
-        '200': { description: Tickets issued and verified AVAILABLE }
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetTicketCredentialResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    BlockBookingEntitlementRequest:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        cancellationType:
+          type: "string"
+        reason:
+          type: "string"
+        operationId:
+          type: "string"
+          format: "uuid"
+      required:
+        - "performanceId"
+        - "customerId"
+    BlockBookingEntitlementResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        entitlementStatus:
+          type: "string"
+        preIssuanceTombstone:
+          type: "boolean"
+        blockedTicketCount:
+          type: "integer"
+          format: "int32"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    ClosePerformanceGateRequest:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        reason:
+          type: "string"
+    ClosePerformanceGateResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        gateStatus:
+          type: "string"
+        blockedEntitlements:
+          type: "integer"
+          format: "int32"
+        blockedTickets:
+          type: "integer"
+          format: "int32"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    GetTicketCredentialResponse:
+      type: "object"
+      properties:
+        credential:
+          $ref: "#/components/schemas/TicketCredentialView"
+    IssueTicketsRequest:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        quantity:
+          type: "integer"
+          format: "int32"
+        lines:
+          type: "array"
+          items:
+            type: "object"
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+      required:
+        - "performanceId"
+        - "customerId"
+    IssueTicketsResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        entitlementStatus:
+          type: "string"
+        availabilityStatus:
+          type: "string"
+        issuedTicketCount:
+          type: "integer"
+          format: "int32"
+        ticketIds:
+          type: "array"
+          items:
+            type: "string"
+            format: "uuid"
+        availableVerifiedAt:
+          type: "string"
+          format: "date-time"
+    ListCustomerTicketsResponse:
+      type: "object"
+      properties:
+        tickets:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/TicketSummary"
+    RedeemTicketRequest:
+      type: "object"
+      properties:
+        credentialJws:
+          type: "string"
+        performanceId:
+          type: "string"
+          format: "uuid"
+      required:
+        - "credentialJws"
+        - "performanceId"
+    RedeemTicketResponse:
+      type: "object"
+      properties:
+        admitted:
+          type: "boolean"
+        outcomeCode:
+          type: "string"
+        ticketId:
+          type: "string"
+          format: "uuid"
+        bookingId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        evaluatedAt:
+          type: "string"
+          format: "date-time"
+    RegisterPerformanceGateRequest:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+      required:
+        - "performanceId"
+        - "checkInOpensAt"
+        - "checkInClosesAt"
+    RegisterPerformanceGateResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        gateStatus:
+          type: "string"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    SignedQrCredential:
+      type: "object"
+      properties:
+        keyId:
+          type: "string"
+        compactJws:
+          type: "string"
+    TicketCredentialView:
+      type: "object"
+      properties:
+        ticketId:
+          type: "string"
+          format: "uuid"
+        bookingId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        entitlementStatus:
+          type: "string"
+        availabilityStatus:
+          type: "string"
+        gateStatus:
+          type: "string"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        credentialVersion:
+          type: "integer"
+          format: "int32"
+        credentialKeyId:
+          type: "string"
+        credentialJws:
+          type: "string"
+        issuedAt:
+          type: "string"
+          format: "date-time"
+    TicketSummary:
+      type: "object"
+      properties:
+        ticketId:
+          type: "string"
+          format: "uuid"
+        bookingId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        lineIndex:
+          type: "integer"
+          format: "int32"
+        ordinal:
+          type: "integer"
+          format: "int32"
+        status:
+          type: "string"
+        credentialVersion:
+          type: "integer"
+          format: "int32"
+        issuedAt:
+          type: "string"
+          format: "date-time"
+    VerifiedQrCredential:
+      type: "object"
+      properties:
+        ticketId:
+          type: "string"
+          format: "uuid"
+        bookingId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        credentialVersion:
+          type: "integer"
+          format: "int32"
+        keyId:
+          type: "string"

@@ -1,89 +1,1575 @@
-openapi: 3.1.0
+openapi: "3.1.0"
 info:
-  title: Ticketing Platform — Event Catalog Service API
-  version: 1.0.0
-  description: >
-    Authoritative Event Catalog bounded context API (FR-005–010, PRD-002 v1.4, BP-039/049/050/051).
-    Owns events, reusable venues, draft performances, configured schedules/policies, and configured
-    ticket category capacities. Does not own effective available/held/sold inventory counters.
+  title: "Event Catalog Service API"
+  version: "1.1.0"
+  description: "Venues (IANA timezone + PostgreSQL GiST schedule non-overlap), Events, Performances, Ticket Categories, publication/reschedule/5-participant cancellation barriers."
 servers:
-  - url: /api/v1
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8083"
+    description: "Direct event-catalog-service local listener"
 paths:
-  /events:
-    get:
-      operationId: listEvents
-      summary: Browse and filter events
-      responses:
-        '200': { description: Events list }
-  /events/{id}:
-    get:
-      operationId: getEvent
-      summary: Get event details
-      responses:
-        '200': { description: Event detail }
-  /events/{id}/performances:
-    get:
-      operationId: listEventPerformances
-      summary: List performances for an event
-      responses:
-        '200': { description: Performances list }
-  /performances/{id}:
-    get:
-      operationId: getPerformance
-      summary: Get performance details and configured ticket categories
-      responses:
-        '200': { description: Performance detail }
-  /venues:
-    get:
-      operationId: listVenues
-      summary: List venues
-      responses:
-        '200': { description: Venues list }
-  /admin/events:
+  "/api/v1/admin/events":
     post:
-      operationId: createEvent
-      summary: Create a draft event (ORGANIZER_ADMIN)
+      operationId: "createEvent"
+      summary: "POST /api/v1/admin/events"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEventRequest"
       responses:
-        '201': { description: Event created }
-  /admin/events/{id}:
+        "201":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateEventResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/events/{id}":
     patch:
-      operationId: updateEvent
-      summary: Update event metadata (ORGANIZER_ADMIN)
+      operationId: "updateEvent"
+      summary: "PATCH /api/v1/admin/events/{id}"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Event updated }
-  /admin/venues:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/events/{id}/performances":
     post:
-      operationId: createVenue
-      summary: Create a reusable venue with validated IANA timezone (ORGANIZER_ADMIN)
+      operationId: "createPerformance"
+      summary: "POST /api/v1/admin/events/{id}/performances"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '201': { description: Venue created }
-  /admin/venues/{id}:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatePerformanceResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/performances/{id}":
     patch:
-      operationId: updateVenue
-      summary: Update venue details (ORGANIZER_ADMIN)
+      operationId: "updatePerformanceDraft"
+      summary: "PATCH /api/v1/admin/performances/{id}"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Venue updated }
-  /admin/events/{id}/performances:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/performances/{id}/ticket-categories":
     post:
-      operationId: createPerformance
-      summary: Create a draft performance enforcing disjoint cancellation/check-in windows (ORGANIZER_ADMIN)
+      operationId: "configureTicketCategory"
+      summary: "POST /api/v1/admin/performances/{id}/ticket-categories"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '201': { description: Performance created }
-  /admin/performances/{id}:
-    patch:
-      operationId: updatePerformanceDraft
-      summary: Amend draft performance schedule and policy (ORGANIZER_ADMIN)
-      responses:
-        '200': { description: Draft performance updated }
-  /admin/performances/{id}/ticket-categories:
+        "201":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigureTicketCategoryResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/performances/{performanceId}/cancel":
     post:
-      operationId: configureTicketCategory
-      summary: Configure a performance ticket category and finite configured capacity (ORGANIZER_ADMIN)
+      operationId: "initiatePerformanceCancellation"
+      summary: "POST /api/v1/admin/performances/{performanceId}/cancel"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '201': { description: Ticket category configured }
-  /admin/ticket-categories/{id}:
+        "202":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitiatePerformanceCancellationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/performances/{performanceId}/publish":
+    post:
+      operationId: "publishPerformance"
+      summary: "POST /api/v1/admin/performances/{performanceId}/publish"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "202":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishPerformanceResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/performances/{performanceId}/reschedule":
+    post:
+      operationId: "reschedulePerformance"
+      summary: "POST /api/v1/admin/performances/{performanceId}/reschedule"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReschedulePerformanceRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReschedulePerformanceResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/ticket-categories/{id}":
     patch:
-      operationId: amendTicketCategoryDraft
-      summary: Amend draft ticket category configuration (ORGANIZER_ADMIN)
+      operationId: "amendTicketCategoryDraft"
+      summary: "PATCH /api/v1/admin/ticket-categories/{id}"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Ticket category amended }
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/venues":
+    post:
+      operationId: "createVenue"
+      summary: "POST /api/v1/admin/venues"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateVenueRequest"
+      responses:
+        "201":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateVenueResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/venues/{id}":
+    patch:
+      operationId: "updateVenue"
+      summary: "PATCH /api/v1/admin/venues/{id}"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateVenueResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/events":
+    get:
+      operationId: "listEvents"
+      summary: "GET /api/v1/events"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/events/{id}":
+    get:
+      operationId: "getEvent"
+      summary: "GET /api/v1/events/{id}"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/events/{id}/performances":
+    get:
+      operationId: "listEventPerformances"
+      summary: "GET /api/v1/events/{id}/performances"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/performances/{performanceId}/cancellation-barrier-ack":
+    post:
+      operationId: "recordCancellationBarrierAck"
+      summary: "POST /api/v1/internal/performances/{performanceId}/cancellation-barrier-ack"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordCancellationBarrierAckRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecordCancellationBarrierAckResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/performances/{performanceId}/categories/{categoryId}/validate":
+    get:
+      operationId: "validateCatalogTarget"
+      summary: "GET /api/v1/internal/performances/{performanceId}/categories/{categoryId}/validate"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+        - name: "categoryId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidateCatalogTargetResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/performances/{performanceId}/publication-ack":
+    post:
+      operationId: "completePerformancePublication"
+      summary: "POST /api/v1/internal/performances/{performanceId}/publication-ack"
+      parameters:
+        - name: "performanceId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompletePerformancePublicationRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletePerformancePublicationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/performances/{id}":
+    get:
+      operationId: "getPerformance"
+      summary: "GET /api/v1/performances/{id}"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/venues":
+    get:
+      operationId: "listVenues"
+      summary: "GET /api/v1/venues"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListVenuesResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    AmendTicketCategoryDraftRequest:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+        status:
+          type: "string"
+    AmendTicketCategoryDraftResponse:
+      type: "object"
+      properties:
+        categoryId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        code:
+          type: "string"
+        name:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    CatalogValidationView:
+      type: "object"
+      properties:
+        valid:
+          type: "boolean"
+        eventId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        performanceStatus:
+          type: "string"
+        categoryStatus:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+    CompletePerformancePublicationRequest:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        producer:
+          type: "string"
+      required:
+        - "messageId"
+    CompletePerformancePublicationResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        duplicateDelivery:
+          type: "boolean"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    ConfigureTicketCategoryRequest:
+      type: "object"
+      properties:
+        code:
+          type: "string"
+        name:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+      required:
+        - "code"
+        - "name"
+    ConfigureTicketCategoryResponse:
+      type: "object"
+      properties:
+        categoryId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        code:
+          type: "string"
+        name:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+    CreateEventRequest:
+      type: "object"
+      properties:
+        slug:
+          type: "string"
+        title:
+          type: "string"
+        description:
+          type: "string"
+      required:
+        - "slug"
+        - "title"
+    CreateEventResponse:
+      type: "object"
+      properties:
+        eventId:
+          type: "string"
+          format: "uuid"
+        slug:
+          type: "string"
+        title:
+          type: "string"
+        description:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+    CreatePerformanceRequest:
+      type: "object"
+      properties:
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+      required:
+        - "venueId"
+        - "startsAt"
+        - "endsAt"
+        - "checkInOpensAt"
+        - "checkInClosesAt"
+    CreatePerformanceResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        eventId:
+          type: "string"
+          format: "uuid"
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+    CreateVenueRequest:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        address:
+          type: "string"
+        timezone:
+          type: "string"
+      required:
+        - "name"
+        - "address"
+        - "timezone"
+    CreateVenueResponse:
+      type: "object"
+      properties:
+        venueId:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        address:
+          type: "string"
+        timezone:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+    EventSummary:
+      type: "object"
+      properties:
+        eventId:
+          type: "string"
+          format: "uuid"
+        slug:
+          type: "string"
+        title:
+          type: "string"
+        description:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    GetEventResponse:
+      type: "object"
+      properties:
+        eventId:
+          type: "string"
+          format: "uuid"
+        slug:
+          type: "string"
+        title:
+          type: "string"
+        description:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    GetPerformanceResponse:
+      type: "object"
+      properties:
+        performance:
+          $ref: "#/components/schemas/PerformanceView"
+    InitiatePerformanceCancellationRequest:
+      type: "object"
+      properties:
+        reason:
+          type: "string"
+        operationId:
+          type: "string"
+          format: "uuid"
+    InitiatePerformanceCancellationResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        operationId:
+          type: "string"
+          format: "uuid"
+        requiredBarrierParticipants:
+          type: "array"
+          items:
+            type: "string"
+        cancellationEffective:
+          type: "boolean"
+        financialResolutionComplete:
+          type: "boolean"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    ListEventPerformancesResponse:
+      type: "object"
+      properties:
+        performances:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/PerformanceView"
+    ListEventsResponse:
+      type: "object"
+      properties:
+        events:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/EventSummary"
+    ListVenuesResponse:
+      type: "object"
+      properties:
+        venues:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/VenueSummary"
+    OutboxEntrySummary:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        eventType:
+          type: "string"
+        destinationType:
+          type: "string"
+        topicOrQueue:
+          type: "string"
+        partitionOrGroupKey:
+          type: "string"
+        operationId:
+          type: "string"
+          format: "uuid"
+        payloadJson:
+          type: "string"
+        status:
+          type: "string"
+        occurredAt:
+          type: "string"
+          format: "date-time"
+    PerformanceView:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        eventId:
+          type: "string"
+          format: "uuid"
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+        categories:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/TicketCategoryView"
+    PublishPerformanceRequest:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+          format: "uuid"
+    PublishPerformanceResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        operationId:
+          type: "string"
+          format: "uuid"
+        activeCategoryCount:
+          type: "integer"
+          format: "int32"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    RecordCancellationBarrierAckRequest:
+      type: "object"
+      properties:
+        participant:
+          type: "string"
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        sealedReservationCount:
+          type: "integer"
+          format: "int32"
+      required:
+        - "participant"
+        - "messageId"
+    RecordCancellationBarrierAckResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        acknowledgedParticipants:
+          type: "array"
+          items:
+            type: "string"
+        duplicateDelivery:
+          type: "boolean"
+        cancellationEffective:
+          type: "boolean"
+        financialResolutionComplete:
+          type: "boolean"
+        sealedReservationCount:
+          type: "integer"
+          format: "int32"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    ReschedulePerformanceRequest:
+      type: "object"
+      properties:
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+        operationId:
+          type: "string"
+          format: "uuid"
+    ReschedulePerformanceResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    TicketCategoryView:
+      type: "object"
+      properties:
+        categoryId:
+          type: "string"
+          format: "uuid"
+        code:
+          type: "string"
+        name:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        createdAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    UpdateEventRequest:
+      type: "object"
+      properties:
+        slug:
+          type: "string"
+        title:
+          type: "string"
+        description:
+          type: "string"
+        status:
+          type: "string"
+    UpdateEventResponse:
+      type: "object"
+      properties:
+        eventId:
+          type: "string"
+          format: "uuid"
+        slug:
+          type: "string"
+        title:
+          type: "string"
+        description:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    UpdatePerformanceDraftRequest:
+      type: "object"
+      properties:
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+    UpdatePerformanceDraftResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        eventId:
+          type: "string"
+          format: "uuid"
+        venueId:
+          type: "string"
+          format: "uuid"
+        startsAt:
+          type: "string"
+          format: "date-time"
+        endsAt:
+          type: "string"
+          format: "date-time"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    UpdateVenueRequest:
+      type: "object"
+      properties:
+        name:
+          type: "string"
+        address:
+          type: "string"
+        timezone:
+          type: "string"
+        status:
+          type: "string"
+    UpdateVenueResponse:
+      type: "object"
+      properties:
+        venueId:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        address:
+          type: "string"
+        timezone:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"
+    ValidateCatalogTargetResponse:
+      type: "object"
+      properties:
+        valid:
+          type: "boolean"
+        eventId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        performanceStatus:
+          type: "string"
+        categoryStatus:
+          type: "string"
+        configuredCapacity:
+          type: "integer"
+          format: "int32"
+        lastSellableAt:
+          type: "string"
+          format: "date-time"
+        checkInOpensAt:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+    VenueSummary:
+      type: "object"
+      properties:
+        venueId:
+          type: "string"
+          format: "uuid"
+        name:
+          type: "string"
+        address:
+          type: "string"
+        timezone:
+          type: "string"
+        status:
+          type: "string"
+        version:
+          type: "integer"
+          format: "int64"

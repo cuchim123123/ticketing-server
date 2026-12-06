@@ -1,52 +1,461 @@
-openapi: 3.1.0
+openapi: "3.1.0"
 info:
-  title: Ticketing Platform — Admission & Waiting Room Service API
-  version: 1.0.0
-  description: >
-    Durable PostgreSQL waiting-room authority per ADR-03 with CSPRNG + HMAC-SHA256 cohort freeze,
-    2-minute non-renewable permits, CAS performance/lane binding, and AIMD adaptive capacity control.
+  title: "Admission & Waiting Room Service API"
+  version: "1.1.0"
+  description: "Pre-queue waiting rooms, deterministic HMAC cohort freeze, AIMD adaptive grants, signed permit issuance, and CAS lane binding."
 servers:
-  - url: /api/v1
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8086"
+    description: "Direct admission-service local listener"
 paths:
-  /admin/admission/waiting-rooms:
+  "/api/v1/admin/admission/waiting-rooms":
     post:
-      operationId: openWaitingRoom
-      summary: Open or prepare a campaign waiting room (ORGANIZER_ADMIN / INTERNAL_SERVICE)
-      security: [{ bearerAuth: [] }]
+      operationId: "openWaitingRoom"
+      summary: "POST /api/v1/admin/admission/waiting-rooms"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OpenWaitingRoomRequest"
       responses:
-        '201': { description: Waiting room opened }
-  /waiting-rooms/{campaignId}/snapshot:
+        "201":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenWaitingRoomResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admission/grants/{grantId}/bindings":
+    post:
+      operationId: "bindGrant"
+      summary: "POST /api/v1/admission/grants/{grantId}/bindings"
+      parameters:
+        - name: "grantId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BindGrantResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/waiting-rooms/{campaignId}/entries":
+    post:
+      operationId: "joinQueue"
+      summary: "POST /api/v1/waiting-rooms/{campaignId}/entries"
+      parameters:
+        - name: "campaignId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "201":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JoinQueueResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/waiting-rooms/{campaignId}/snapshot":
     get:
-      operationId: getPublicSnapshot
-      summary: Public aggregate waiting-room counts and progress (cacheable)
+      operationId: "getPublicSnapshot"
+      summary: "GET /api/v1/waiting-rooms/{campaignId}/snapshot"
+      parameters:
+        - name: "campaignId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
       responses:
-        '200': { description: Aggregate public snapshot }
-  /waiting-rooms/{campaignId}/entries:
-    post:
-      operationId: joinQueue
-      summary: Join waiting room idempotently (returns existing active entry on reconnect)
-      security: [{ bearerAuth: [] }]
-      responses:
-        '201': { description: New queue entry created }
-        '200': { description: Existing active queue entry returned }
-  /waiting-rooms/{campaignId}/status:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetPublicSnapshotResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/waiting-rooms/{campaignId}/status":
     get:
-      operationId: getMyQueueStatus
-      summary: Authenticated private queue status, adaptive poll interval, and grant/binding state
-      security: [{ bearerAuth: [] }]
+      operationId: "getMyQueueStatus"
+      summary: "GET /api/v1/waiting-rooms/{campaignId}/status"
+      parameters:
+        - name: "campaignId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Private status }
-  /admission/grants/{grantId}/bindings:
-    post:
-      operationId: bindGrant
-      summary: CAS bind or safely rebind active permit to performance/lane with signed evidence
-      security: [{ bearerAuth: [] }]
-      responses:
-        '200': { description: Active binding with signed evidence }
-        '409': { description: Rebind blocked by consumed or unknown prior lane state }
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetMyQueueStatusResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
 components:
   securitySchemes:
     bearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    BindGrantRequest:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneId:
+          type: "integer"
+          format: "int32"
+      required:
+        - "performanceId"
+    BindGrantResponse:
+      type: "object"
+      properties:
+        bindingId:
+          type: "string"
+          format: "uuid"
+        grantId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneId:
+          type: "integer"
+          format: "int32"
+        bindingGeneration:
+          type: "integer"
+          format: "int64"
+        status:
+          type: "string"
+        signedEvidence:
+          type: "string"
+        expiresAt:
+          type: "string"
+          format: "date-time"
+    CustomerQueueStatusView:
+      type: "object"
+      properties:
+        entryId:
+          type: "string"
+          format: "uuid"
+        campaignId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        assignedRank:
+          type: "integer"
+          format: "int64"
+        estimatedAhead:
+          type: "integer"
+          format: "int64"
+        recommendedPollSeconds:
+          type: "integer"
+          format: "int32"
+        grantId:
+          type: "string"
+          format: "uuid"
+        grantExpiresAt:
+          type: "string"
+          format: "date-time"
+        boundPerformanceId:
+          type: "string"
+          format: "uuid"
+        boundLaneId:
+          type: "integer"
+          format: "int32"
+        bindingGeneration:
+          type: "integer"
+          format: "int64"
+        bindingStatus:
+          type: "string"
+        signedBindingEvidence:
+          type: "string"
+    GetMyQueueStatusResponse:
+      type: "object"
+      properties:
+        entryId:
+          type: "string"
+          format: "uuid"
+        campaignId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        assignedRank:
+          type: "integer"
+          format: "int64"
+        estimatedAhead:
+          type: "integer"
+          format: "int64"
+        recommendedPollSeconds:
+          type: "integer"
+          format: "int32"
+        grantId:
+          type: "string"
+          format: "uuid"
+        grantExpiresAt:
+          type: "string"
+          format: "date-time"
+        boundPerformanceId:
+          type: "string"
+          format: "uuid"
+        boundLaneId:
+          type: "integer"
+          format: "int32"
+        bindingGeneration:
+          type: "integer"
+          format: "int64"
+        bindingStatus:
+          type: "string"
+        signedBindingEvidence:
+          type: "string"
+    GetPublicSnapshotResponse:
+      type: "object"
+      properties:
+        campaignId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        cohortFrozen:
+          type: "boolean"
+        waitingCount:
+          type: "integer"
+          format: "int64"
+        activeGrantsCount:
+          type: "integer"
+          format: "int64"
+        servedPosition:
+          type: "integer"
+          format: "int64"
+        salesStartsAt:
+          type: "string"
+          format: "date-time"
+        salesEndsAt:
+          type: "string"
+          format: "date-time"
+    JoinQueueResponse:
+      type: "object"
+      properties:
+        entryId:
+          type: "string"
+          format: "uuid"
+        campaignId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        prequeueMember:
+          type: "boolean"
+        assignedRank:
+          type: "integer"
+          format: "int64"
+        existingEntry:
+          type: "boolean"
+        joinedAt:
+          type: "string"
+          format: "date-time"
+    OpenWaitingRoomRequest:
+      type: "object"
+      properties:
+        campaignId:
+          type: "string"
+          format: "uuid"
+        queueOrderPolicy:
+          type: "string"
+        prequeueOpensAt:
+          type: "string"
+          format: "date-time"
+        salesStartsAt:
+          type: "string"
+          format: "date-time"
+        salesEndsAt:
+          type: "string"
+          format: "date-time"
+        permitTtlSeconds:
+          type: "integer"
+          format: "int32"
+      required:
+        - "campaignId"
+        - "queueOrderPolicy"
+        - "salesStartsAt"
+        - "salesEndsAt"
+    OpenWaitingRoomResponse:
+      type: "object"
+      properties:
+        campaignId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        queueOrderPolicy:
+          type: "string"
+    PublicRoomSnapshotView:
+      type: "object"
+      properties:
+        campaignId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        cohortFrozen:
+          type: "boolean"
+        waitingCount:
+          type: "integer"
+          format: "int64"
+        activeGrantsCount:
+          type: "integer"
+          format: "int64"
+        servedPosition:
+          type: "integer"
+          format: "int64"
+        salesStartsAt:
+          type: "string"
+          format: "date-time"
+        salesEndsAt:
+          type: "string"
+          format: "date-time"

@@ -1,22 +1,24 @@
 # Internal gRPC Contracts (`contracts/grpc/proto/`)
 
-Authoritative synchronous internal RPC contracts per `final/01-architecture-communication.md` and `final/04-contracts-persistence-code.md`.
+All internal synchronous service-to-service RPCs are compiled directly from the 8 canonical `.proto` definitions under `contracts/grpc/proto/*/v1/*.proto` using `io.github.ascopes:protobuf-maven-plugin:5.1.13` (`com.google.protobuf:protoc:4.29.3`, `io.grpc:protoc-gen-grpc-java:1.70.0`).
 
-## Service Matrix & Caller Allowlist
+## Non-Negotiable Transport & Security Rules (`ADR-009` / `O-10`)
 
-| Proto Package & Service | Owner | Allowed Callers | Purpose |
+- **Zero untyped `com.google.protobuf.Struct`:** Enforced across all 11 services via ArchUnit (`ArchitectureChecks#inspectUntypedProtobufStruct`, verified by negative `RuleFixtureTest`).
+- **Configurable bind host:** Every server binds `GRPC_BIND_ADDRESS` (default `127.0.0.1` locally; `0.0.0.0` inside private VPC/ECS subnets).
+- **Caller authentication:** Every gRPC server validates `X-Internal-Auth` metadata (`GRPC_INTERNAL_AUTH_TOKEN`) via a `ServerInterceptor` (fail-closed `UNAUTHENTICATED` on missing/mismatched token; AWS VPC ECS adds mTLS/SG isolation).
+- **Strict unary deadlines:** All internal clients enforce `<= 2s` unary deadlines (`withDeadlineAfter(2, TimeUnit.SECONDS)`).
+- **No raw QR credential exposure:** `ticketing.v1.TicketingInternalService` intentionally exposes **only** paginated `ExportEntitlementSnapshot` (never live ES256 QR JWS payloads).
+
+## Service Matrix & Verified Contract Tests
+
+| Service | Proto File | Default Port | Generated Stub Contract Test |
 |---|---|---|---|
-| `ticketing.identity.v1.IdentityInternalService` | `identity-service` | `sales-campaign-service`, `admission-service`, `read-projection-service` | Eligibility inquiry, group validation, `<= 15s` authorization lease issuance, snapshot export |
-| `ticketing.catalog.v1.CatalogInternalService` | `event-catalog-service` | `sales-campaign-service`, `read-projection-service`, `booking-service` | Reference & version validation, performance policy inquiry, snapshot export |
-| `ticketing.campaign.v1.CampaignInternalService` | `sales-campaign-service` | `admission-service`, `inventory-reservation-service`, `read-projection-service` | Effective campaign & offer inquiry/backfill, snapshot export |
-| `ticketing.admission.v1.AdmissionInternalService` | `admission-service` | `inventory-reservation-service`, `read-projection-service` | Exceptional grant/binding verification, admission snapshot export |
-| `ticketing.inventory.v1.InventoryInternalService` | `inventory-reservation-service` | `booking-service`, `event-catalog-service`, `read-projection-service` | Reservation status inquiry, sealed performance reservation enumeration, snapshot export |
-| `ticketing.booking.v1.BookingInternalService` | `booking-service` | `read-projection-service`, `event-catalog-service` | Commercial booking summary inquiry, snapshot export |
-| `ticketing.payment.v1.PaymentInternalService` | `payment-integration-service` | `booking-service`, `event-catalog-service` | Payment session evidence and performance payment gate inquiry |
-| `ticketing.ticketing.v1.TicketingInternalService` | `ticketing-service` | `booking-service`, `read-projection-service` | Entitlement & usability status inquiry, snapshot export |
-
-## Non-Negotiable Transport Rules
-- No synchronous internal gRPC call on the flash-sale Redis Lua reservation hot path.
-- No business state mutation over gRPC as a substitute for durable SQS FIFO workflow commands.
-- Generated Protobuf stubs remain strictly inside each service's `infrastructure/` and `presentation/grpc/` adapters — never in `domain/` or `application/`.
-- All internal gRPC calls enforce explicit deadlines (`<= 2s` unary, bounded pagination for exports) and mTLS + per-method caller identity authorization.
+| `inventory-reservation-service` | `inventory/v1/inventory_internal.proto` | `9181` | `InventoryGrpcContractTest` |
+| `identity-service` | `identity/v1/identity_internal.proto` | `9182` | `IdentityGrpcContractTest` |
+| `event-catalog-service` | `catalog/v1/catalog_internal.proto` | `9183` | `CatalogGrpcContractTest` |
+| `sales-campaign-service` | `campaign/v1/campaign_internal.proto` | `9184` | `CampaignGrpcContractTest` |
+| `payment-integration-service` | `payment/v1/payment_internal.proto` | `9185` | `PaymentGrpcContractTest` |
+| `admission-service` | `admission/v1/admission_internal.proto` | `9186` | `AdmissionGrpcContractTest` |
+| `booking-service` | `booking/v1/booking_internal.proto` | `9187` | `BookingGrpcContractTest` |
+| `ticketing-service` | `ticketing/v1/ticketing_internal.proto` | `9188` | `TicketingGrpcContractTest` |

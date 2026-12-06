@@ -13,8 +13,18 @@ if ($Service) {
     $paths = @($Service)
 }
 
-# Verify byte-for-byte parity between canonical contracts/grpc/proto/* and every service's src/main/protobuf/*
+# Verify OpenAPI route parity, canonical JSON envelope schema, and Protobuf parity
 if ($Gate -in @('All', 'V03', 'V04', 'V09')) {
+    $contractVerifier = Join-Path $PSScriptRoot 'verify-contracts.ps1'
+    if (Test-Path -LiteralPath $contractVerifier -PathType Leaf) {
+        foreach ($path in $paths) {
+            $global:LASTEXITCODE = 0
+            & $contractVerifier -Service $path
+            if ($LASTEXITCODE -ne 0) {
+                throw "Contract verification failed for $path with exit code $LASTEXITCODE."
+            }
+        }
+    }
     $canonicalRoot = Join-Path $repository 'contracts/grpc/proto'
     foreach ($path in $paths) {
         $svcProtoRoot = Join-Path $repository "$path/src/main/protobuf"

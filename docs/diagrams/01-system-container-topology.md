@@ -24,7 +24,7 @@ flowchart TD
     RADM["Admission Redis (noeviction, Rebuildable from admission_db)"]
     RPRJ["Projection Redis (allkeys-lru + SSE PubSub)"]
     SQS["SQS FIFO Queues (inventory-persistence.fifo: NO auto-DLQ)"]
-    DDB["DynamoDB (inventory_ledger, lane_meta, poison_staging, outbox)"]
+    DDB["DynamoDB (6 tables: journal_batches, lane_control, reservations, outbox, poison_staging, escrow_transfers)"]
     KAFKA["Kafka + Debezium Connect (Integration Events)"]
     MONGO["MongoDB Replica Set (Materialized Read Models)"]
     EXT["External Payment Providers (e.g. Stripe API — Env-Gated)"]

@@ -1,46 +1,677 @@
-openapi: 3.1.0
+openapi: "3.1.0"
 info:
-  title: Ticketing Platform — Payment Integration Service API
-  version: 1.0.0
-  description: >
-    Provider-agnostic Payment Integration bounded context API (ADR-001, LLD-004, LLD-005,
-    INV-008/012/013/016). Exposes provider-neutral payment session status, capability-aware
-    provider discovery, booking initiation-gate closure with tombstones, provider-parameterized
-    webhook ingress, and quarantine resolution visibility. Zero provider-specific assumptions
-    leak into public contracts or booking workflows.
+  title: "Payment Integration Service API"
+  version: "1.1.0"
+  description: "Provider-neutral payment sessions, two-step manual confirmation, raw-byte Stripe webhooks, safe-release authorization, idempotent refunds, and quarantine resolution."
 servers:
-  - url: /api/v1
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8085"
+    description: "Direct payment-integration-service local listener"
 paths:
-  /payment-providers:
+  "/api/v1/admin/payment-resolutions":
     get:
-      operationId: listPaymentProviders
-      summary: List configured payment providers and their declared capabilities
+      operationId: "listQuarantinedPayments"
+      summary: "GET /api/v1/admin/payment-resolutions"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Configured payment provider capabilities }
-  /payment-sessions/by-booking/{bookingId}:
-    get:
-      operationId: getPaymentSessionByBooking
-      summary: Get provider-neutral payment session, attempts, and safe-release status for a booking
-      responses:
-        '200': { description: Payment session detail }
-        '404': { description: Payment session not found }
-  /internal/payment-sessions/{bookingId}/close-initiation-gate:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/bookings/{bookingId}/payment-attempts":
     post:
-      operationId: closeInitiationGate
-      summary: Idempotently close payment initiation gate for a booking (creates tombstone if absent)
+      operationId: "initiateAttempt"
+      summary: "POST /api/v1/bookings/{bookingId}/payment-attempts"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Initiation gate closed and safe-release status evaluated }
-  /webhooks/payments/{providerCode}:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitiateAttemptResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/reconcile":
     post:
-      operationId: receiveProviderWebhook
-      summary: Provider-parameterized webhook ingress routed to isolated anti-corruption adapter
+      operationId: "reconcileAttempt"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/reconcile"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '202': { description: Verified webhook accepted for idempotent processing }
-        '400': { description: Invalid signature or malformed provider payload }
-        '501': { description: Provider adapter is not enabled or configured }
-  /admin/payment-resolutions:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReconcileAttemptResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/refunds":
+    post:
+      operationId: "requestRefund"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/refunds"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RequestRefundRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestRefundResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/release-authorization":
+    post:
+      operationId: "authorizeSafeRelease"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/release-authorization"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthorizeSafeReleaseResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/payment-sessions":
+    post:
+      operationId: "prepareSession"
+      summary: "POST /api/v1/internal/payment-sessions"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PrepareSessionRequest"
+      responses:
+        "201":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrepareSessionResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/payment-sessions/{bookingId}/close-initiation-gate":
+    post:
+      operationId: "closeInitiationGate"
+      summary: "POST /api/v1/internal/payment-sessions/{bookingId}/close-initiation-gate"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/payment-providers":
     get:
-      operationId: listQuarantinedPayments
-      summary: List quarantined payment sessions requiring organizer/ops reconciliation (ORGANIZER_ADMIN)
+      operationId: "listPaymentProviders"
+      summary: "GET /api/v1/payment-providers"
       responses:
-        '200': { description: Quarantined payment resolutions list }
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/payment-sessions/by-booking/{bookingId}":
+    get:
+      operationId: "getPaymentSessionByBooking"
+      summary: "GET /api/v1/payment-sessions/by-booking/{bookingId}"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                type: "object"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/webhooks/payments/{providerCode}":
+    post:
+      operationId: "receiveProviderWebhook"
+      summary: "POST /api/v1/webhooks/payments/{providerCode}"
+      parameters:
+        - name: "providerCode"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "202":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReceiveProviderWebhookResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    AuthorizeSafeReleaseRequest:
+      type: "object"
+      properties:
+        reason:
+          type: "string"
+    AuthorizeSafeReleaseResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        authorized:
+          type: "boolean"
+        releaseAuthorizationId:
+          type: "string"
+          format: "uuid"
+        denialReason:
+          type: "string"
+        evaluatedAt:
+          type: "string"
+          format: "date-time"
+    CloseInitiationGateRequest:
+      type: "object"
+      properties:
+        reason:
+          type: "string"
+    CloseInitiationGateResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        sessionExisted:
+          type: "boolean"
+        safeForUnpaidRelease:
+          type: "boolean"
+        closedReason:
+          type: "string"
+        closedAt:
+          type: "string"
+          format: "date-time"
+    GetPaymentSessionByBookingResponse:
+      type: "object"
+      properties:
+        session:
+          type: "object"
+    InitiateAttemptRequest:
+      type: "object"
+      properties:
+        preferredProviderCode:
+          type: "string"
+        idempotencyKey:
+          type: "string"
+        returnUrl:
+          type: "string"
+        paymentMethodId:
+          type: "string"
+        confirmImmediately:
+          type: "boolean"
+    InitiateAttemptResponse:
+      type: "object"
+      properties:
+        paymentSessionId:
+          type: "string"
+          format: "uuid"
+        attemptId:
+          type: "string"
+          format: "uuid"
+        providerCode:
+          type: "string"
+        providerReference:
+          type: "string"
+        attemptStatus:
+          type: "string"
+        collectionStatus:
+          type: "string"
+        quarantined:
+          type: "boolean"
+        redirectUrl:
+          type: "string"
+        clientSecret:
+          type: "string"
+    ListPaymentProvidersResponse:
+      type: "object"
+      properties:
+        providers:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/PaymentProviderView"
+    ListQuarantinedPaymentsResponse:
+      type: "object"
+      properties:
+        resolutions:
+          type: "array"
+          items:
+            type: "object"
+    PaymentProviderView:
+      type: "object"
+      properties:
+        providerCode:
+          type: "string"
+        displayName:
+          type: "string"
+        enabled:
+          type: "boolean"
+        supportedCurrencies:
+          type: "array"
+          items:
+            type: "string"
+        supportsIdempotentCreate:
+          type: "boolean"
+        supportsExplicitCancel:
+          type: "boolean"
+        supportsPartialRefund:
+          type: "boolean"
+        supportsSynchronousStatusQuery:
+          type: "boolean"
+        supportsSignedWebhooks:
+          type: "boolean"
+    PrepareSessionRequest:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        amountMinorUnits:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+      required:
+        - "bookingId"
+        - "performanceId"
+        - "customerId"
+        - "currency"
+    PrepareSessionResponse:
+      type: "object"
+      properties:
+        paymentSessionId:
+          type: "string"
+          format: "uuid"
+        bookingId:
+          type: "string"
+          format: "uuid"
+        initiationGateStatus:
+          type: "string"
+        collectionStatus:
+          type: "string"
+        alreadyExisted:
+          type: "boolean"
+        createdAt:
+          type: "string"
+          format: "date-time"
+    ReceiveProviderWebhookResponse:
+      type: "object"
+      properties:
+        providerCode:
+          type: "string"
+        providerEventId:
+          type: "string"
+        duplicate:
+          type: "boolean"
+        quarantined:
+          type: "boolean"
+    ReconcileAttemptRequest:
+      type: "object"
+      properties:
+        attemptId:
+          type: "string"
+          format: "uuid"
+        attemptCancel:
+          type: "boolean"
+    ReconcileAttemptResponse:
+      type: "object"
+      properties:
+        paymentSessionId:
+          type: "string"
+          format: "uuid"
+        attemptId:
+          type: "string"
+          format: "uuid"
+        providerCode:
+          type: "string"
+        attemptStatus:
+          type: "string"
+        collectionStatus:
+          type: "string"
+        safeForUnpaidRelease:
+          type: "boolean"
+        quarantined:
+          type: "boolean"
+    RequestRefundRequest:
+      type: "object"
+      properties:
+        amountMinorUnits:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        idempotencyKey:
+          type: "string"
+        reason:
+          type: "string"
+      required:
+        - "currency"
+    RequestRefundResponse:
+      type: "object"
+      properties:
+        refundId:
+          type: "string"
+          format: "uuid"
+        bookingId:
+          type: "string"
+          format: "uuid"
+        providerCode:
+          type: "string"
+        amountMinorUnits:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        status:
+          type: "string"
+        providerRefundReference:
+          type: "string"
+        idempotentReplay:
+          type: "boolean"
+        updatedAt:
+          type: "string"
+          format: "date-time"

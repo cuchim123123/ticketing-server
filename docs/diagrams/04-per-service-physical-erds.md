@@ -13,7 +13,7 @@ erDiagram
     catalog_venues ||--o{ catalog_performances : schedules_non_overlapping
     catalog_events ||--o{ catalog_performances : owns
     catalog_performances ||--o{ catalog_ticket_categories : defines
-    catalog_performances ||--o{ catalog_cancellation_barriers : awaits_5_acks
+    catalog_performances ||--o{ cancellation_barriers : awaits_5_acks
 
     campaign_sales_campaigns ||--o{ campaign_offers : configures
     campaign_sales_campaigns ||--o{ campaign_activation_barriers : awaits_acks
@@ -41,12 +41,14 @@ Every relational service participating in async workflows maintains service-loca
 
 ## 2. Inventory & Reservation Store (`inventory-reservation-service`)
 
-- **Redis Cluster (Hash-tagged `{perf:P:lane:L}`):** Lane stock counters (`C`, `G`, `D[campaign]`, `H`, `S`, `X`, `T`), lane `epoch`, `state`, customer unresolved guard, idempotency map, and pending SQS handoff prefix state manipulated atomically by 11 bundled Lua scripts.
-- **DynamoDB Authoritative Durability:**
-  - `inventory_ledger` (`PK=lane_pk`, `SK=seq_sk`): Ordered immutable mutation journal & checkpointed reservation state.
-  - `inventory_lane_meta` (`PK=lane_pk`): Authoritative lane `epoch`, `status` (`ACTIVE|FENCING|SEALING|REBUILDING|VERIFYING|QUARANTINED`), and sealed sequence boundary.
-  - `inventory_poison_staging` (`PK=lane_pk`, `SK=poison_sk`): Durable ADR-01 staging for unprocessable FIFO batches (replaces automatic SQS DLQ).
-  - `inventory_outbox` (`PK=event_id`): Atomic post-ledger integration event publication.
+- **Redis Cluster (Hash-tagged `{perf:P:lane:L}`):** Lane stock counters (`C`, `G`, `D[campaign]`, `H`, `S`, `X`, `T`), lane `epoch`, `state`, `owner`, offer policies, customer unresolved guard, idempotency map, and transactional outbox manipulated atomically by **14 bundled Lua scripts** executed via preloaded `EVALSHA`.
+- **DynamoDB Authoritative Durability (6 tables):**
+  - `inventory_journal_batches` (`PK=lane_key`, `SK=epoch_seq`): Ordered immutable mutation batch journal (`TransactWriteItems`).
+  - `inventory_lane_control` (`PK=lane_key`): Authoritative CAS lane lease (`owner_instance_id`, `owner_endpoint`, `epoch`, `state`, `version`, `lease_not_after`), checkpoints (`CP#...`), and certified snapshots (`SNAPSHOT#...`).
+  - `inventory_reservations` (`PK=reservation_id`, GSI `performance-index` on `performance_id`): Durable reservation & operation idempotency records (`HELD`/`COMMITTED`/`RELEASED`/`REFUNDED`).
+  - `inventory_outbox` (`PK=event_id`, GSI `status-created-index` on `status`/`created_at`): Deterministic post-journal integration outbox events.
+  - `inventory_poison_staging` (`PK=lane_key`, `SK=poison_id`): Durable `ADR-002` staging for malformed envelopes, gaps, hash mismatches, and conflicting duplicates (no automatic SQS DLQ).
+  - `inventory_escrow_transfers` (`PK=transfer_id`): Cross-lane escrow transfer coordinator records (`REQUESTED -> SOURCE_DEBITED -> IN_TRANSIT -> DESTINATION_CREDITED -> COMPLETED`).
 
 ## 3. Read Projection Store (`read-projection-service`)
 

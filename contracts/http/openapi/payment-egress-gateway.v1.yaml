@@ -1,0 +1,129 @@
+openapi: "3.1.0"
+info:
+  title: "Payment Egress Gateway Internal API"
+  version: "1.1.0"
+  description: "Authenticated, DNS-pinned, CIDR-filtered HTTPS-443 egress proxy isolating payment provider traffic with full allow/deny audit logging."
+servers:
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8090"
+    description: "Direct payment-egress-gateway local listener"
+paths:
+  "/api/v1/internal/egress/forward":
+    post:
+      operationId: "forwardEgress"
+      summary: "POST /api/v1/internal/egress/forward"
+      security:
+        - egressInternalToken: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ForwardEgressRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForwardEgressResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+    egressInternalToken:
+      type: "apiKey"
+      in: "header"
+      name: "X-Egress-Internal-Token"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    ForwardEgressRequest:
+      type: "object"
+      properties:
+        providerCode:
+          type: "string"
+        method:
+          type: "string"
+        targetUrl:
+          type: "string"
+        headers:
+          type: "object"
+          additionalProperties:
+            type: "string"
+        body:
+          type: "string"
+        timeoutMs:
+          type: "integer"
+          format: "int32"
+      required:
+        - "providerCode"
+        - "method"
+        - "targetUrl"
+    ForwardEgressResponse:
+      type: "object"
+      properties:
+        statusCode:
+          type: "integer"
+          format: "int32"
+        headers:
+          type: "object"
+          additionalProperties:
+            type: "string"
+        body:
+          type: "string"
+    OutboundProviderResponse:
+      type: "object"
+      properties:
+        statusCode:
+          type: "integer"
+          format: "int32"
+        headers:
+          type: "object"
+          additionalProperties:
+            type: "string"
+        body:
+          type: "string"

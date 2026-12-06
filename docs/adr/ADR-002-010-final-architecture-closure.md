@@ -7,10 +7,10 @@
 ## Decisions Recorded
 
 1. **ADR-002 — Ordered Durable Handoff & Sealed-Epoch Recovery (`O-01`/`O-02`, `AR-001`):**
-   - Redis Cluster + Lua remains the live allocation authority; SQS FIFO (`inventory.persistence.fifo`, stable `MessageGroupId = performanceId:laneId` across epochs) is the durable ordered handoff before `201 HELD`; DynamoDB is the asynchronous journal/state store and low-frequency lane-epoch control plane; Kafka is asynchronous.
+   - Redis Cluster + Lua remains the live allocation authority; SQS FIFO (`inventory-persistence.fifo`, stable `MessageGroupId = performanceId:laneId` across epochs) is the durable ordered handoff before `201 HELD`; DynamoDB is the asynchronous journal/state store and low-frequency lane-epoch control plane; Kafka is asynchronous.
    - Logical acceptance timestamp `t` and fixed `checkoutDeadline = t + D` are frozen inside the atomic Lua decision (`t < min(E, L, permitExp, authExp, leaseNotAfter)` and `t + D <= K`).
    - One ordered publisher per logical lane freezes immutable `MUTATION_BATCH` envelopes and sends a single `SendMessage` per batch, requiring positive ACK before sending batch `n+1`.
-   - Controlled failover transitions `ACTIVE -> FENCING -> SEALING -> REBUILDING -> VERIFYING -> ACTIVE(newEpoch)` (or `QUARANTINED`), enqueuing `SEAL(lane, oldEpoch, sealId)` to the same FIFO group after conservative old-lease expiry, certifying contiguous prefix coverage, and rebuilding shadow state from certified DynamoDB checkpoint + journal. No automatic Redis replica promotion (`cluster-replica-no-failover yes`); no automatic DLQ removal on `inventory.persistence.fifo`.
+   - Controlled failover transitions `ACTIVE -> FENCING -> SEALING -> REBUILDING -> VERIFYING -> ACTIVE(newEpoch)` (or `QUARANTINED`), enqueuing `SEAL(lane, oldEpoch, sealId)` to the same FIFO group after conservative old-lease expiry, certifying contiguous prefix coverage, and rebuilding shadow state from certified DynamoDB checkpoint + journal. No automatic Redis replica promotion (`cluster-replica-no-failover yes`); no automatic DLQ removal on `inventory-persistence.fifo`.
 
 2. **ADR-003 — Escrow Stock & Quota Sharding and Cross-Lane Transfers (`O-03`, `AR-002`):**
    - Stable lane assignment `hash(performanceId, customerId) % laneCount`; co-located `{performance:lane}` hash tag for stock rights (`G`, `D_offer`), offer quota caps, per-customer limits, unresolved guard, and permit binding.
@@ -35,7 +35,7 @@
    - Catalog owns performance cancellation barriers (`CANCELLING -> CANCELLED`) and sealed reservation enumeration to Booking.
 
 8. **ADR-009 — Contracts, Code Consistency & Unit of Work (`O-10`, `AR-009`, `AR-011`):**
-   - Public REST/SSE via Spring Cloud Gateway; narrow synchronous internal RPC via gRPC/Protobuf; targeted durable commands/replies via SQS FIFO; committed integration events via Kafka + Debezium explicit outbox.
+   - Public REST/SSE via dedicated edge `api-gateway` (streaming bounded body reads, canonical URI routing, lock-free rate limiting, per-class upstream bulkheads, non-blocking Servlet AsyncContext SSE with bounded executor; Spring Cloud Gateway/WebFlux remains an optional future reactive scaling path); narrow synchronous internal RPC via compiled Protobuf gRPC (`contracts/grpc/proto/*`, zero `Struct`); targeted durable commands/replies via SQS FIFO; committed integration events via Kafka + PostgreSQL 17 filtered Debezium outbox (`WHERE (destination_type = 'KAFKA') WITH (publish = 'insert')`).
    - Pure domain and application layers; service-local `TransactionRunner` port + `SpringTransactionRunner` (`TransactionTemplate`) for atomic local transactions (aggregate + inbox + outbox + idempotency; zero remote calls inside DB transactions); dedicated `*ReadPort`/`*ReadDao` for queries.
 
 9. **ADR-010 — Versioned Read Projection, S3 Privacy Barriers & Production Topology (`O-11`/`O-12`, `AR-007`, `AR-015`):**

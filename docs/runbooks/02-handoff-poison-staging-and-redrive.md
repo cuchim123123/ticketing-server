@@ -1,25 +1,32 @@
-# Runbook 02 — Handoff Poison Staging & Controlled Redrive (ADR-01)
+# Runbook 02 — Handoff Poison Staging & Controlled Redrive (`ADR-002`)
 
 ## Trigger Conditions
 
-- `InventoryPoisonStagingNonZero` alert firing
-- `InventoryPendingHandoffAgeHigh` alert (> 30s) accompanied by sequence gaps in `inventory-persistence-worker`
+- `InventoryPoisonStagingNonZero` (`ticketing_inventory_poison_staging_records > 0`)
+- `InventoryPendingHandoffAgeHigh` (`ticketing_inventory_pending_handoff_oldest_seconds > 30`) with `ticketing_inventory_sequence_gap_count > 0`
 
 ## Architectural Context
 
-Per `ADR-01`, `inventory-persistence.fifo` has **no automatic SQS Dead-Letter Queue (`redrive_policy`)**. Removing a failing message automatically via SQS DLQ would allow subsequent messages in the same `MessageGroupId` to skip ahead and silently corrupt prefix ordering. Instead, unprocessable batches are written durably to DynamoDB `inventory_poison_staging`, and the affected lane halts contiguous checkpoint advancement.
+`inventory-persistence.fifo` has **no automatic SQS Dead-Letter Queue (`redrive_policy`)**. Auto-DLQ removal would let later messages in the same `MessageGroupId = performanceId:laneId` skip ahead and corrupt contiguous prefix ordering. Unprocessable envelopes, hash mismatches, gaps, and conflicting duplicates are staged durably with full raw payload + broker metadata in DynamoDB `inventory_poison_staging`, and the lane is transitioned to `QUARANTINED` before message deletion.
 
 ## Procedure
 
-1. **Inspect Staged Record:**
-   - Query `inventory_poison_staging` by `lane_pk = performanceId:laneId`.
-   - Capture `epoch`, `seq`, `batchId`, payload checksum, failure classification (deserialization error vs transient DynamoDB throttling vs schema mismatch), and receive timestamp.
-2. **Fence Affected Lane if Gap Exceeds SLA:**
-   - Do not wait past 10% of SQS 14-day retention horizon. If the failure is non-transient (code bug or schema drift), fence the lane (`FENCING`) to isolate unaffected lanes and campaigns.
+1. **Inspect Staged Poison Records (`inventory_poison_staging`):**
+   ```bash
+   aws dynamodb query --table-name inventory_poison_staging \
+     --key-condition-expression "lane_key = :lk" \
+     --expression-attribute-values '{":lk":{"S":"<performanceId>:<laneId>"}}' --consistent-read
+   ```
+   Capture `poison_id`, `epoch`, `reason`, `from_seq`, `to_seq`, `expected_seq`, `message_id`, and `raw_payload`.
+2. **Compare Against Committed Journal (`inventory_journal_batches` & `inventory_lane_control`):**
+   ```bash
+   aws dynamodb get-item --table-name inventory_lane_control \
+     --key '{"lane_key":{"S":"CP#<performanceId>:<laneId>#<epoch>"}}' --consistent-read
+   aws dynamodb query --table-name inventory_journal_batches \
+     --key-condition-expression "lane_key = :lk AND begins_with(epoch_seq, :pref)" \
+     --expression-attribute-values '{":lk":{"S":"<performanceId>:<laneId>"},":pref":{"S":"e0000000001#"}}' --consistent-read
+   ```
 3. **Remediate Root Cause:**
-   - Deploy hotfix to `inventory-persistence-worker` or repair DynamoDB capacity/IAM fault.
-   - **Never** manually delete a `inventory_poison_staging` item without confirming whether its logical reservation mutation was already committed or rolled back in `inventory_ledger`.
-4. **Authorized Redrive & Verification:**
-   - Execute audited redrive command re-applying the exact immutable batch payload in sequence order against `inventory_ledger` (idempotent on `batchId` / `seq`).
-   - Confirm contiguous checkpoint advances past `seq`, `inventory_poison_staging` clears for that `lane_pk`, and `InventoryPendingHandoffAgeHigh` returns to baseline (`< 2s`).
-   - If the lane was fenced, complete [Runbook 01](01-inventory-lane-fencing-and-seal-rebuild.md) `SEAL` rebuild before reopening.
+   Deploy any required deserialization/schema hotfix or resolve DynamoDB throttling. **Never** delete a poison item without confirming whether its mutation sequence is already committed in `inventory_journal_batches`.
+4. **Controlled Redrive & Recovery:**
+   Re-submit the verified immutable batch payload in sequence order to `inventory-persistence.fifo` (`MessageGroupId = <performanceId>:<laneId>`), verify checkpoint advancement past `to_seq`, clear the resolved `inventory_poison_staging` entry, and run [Runbook 01](01-inventory-lane-fencing-and-seal-rebuild.md) to exit `QUARANTINED` via `SEAL` rebuild.

@@ -1,58 +1,890 @@
-openapi: 3.1.0
+openapi: "3.1.0"
 info:
-  title: Ticketing Booking & Checkout Saga Service API
-  version: 1.0.0
-  description: Authoritative Booking lifecycle, frozen commercial terms, checkout, unpaid withdrawal, cancellation, and refund orchestration.
+  title: "Booking Saga Service API"
+  version: "1.1.0"
+  description: "Booking lifecycle materialization, frozen commercial lines, checkout initiation, unpaid withdrawal, paid cancellation, and organizer cancellation coordination."
+servers:
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8087"
+    description: "Direct booking-service local listener"
 paths:
-  /api/v1/bookings:
+  "/api/v1/bookings":
     get:
-      summary: List authenticated customer bookings
+      operationId: "listCustomerBookings"
+      summary: "GET /api/v1/bookings"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Customer booking summaries }
-  /api/v1/bookings/{bookingId}:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListCustomerBookingsResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/bookings/{bookingId}":
     get:
-      summary: Get booking detail, frozen terms, cancellation intent, and timeline
+      operationId: "getBookingDetail"
+      summary: "GET /api/v1/bookings/{bookingId}"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Booking detail }
-        '403': { description: Forbidden }
-        '404': { description: Not found }
-  /api/v1/bookings/{bookingId}/checkout:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetBookingDetailResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/bookings/{bookingId}/cancel":
     post:
-      summary: Start checkout for a prepared booking before checkout deadline
+      operationId: "requestPaidCancellation"
+      summary: "POST /api/v1/bookings/{bookingId}/cancel"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Checkout opened }
-  /api/v1/bookings/{bookingId}/withdraw:
+        "202":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestPaidCancellationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/bookings/{bookingId}/checkout":
     post:
-      summary: Withdraw an unpaid booking and request payment gate closure before safe release
+      operationId: "startCheckout"
+      summary: "POST /api/v1/bookings/{bookingId}/checkout"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '202': { description: Withdrawal intent recorded; awaiting ReleaseAuthorization }
-  /api/v1/bookings/{bookingId}/cancel:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StartCheckoutResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/bookings/{bookingId}/withdraw":
     post:
-      summary: Request ordinary cancellation of a confirmed booking before cancellation deadline
+      operationId: "withdrawUnpaidBooking"
+      summary: "POST /api/v1/bookings/{bookingId}/withdraw"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '202': { description: BlockBookingEntitlement dispatched to Ticketing }
-  /api/v1/internal/bookings/materialize:
+        "202":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WithdrawUnpaidBookingResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/materialize":
     post:
-      summary: Internal inbox-deduplicated booking materialization from ReservationHeld
+      operationId: "materializeBooking"
+      summary: "POST /api/v1/internal/bookings/materialize"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaterializeBookingRequest"
       responses:
-        '201': { description: Booking materialized }
-  /api/v1/internal/bookings/{bookingId}/payment-outcome:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MaterializeBookingResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/organizer-cancellation":
     post:
-      summary: Internal authoritative payment outcome handler (COLLECTED, RELEASE_AUTHORIZED, QUARANTINED)
+      operationId: "handleOrganizerCancellation"
+      summary: "POST /api/v1/internal/bookings/organizer-cancellation"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HandleOrganizerCancellationRequest"
       responses:
-        '200': { description: Outcome applied }
-  /api/v1/internal/bookings/{bookingId}/entitlement-result:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HandleOrganizerCancellationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/entitlement-result":
     post:
-      summary: Internal Ticketing entitlement result handler (AVAILABLE, BLOCKED, UNAVAILABLE_AT_CHECKIN_CLOSE)
+      operationId: "handleEntitlementResult"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/entitlement-result"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HandleEntitlementResultRequest"
       responses:
-        '200': { description: Entitlement result applied }
-  /api/v1/internal/bookings/organizer-cancellation:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HandleEntitlementResultResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/payment-outcome":
     post:
-      summary: Internal organizer performance cancellation bulk handler (CV-15)
+      operationId: "applyPaymentOutcome"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/payment-outcome"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyPaymentOutcomeRequest"
       responses:
-        '200': { description: Affected bookings updated }
-  /api/v1/internal/bookings/{bookingId}/refund-settled:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplyPaymentOutcomeResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/bookings/{bookingId}/refund-settled":
     post:
-      summary: Internal refund settlement confirmation handler
+      operationId: "handleRefundSettled"
+      summary: "POST /api/v1/internal/bookings/{bookingId}/refund-settled"
+      parameters:
+        - name: "bookingId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HandleRefundSettledRequest"
       responses:
-        '200': { description: Refund settled }
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HandleRefundSettledResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    ApplyPaymentOutcomeRequest:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        outcomeType:
+          type: "string"
+        releaseAuthorizationId:
+          type: "string"
+          format: "uuid"
+        detail:
+          type: "string"
+      required:
+        - "outcomeType"
+    ApplyPaymentOutcomeResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        paymentStatus:
+          type: "string"
+        fulfillmentStatus:
+          type: "string"
+        duplicateDelivery:
+          type: "boolean"
+        honoredPriorWithdrawalIntent:
+          type: "boolean"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    BookingDetailView:
+      type: "object"
+      properties:
+        booking:
+          $ref: "#/components/schemas/BookingSummary"
+        cancellationIntentType:
+          type: "string"
+        cancellationIntentRequestedAt:
+          type: "string"
+          format: "date-time"
+        timeline:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/BookingTimelineView"
+    BookingOutboxSummary:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        eventType:
+          type: "string"
+        destinationType:
+          type: "string"
+        topicOrQueue:
+          type: "string"
+        partitionOrGroupKey:
+          type: "string"
+        payloadJson:
+          type: "string"
+        occurredAt:
+          type: "string"
+          format: "date-time"
+    BookingSummary:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        eventId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        campaignId:
+          type: "string"
+          format: "uuid"
+        offerId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        quantity:
+          type: "integer"
+          format: "int32"
+        unitPriceMinor:
+          type: "integer"
+          format: "int64"
+        totalAmountMinor:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        bookingStatus:
+          type: "string"
+        paymentStatus:
+          type: "string"
+        fulfillmentStatus:
+          type: "string"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+        paymentSessionId:
+          type: "string"
+          format: "uuid"
+        releaseAuthorizationId:
+          type: "string"
+          format: "uuid"
+        availableVerifiedAt:
+          type: "string"
+          format: "date-time"
+        createdAt:
+          type: "string"
+          format: "date-time"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    BookingTimelineView:
+      type: "object"
+      properties:
+        id:
+          type: "string"
+          format: "uuid"
+        eventType:
+          type: "string"
+        detail:
+          type: "string"
+        occurredAt:
+          type: "string"
+          format: "date-time"
+    GetBookingDetailResponse:
+      type: "object"
+      properties:
+        detail:
+          $ref: "#/components/schemas/BookingDetailView"
+    HandleEntitlementResultRequest:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        resultType:
+          type: "string"
+        availableVerifiedAt:
+          type: "string"
+          format: "date-time"
+        reason:
+          type: "string"
+      required:
+        - "resultType"
+    HandleEntitlementResultResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        paymentStatus:
+          type: "string"
+        fulfillmentStatus:
+          type: "string"
+        duplicateDelivery:
+          type: "boolean"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    HandleOrganizerCancellationRequest:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        reason:
+          type: "string"
+      required:
+        - "performanceId"
+    HandleOrganizerCancellationResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        affectedBookings:
+          type: "integer"
+          format: "int32"
+        refundFlowsTriggered:
+          type: "integer"
+          format: "int32"
+        unpaidClosuresTriggered:
+          type: "integer"
+          format: "int32"
+        duplicateDelivery:
+          type: "boolean"
+    HandleRefundSettledRequest:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        providerRefundReference:
+          type: "string"
+    HandleRefundSettledResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        paymentStatus:
+          type: "string"
+        duplicateDelivery:
+          type: "boolean"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    ListCustomerBookingsResponse:
+      type: "object"
+      properties:
+        bookings:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/BookingSummary"
+    MaterializeBookingRequest:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+          format: "uuid"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        eventId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        campaignId:
+          type: "string"
+          format: "uuid"
+        offerId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        quantity:
+          type: "integer"
+          format: "int32"
+        unitPriceMinor:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+        cancellationEnabled:
+          type: "boolean"
+        cancellationDeadline:
+          type: "string"
+          format: "date-time"
+        checkInClosesAt:
+          type: "string"
+          format: "date-time"
+      required:
+        - "reservationId"
+        - "customerId"
+        - "eventId"
+        - "performanceId"
+        - "campaignId"
+        - "offerId"
+        - "categoryId"
+        - "currency"
+        - "checkoutDeadline"
+        - "checkInClosesAt"
+    MaterializeBookingResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        paymentStatus:
+          type: "string"
+        totalAmountMinor:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        duplicateDelivery:
+          type: "boolean"
+        createdAt:
+          type: "string"
+          format: "date-time"
+    RequestPaidCancellationRequest:
+      type: "object"
+      properties:
+        reason:
+          type: "string"
+    RequestPaidCancellationResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    StartCheckoutRequest:
+      type: "object"
+      properties:
+        paymentSessionId:
+          type: "string"
+          format: "uuid"
+    StartCheckoutResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        paymentStatus:
+          type: "string"
+        paymentSessionId:
+          type: "string"
+          format: "uuid"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+        totalAmountMinor:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+    WithdrawUnpaidBookingRequest:
+      type: "object"
+      properties:
+        reason:
+          type: "string"
+    WithdrawUnpaidBookingResponse:
+      type: "object"
+      properties:
+        bookingId:
+          type: "string"
+          format: "uuid"
+        bookingStatus:
+          type: "string"
+        recordedIntentType:
+          type: "string"
+        intentRecordedAt:
+          type: "string"
+          format: "date-time"
+        waitingForReleaseAuthorization:
+          type: "boolean"

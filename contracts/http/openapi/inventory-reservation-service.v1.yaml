@@ -1,46 +1,827 @@
-openapi: 3.1.0
+openapi: "3.1.0"
 info:
-  title: Ticketing Platform — Inventory & Reservation Service API
-  version: 1.0.0
-  description: >
-    Authoritative Redis Cluster + Lua + SQS FIFO ordered handoff + DynamoDB async journal
-    service per ADR-01 and ADR-02. Returns 201 HELD ONLY after positive SQS FIFO ACK while
-    lease remains valid; returns 202 PROCESSING on ambiguous handoff without resetting deadlines.
+  title: "Inventory Reservation Service API"
+  version: "1.1.0"
+  description: "Authoritative Redis Cluster Lua atomic reservations, ordered group-commit SQS FIFO handoff, DynamoDB transactional journal, and conservation enforcement."
 servers:
-  - url: /api/v1
+  - url: "http://localhost:8080"
+    description: "API Gateway edge"
+  - url: "http://localhost:8081"
+    description: "Direct inventory-reservation-service local listener"
 paths:
-  /reservations:
-    post:
-      operationId: reserveInventory
-      summary: Atomically reserve one or more ticket categories within assigned escrow lane
-      security: [{ bearerAuth: [] }]
+  "/api/v1/admin/inventory/performances/{performanceId}":
+    get:
+      operationId: "getPerformanceInventory"
+      summary: "GET /api/v1/admin/inventory/performances/{performanceId}"
       parameters:
-        - name: Idempotency-Key
-          in: header
+        - name: "performanceId"
+          in: "path"
           required: true
-          schema: { type: string }
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '201': { description: HELD after durable SQS FIFO ACK }
-        '202': { description: PROCESSING / ambiguous handoff; poll operation status with same key }
-        '409': { description: Stock/cap/limit/guard/idempotency conflict }
-  /reservations/operations/{operationId}:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetPerformanceInventoryResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/inventory/initialize":
+    post:
+      operationId: "initializeInventory"
+      summary: "POST /api/v1/internal/inventory/initialize"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitializeInventoryRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitializeInventoryResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/inventory/reservations/{reservationId}/commit":
+    post:
+      operationId: "commitReservation"
+      summary: "POST /api/v1/internal/inventory/reservations/{reservationId}/commit"
+      parameters:
+        - name: "reservationId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitReservationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/internal/inventory/reservations/{reservationId}/release":
+    post:
+      operationId: "releaseReservation"
+      summary: "POST /api/v1/internal/inventory/reservations/{reservationId}/release"
+      parameters:
+        - name: "reservationId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReleaseReservationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/reservations":
+    post:
+      operationId: "reserveInventory"
+      summary: "POST /api/v1/reservations"
+      security:
+        - bearerAuth: "[]"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReserveInventoryResponse"
+        "201":
+          description: "Reservation durably HELD"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReserveInventoryResponse"
+        "202":
+          description: "Reservation provisional PROCESSING (pending durable prefix ACK)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReserveInventoryResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/reservations/operations/{operationId}":
     get:
-      operationId: getReservationOperation
-      summary: Authoritative lookup of a reservation operation status and frozen deadline
-      security: [{ bearerAuth: [] }]
+      operationId: "getReservationOperation"
+      summary: "GET /api/v1/reservations/operations/{operationId}"
+      parameters:
+        - name: "operationId"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      security:
+        - bearerAuth: "[]"
       responses:
-        '200': { description: Operation status }
-        '404': { description: Unknown operation }
-  /admin/inventory/performances/{performanceId}:
-    get:
-      operationId: getPerformanceInventory
-      summary: Authoritative per-category conservation and lane epoch view (ORGANIZER_ADMIN)
-      security: [{ bearerAuth: [] }]
-      responses:
-        '200': { description: Inventory buckets and lane status }
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetReservationOperationResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
 components:
   securitySchemes:
     bearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
+      type: "http"
+      scheme: "bearer"
+      bearerFormat: "JWT (RS256 via Identity JWKS)"
+  schemas:
+    ProblemDetail:
+      type: "object"
+      required:
+        - "title"
+        - "status"
+        - "detail"
+      properties:
+        type:
+          type: "string"
+        title:
+          type: "string"
+        status:
+          type: "integer"
+          format: "int32"
+        detail:
+          type: "string"
+        code:
+          type: "string"
+    AuthenticatedCaller:
+      type: "object"
+      properties:
+        userId:
+          type: "string"
+          format: "uuid"
+        roles:
+          type: "array"
+          items:
+            type: "string"
+        tokenExpiresAt:
+          type: "string"
+          format: "date-time"
+    CommitReservationRequest:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneId:
+          type: "integer"
+          format: "int32"
+      required:
+        - "operationId"
+        - "performanceId"
+    CommitReservationResponse:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+    DurablePublishOutcome:
+      type: "object"
+      properties:
+        acknowledged:
+          type: "boolean"
+        ackedThroughSeq:
+          type: "integer"
+          format: "int64"
+        epoch:
+          type: "integer"
+          format: "int64"
+        failureReason:
+          type: "string"
+    GetPerformanceInventoryResponse:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneCount:
+          type: "integer"
+          format: "int32"
+        categories:
+          type: "object"
+          additionalProperties:
+            type: "object"
+        lanes:
+          type: "array"
+          items:
+            type: "object"
+    GetReservationOperationResponse:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneId:
+          type: "integer"
+          format: "int32"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        status:
+          type: "string"
+        durableJournaled:
+          type: "boolean"
+        acceptedAt:
+          type: "string"
+          format: "date-time"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+        lines:
+          type: "array"
+          items:
+            type: "object"
+    HandoffEnvelope:
+      type: "object"
+      properties:
+        messageId:
+          type: "string"
+        receiptHandle:
+          type: "string"
+        fifoGroupId:
+          type: "string"
+        deduplicationId:
+          type: "string"
+        mutationBatch:
+          type: "object"
+        sealMarker:
+          type: "object"
+        enqueuedAt:
+          type: "string"
+          format: "date-time"
+        malformed:
+          type: "boolean"
+        rawPayload:
+          type: "string"
+        parseError:
+          type: "string"
+    InitializeInventoryRequest:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneCount:
+          type: "integer"
+          format: "int32"
+        configuredCapacityByCategory:
+          type: "object"
+          additionalProperties:
+            type: "integer"
+            format: "int32"
+      required:
+        - "operationId"
+        - "performanceId"
+        - "configuredCapacityByCategory"
+    InitializeInventoryResponse:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneCount:
+          type: "integer"
+          format: "int32"
+        batchesHandedOff:
+          type: "integer"
+          format: "int32"
+    JournalCheckpoint:
+      type: "object"
+      properties:
+        laneKey:
+          type: "object"
+        epoch:
+          type: "integer"
+          format: "int64"
+        lastAppliedSeq:
+          type: "integer"
+          format: "int64"
+        lastAppliedHash:
+          type: "string"
+        sealed:
+          type: "boolean"
+        sealedThroughSeq:
+          type: "integer"
+          format: "int64"
+        updatedAt:
+          type: "string"
+          format: "date-time"
+    LaneMutationReceipt:
+      type: "object"
+      properties:
+        laneKey:
+          type: "object"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        replayed:
+          type: "boolean"
+        alreadyAcked:
+          type: "boolean"
+        outcomeCode:
+          type: "string"
+    LaneStateSnapshot:
+      type: "object"
+      properties:
+        laneKey:
+          type: "object"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        endHash:
+          type: "string"
+        state:
+          type: "object"
+        categoryBuckets:
+          type: "object"
+          additionalProperties:
+            type: "object"
+        offerPolicies:
+          type: "object"
+          additionalProperties:
+            type: "object"
+        remainingQuotaByOffer:
+          type: "object"
+          additionalProperties:
+            type: "integer"
+            format: "int32"
+        customerAllowanceUsed:
+          type: "object"
+          additionalProperties:
+            type: "integer"
+            format: "int32"
+        activeGuardsByCustomer:
+          type: "object"
+          additionalProperties:
+            type: "string"
+            format: "uuid"
+        permitBindings:
+          type: "object"
+          additionalProperties:
+            type: "string"
+        reservations:
+          type: "object"
+          additionalProperties:
+            type: "object"
+        appliedOperations:
+          type: "object"
+          additionalProperties:
+            type: "string"
+        idempotencyRecords:
+          type: "object"
+          additionalProperties:
+            type: "string"
+        capturedAt:
+          type: "string"
+          format: "date-time"
+    LuaReserveExecution:
+      type: "object"
+      properties:
+        replayed:
+          type: "boolean"
+        alreadyAcked:
+          type: "boolean"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        reservation:
+          type: "object"
+    OperationStatusView:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        customerId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneId:
+          type: "integer"
+          format: "int32"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        status:
+          type: "string"
+        durableJournaled:
+          type: "boolean"
+        acceptedAt:
+          type: "string"
+          format: "date-time"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+        lines:
+          type: "array"
+          items:
+            $ref: "#/components/schemas/ReservationLineView"
+    OutboxEventRecord:
+      type: "object"
+      properties:
+        eventId:
+          type: "string"
+          format: "uuid"
+        topic:
+          type: "string"
+        partitionKey:
+          type: "string"
+        eventType:
+          type: "string"
+        aggregateId:
+          type: "string"
+          format: "uuid"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        payloadJson:
+          type: "string"
+        occurredAt:
+          type: "string"
+          format: "date-time"
+    OutboxPublishRecord:
+      type: "object"
+      properties:
+        laneKey:
+          type: "object"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        ownerInstanceId:
+          type: "string"
+        record:
+          type: "object"
+    PerformanceInventoryView:
+      type: "object"
+      properties:
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneCount:
+          type: "integer"
+          format: "int32"
+        categories:
+          type: "object"
+          additionalProperties:
+            type: "object"
+        lanes:
+          type: "array"
+          items:
+            type: "object"
+    PoisonRecord:
+      type: "object"
+      properties:
+        poisonId:
+          type: "string"
+        laneKey:
+          type: "object"
+        epoch:
+          type: "integer"
+          format: "int64"
+        messageId:
+          type: "string"
+        reason:
+          type: "string"
+        stagedAt:
+          type: "string"
+          format: "date-time"
+        fifoGroupId:
+          type: "string"
+        deduplicationId:
+          type: "string"
+        fromSeq:
+          type: "integer"
+          format: "int64"
+        toSeq:
+          type: "integer"
+          format: "int64"
+        expectedSeq:
+          type: "integer"
+          format: "int64"
+        rawPayload:
+          type: "string"
+    ReleaseReservationRequest:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        laneId:
+          type: "integer"
+          format: "int32"
+        releaseAuthorizationId:
+          type: "string"
+        stillSellable:
+          type: "boolean"
+      required:
+        - "operationId"
+        - "performanceId"
+        - "releaseAuthorizationId"
+    ReleaseReservationResponse:
+      type: "object"
+      properties:
+        operationId:
+          type: "string"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+    RequestedItem:
+      type: "object"
+      properties:
+        offerId:
+          type: "string"
+          format: "uuid"
+        offerVersion:
+          type: "integer"
+          format: "int64"
+        quantity:
+          type: "integer"
+          format: "int32"
+    ReservationLineView:
+      type: "object"
+      properties:
+        offerId:
+          type: "string"
+          format: "uuid"
+        categoryId:
+          type: "string"
+          format: "uuid"
+        quantity:
+          type: "integer"
+          format: "int32"
+        unitPriceMinorUnits:
+          type: "integer"
+          format: "int64"
+        currency:
+          type: "string"
+        sourceType:
+          type: "string"
+    ReserveInventoryRequest:
+      type: "object"
+      properties:
+        campaignId:
+          type: "string"
+          format: "uuid"
+        performanceId:
+          type: "string"
+          format: "uuid"
+        items:
+          type: "array"
+          items:
+            type: "object"
+        authLeaseExpiresAt:
+          type: "string"
+          format: "date-time"
+        permitBindingKey:
+          type: "string"
+        permitExpiresAt:
+          type: "string"
+          format: "date-time"
+      required:
+        - "campaignId"
+        - "performanceId"
+        - "items"
+    ReserveInventoryResponse:
+      type: "object"
+      properties:
+        outcome:
+          type: "string"
+        replayed:
+          type: "boolean"
+        reservationId:
+          type: "string"
+          format: "uuid"
+        operationId:
+          type: "string"
+        laneId:
+          type: "integer"
+          format: "int32"
+        epoch:
+          type: "integer"
+          format: "int64"
+        sequence:
+          type: "integer"
+          format: "int64"
+        acceptedAt:
+          type: "string"
+          format: "date-time"
+        checkoutDeadline:
+          type: "string"
+          format: "date-time"
+        lines:
+          type: "array"
+          items:
+            type: "object"
