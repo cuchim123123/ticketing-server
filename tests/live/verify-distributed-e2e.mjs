@@ -1037,7 +1037,14 @@ async function main() {
 
     if (!SKIP_RESTART_FAULTS) {
       // Restart ticketing-service -> previously issued ticket #2 from scenario 04 MUST still validate via persisted ES256 key!
-      shellExec(`cd ${JSON.stringify(repoForShell)} && bash tests/live/restart-one-wsl.sh ticketing-service 9088`);
+      const restartEnv = [
+        `POSTGRES_PORT=${process.env.POSTGRES_PORT || '5432'}`,
+        `KAFKA_PORT=${process.env.KAFKA_PORT || '19092'}`,
+        `MONGO_PORT=${process.env.MONGO_PORT || '27017'}`,
+        `KAFKA_RELAY_ENABLED=${process.env.KAFKA_RELAY_ENABLED || 'true'}`,
+        `LIVE_BIND_ADDRESS=${process.env.LIVE_BIND_ADDRESS || '127.0.0.1'}`,
+      ].join(' ');
+      shellExec(`cd ${JSON.stringify(repoForShell)} && ${restartEnv} bash tests/live/restart-one-wsl.sh ticketing-service 9088`);
       const postRestartScan = await httpJson(`${GW}/api/v1/gate/check-in`, {
         method: 'POST',
         token: gateOp.accessToken,
@@ -1064,7 +1071,7 @@ async function main() {
       });
       assert.equal(rCrash.status, 201, `Hot path must succeed while booking-service is DOWN: ${rCrash.status} ${rCrash.text}`);
 
-      shellExec(`cd ${JSON.stringify(repoForShell)} && bash tests/live/restart-one-wsl.sh booking-service 9087`);
+      shellExec(`cd ${JSON.stringify(repoForShell)} && ${restartEnv} bash tests/live/restart-one-wsl.sh booking-service 9087`);
       const recoveredBooking = await pollUntil('Booking auto-materialized after booking-service restart', async () => {
         const r = await httpJson(`${GW}/api/v1/bookings`, { token: crashBuyer.accessToken });
         return (r.json?.bookings || []).find((b) => b.reservationId === rCrash.json.reservationId) || null;

@@ -160,24 +160,22 @@ public final class ProjectionKafkaConsumerWorker {
     }
   }
 
-  private boolean processRecord(ConsumerRecord<String, String> record) {
+  boolean processRecord(ConsumerRecord<String, String> record) {
     String topic = record.topic();
     String rawValue = record.value();
+    if (rawValue == null || rawValue.isBlank()) {
+      return true;
+    }
     try {
       JsonNode root = objectMapper.readTree(rawValue);
-      String eventType = root.path("eventType").asText("");
-      UUID eventId =
-          root.hasNonNull("eventId") && !root.get("eventId").asText().isBlank()
-              ? UUID.fromString(root.get("eventId").asText())
-              : UUID.nameUUIDFromBytes(
-                  (topic + ":" + record.partition() + ":" + record.offset())
-                      .getBytes(StandardCharsets.UTF_8));
-      JsonNode payload = root;
-      if (root.has("payloadJson") && root.get("payloadJson").isTextual()) {
-        payload = objectMapper.readTree(root.get("payloadJson").asText());
-      } else if (root.has("payload") && root.get("payload").isObject()) {
-        payload = root.get("payload");
+      JsonNode payload = unwrapPayload(root);
+
+      String eventType = extractTextField(root, payload, "eventType");
+      if (eventType.isBlank()) {
+        eventType = readHeaderUtf8(record, "eventType");
       }
+
+      UUID eventId = resolveEventId(root, payload, record, topic);
 
       if ("ticketing.catalog.events.v1".equals(topic) && payload.hasNonNull("eventId")) {
         catalogHandler.handle(
@@ -244,6 +242,75 @@ public final class ProjectionKafkaConsumerWorker {
           ex.getMessage());
       return false;
     }
+  }
+
+  private JsonNode unwrapPayload(JsonNode root) throws JsonProcessingException {
+    JsonNode current = root;
+    for (int depth = 0; depth < 3; depth++) {
+      if (current == null || current.isNull()) {
+        return objectMapper.createObjectNode();
+      }
+      if (current.isTextual()) {
+        current = objectMapper.readTree(current.asText());
+        continue;
+      }
+      if (current.has("payloadJson") && current.get("payloadJson").isTextual()) {
+        current = objectMapper.readTree(current.get("payloadJson").asText());
+        continue;
+      }
+      if (current.has("payload")) {
+        JsonNode inner = current.get("payload");
+        if (inner.isObject()) {
+          current = inner;
+          continue;
+        }
+        if (inner.isTextual()) {
+          current = objectMapper.readTree(inner.asText());
+          continue;
+        }
+      }
+      break;
+    }
+    return current;
+  }
+
+  private static String extractTextField(JsonNode root, JsonNode payload, String field) {
+    if (root != null && root.hasNonNull(field) && !root.get(field).asText().isBlank()) {
+      return root.get(field).asText();
+    }
+    if (payload != null && payload.hasNonNull(field) && !payload.get(field).asText().isBlank()) {
+      return payload.get(field).asText();
+    }
+    return "";
+  }
+
+  private static String readHeaderUtf8(ConsumerRecord<String, String> record, String headerName) {
+    if (record.headers() == null) {
+      return "";
+    }
+    var header = record.headers().lastHeader(headerName);
+    if (header == null || header.value() == null || header.value().length == 0) {
+      return "";
+    }
+    return new String(header.value(), StandardCharsets.UTF_8).trim();
+  }
+
+  private static UUID resolveEventId(
+      JsonNode root, JsonNode payload, ConsumerRecord<String, String> record, String topic) {
+    String candidate = extractTextField(root, payload, "eventId");
+    if (candidate.isBlank()) {
+      candidate = readHeaderUtf8(record, "id");
+    }
+    if (!candidate.isBlank()) {
+      try {
+        return UUID.fromString(candidate);
+      } catch (IllegalArgumentException ignored) {
+        return UUID.nameUUIDFromBytes(candidate.getBytes(StandardCharsets.UTF_8));
+      }
+    }
+    return UUID.nameUUIDFromBytes(
+        (topic + ":" + record.partition() + ":" + record.offset())
+            .getBytes(StandardCharsets.UTF_8));
   }
 
   private static List<LaneAvailabilityInput> parseLanes(JsonNode payload) {
