@@ -134,7 +134,7 @@ final class InventoryCommandDispatcherWorker {
     }
   }
 
-  private boolean handleCommandMessage(String body) {
+  boolean handleCommandMessage(String body) {
     JsonNode root;
     try {
       root = objectMapper.readTree(body);
@@ -185,7 +185,7 @@ final class InventoryCommandDispatcherWorker {
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
         commitReservationHandler.execute(
             new CommitReservationCommand(
-                opId, perfId, resolveLaneId(payload, perfId, resId), resId));
+                "commit:" + opId, perfId, resolveLaneId(payload, perfId, resId), resId));
         return true;
       }
       case "FinalizeReservationGuard" -> {
@@ -193,7 +193,7 @@ final class InventoryCommandDispatcherWorker {
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
         finalizeGuardHandler.execute(
             new FinalizeGuardCommand(
-                opId,
+                "finalize-guard:" + opId,
                 perfId,
                 resolveLaneId(payload, perfId, resId),
                 resolveCustomerId(payload, resId),
@@ -205,7 +205,7 @@ final class InventoryCommandDispatcherWorker {
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
         releaseReservationHandler.execute(
             new ReleaseReservationCommand(
-                opId,
+                "release:" + opId,
                 perfId,
                 resolveLaneId(payload, perfId, resId),
                 resId,
@@ -218,7 +218,7 @@ final class InventoryCommandDispatcherWorker {
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
         restoreOrRetireHandler.execute(
             new RestoreOrRetireCommand(
-                opId,
+                "restore-or-retire:" + opId,
                 perfId,
                 resolveLaneId(payload, perfId, resId),
                 resId,

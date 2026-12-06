@@ -71,7 +71,7 @@ public final class JpaBookingMessagingAdapter implements BookingMessagingPort {
 
   @Override
   public List<BookingOutboxSummary> listOutboxEventsForBooking(UUID bookingId) {
-    return outboxRepo.findByAggregateIdOrderByOccurredAtAsc(bookingId).stream()
+    return outboxRepo.findByAggregateIdOrderByOccurredAtAscSequenceNoAsc(bookingId).stream()
         .map(
             row ->
                 new BookingOutboxSummary(

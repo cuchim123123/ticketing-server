@@ -10,10 +10,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -218,9 +220,19 @@ public final class BookingMessagingRuntimeWorker {
         () -> {
           Instant now = clock.instant();
           List<BookingOutboxJpaEntity> pending = outboxRepository.findClaimableBatch(now);
+          Set<String> failedSqsGroups = new HashSet<>();
           for (BookingOutboxJpaEntity row : pending) {
             boolean isSqs = "SQS".equalsIgnoreCase(row.getDestinationType());
             if (!isSqs && !kafkaRelayEnabled) {
+              continue;
+            }
+            String sqsGroupKey =
+                isSqs
+                    ? normalizeFifoQueue(row.getTopicOrQueue()) + "|" + row.getPartitionOrGroupKey()
+                    : null;
+            if (sqsGroupKey != null && failedSqsGroups.contains(sqsGroupKey)) {
+              // Preserve strict FIFO ordering within the same (queue, messageGroupId) when an
+              // earlier command failed transiently in this relay batch.
               continue;
             }
             try {
@@ -255,6 +267,9 @@ public final class BookingMessagingRuntimeWorker {
               outboxRepository.save(row);
             } catch (InterruptedException ex) {
               Thread.currentThread().interrupt();
+              if (sqsGroupKey != null) {
+                failedSqsGroups.add(sqsGroupKey);
+              }
               row.recordFailure(clock.instant());
               outboxRepository.save(row);
               return null;
@@ -263,6 +278,9 @@ public final class BookingMessagingRuntimeWorker {
                 | TimeoutException
                 | RuntimeException ex) {
               LOGGER.warn("Booking outbox relay error id={}: {}", row.getId(), ex.getMessage());
+              if (sqsGroupKey != null) {
+                failedSqsGroups.add(sqsGroupKey);
+              }
               row.recordFailure(clock.instant());
               outboxRepository.save(row);
             }

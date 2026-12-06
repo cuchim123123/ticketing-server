@@ -62,6 +62,9 @@ public class BookingOutboxJpaEntity {
   @Column(name = "published_at")
   private Instant publishedAt;
 
+  @Column(name = "sequence_no", insertable = false, updatable = false)
+  private Long sequenceNo;
+
   protected BookingOutboxJpaEntity() {}
 
   public BookingOutboxJpaEntity(
@@ -141,6 +144,10 @@ public class BookingOutboxJpaEntity {
 
   public Instant getPublishedAt() {
     return publishedAt;
+  }
+
+  public Long getSequenceNo() {
+    return sequenceNo;
   }
 
   public void markPublished(Instant now) {

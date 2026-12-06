@@ -47,6 +47,8 @@ import ticketing.booking.modules.booking.application.commands.sweepexpiredchecko
 import ticketing.booking.modules.booking.application.models.BookingOutboxSummary;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
 import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingOutboxJpaEntity;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxRepository;
 
 @Testcontainers
 @ActiveProfiles("test")
@@ -86,6 +88,7 @@ final class BookingFlowIT {
   @Autowired private TestRestTemplate restTemplate;
   @Autowired private ObjectMapper objectMapper;
   @Autowired private BookingMessagingPort messagingPort;
+  @Autowired private SpringDataBookingOutboxRepository outboxRepository;
   @Autowired private MaterializeBookingHandler materializeBookingHandler;
   @Autowired private ApplyPaymentOutcomeHandler applyPaymentOutcomeHandler;
   @Autowired private HandleOrganizerCancellationHandler organizerCancellationHandler;
@@ -433,6 +436,71 @@ final class BookingFlowIT {
     assertTrue(
         messagingPort.listOutboxEventsForBooking(pastK.bookingId()).stream()
             .anyMatch(e -> "RequestFullRefund".equals(e.eventType())));
+  }
+
+  @Test
+  void relaysCommitReservationStrictlyBeforeFinalizeReservationGuardWithIdenticalTimestamp() {
+    UUID customerId = UUID.randomUUID();
+    UUID perfId = UUID.randomUUID();
+    UUID eventId = UUID.randomUUID();
+    UUID campId = UUID.randomUUID();
+    UUID offerId = UUID.randomUUID();
+    UUID catId = UUID.randomUUID();
+    Instant now = Instant.now();
+
+    // Mark any prior test rows published so findClaimableBatch inspects only fresh rows.
+    for (BookingOutboxJpaEntity existing : outboxRepository.findAll()) {
+      existing.markPublished(now);
+      outboxRepository.save(existing);
+    }
+
+    // Across 10 independent bookings (random UUIDv4 outbox IDs, identical occurred_at per booking),
+    // CommitReservation MUST ALWAYS precede FinalizeReservationGuard in claim order.
+    for (int i = 0; i < 10; i++) {
+      var booking =
+          materializeBookingHandler.handle(
+              new MaterializeBookingCommand(
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  UUID.randomUUID(),
+                  customerId,
+                  eventId,
+                  perfId,
+                  campId,
+                  offerId,
+                  catId,
+                  1,
+                  500_000L,
+                  "VND",
+                  now.plusSeconds(600L),
+                  false,
+                  null,
+                  now.plusSeconds(7200L)));
+      applyPaymentOutcomeHandler.handle(
+          new ApplyPaymentOutcomeCommand(
+              booking.bookingId(), UUID.randomUUID(), UUID.randomUUID(), "COLLECTED", null, ""));
+
+      List<BookingOutboxJpaEntity> claimed =
+          outboxRepository.findClaimableBatch(Instant.now().plusSeconds(60));
+      List<String> invTypesForBooking =
+          claimed.stream()
+              .filter(
+                  e ->
+                      booking.bookingId().equals(e.getAggregateId())
+                          && "inventory.commands.fifo".equals(e.getTopicOrQueue()))
+              .map(BookingOutboxJpaEntity::getEventType)
+              .toList();
+      assertEquals(
+          List.of("CommitReservation", "FinalizeReservationGuard"),
+          invTypesForBooking,
+          "CommitReservation must always be claimed before FinalizeReservationGuard on iteration "
+              + i);
+
+      for (BookingOutboxJpaEntity row : claimed) {
+        row.markPublished(now);
+        outboxRepository.save(row);
+      }
+    }
   }
 
   private UUID materializeBooking(UUID customerId, UUID perfId, String serviceToken) {
