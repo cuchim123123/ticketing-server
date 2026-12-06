@@ -36,11 +36,15 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import ticketing.payment.bootstrap.PaymentIntegrationApplication;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.PaymentOutboxJpaEntity;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentOutboxRepository;
 import ticketing.payment.modules.payment.infrastructure.providers.StripePaymentProviderAdapter;
 
+@Testcontainers
 @ActiveProfiles("test")
 @SpringBootTest(
     classes = PaymentIntegrationApplication.class,
@@ -49,23 +53,27 @@ import ticketing.payment.modules.payment.infrastructure.providers.StripePaymentP
       "server.address=127.0.0.1",
       "management.server.address=127.0.0.1",
       "management.server.port=0",
-      "spring.datasource.url=jdbc:h2:mem:payment_lifecycle_it;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;INIT=RUNSCRIPT FROM 'classpath:h2-init-payment.sql'",
-      "spring.datasource.driver-class-name=org.h2.Driver",
-      "spring.datasource.username=sa",
-      "spring.datasource.password=",
-      "spring.flyway.enabled=false",
+      "spring.flyway.enabled=true",
       "spring.jpa.hibernate.ddl-auto=validate",
       "ticketing.security.issuer=ticketing-identity-service",
       "ticketing.security.audience=ticketing-api"
     })
 @AutoConfigureObservability
 final class PaymentLifecycleIT {
+  @Container
+  private static final PostgreSQLContainer<?> POSTGRES =
+      new PostgreSQLContainer<>("postgres:17.2-alpine");
+
   private static final KeyPair TEST_KEY_PAIR = generateRsaKeyPair();
   private static final AtomicInteger QUERY_MODE = new AtomicInteger(0);
   private static final HttpServer STRIPE_STUB = startStripeStub();
 
   @DynamicPropertySource
   static void registerProps(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+    registry.add("spring.datasource.username", POSTGRES::getUsername);
+    registry.add("spring.datasource.password", POSTGRES::getPassword);
+    registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
     String pem =
         "-----BEGIN PUBLIC KEY-----\n"
             + Base64.getEncoder().encodeToString(TEST_KEY_PAIR.getPublic().getEncoded())

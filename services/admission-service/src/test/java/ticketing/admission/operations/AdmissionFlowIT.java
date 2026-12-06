@@ -30,6 +30,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import ticketing.admission.bootstrap.AdmissionApplication;
 import ticketing.admission.modules.waitingroom.application.commands.closewaitingroom.CloseWaitingRoomCommand;
 import ticketing.admission.modules.waitingroom.application.commands.closewaitingroom.CloseWaitingRoomHandler;
@@ -44,6 +47,7 @@ import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySigna
 import ticketing.admission.modules.waitingroom.infrastructure.gateway.LocalInventoryBindingGateway;
 import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
+@Testcontainers
 @ActiveProfiles("test")
 @SpringBootTest(
     classes = {AdmissionApplication.class, AdmissionTestConfiguration.class},
@@ -52,18 +56,17 @@ import ticketing.admission.sharedkernel.transaction.TransactionRunner;
       "server.address=127.0.0.1",
       "management.server.address=127.0.0.1",
       "management.server.port=0",
-      "spring.datasource.url=jdbc:h2:mem:admission_it;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;INIT=RUNSCRIPT"
-          + " FROM 'classpath:h2-init-admission.sql'",
-      "spring.datasource.driver-class-name=org.h2.Driver",
-      "spring.datasource.username=sa",
-      "spring.datasource.password=",
-      "spring.flyway.enabled=false",
+      "spring.flyway.enabled=true",
       "spring.jpa.hibernate.ddl-auto=validate",
       "ticketing.security.issuer=ticketing-identity-service",
       "ticketing.security.audience=ticketing-api"
     })
 @AutoConfigureObservability
 final class AdmissionFlowIT {
+  @Container
+  private static final PostgreSQLContainer<?> POSTGRES =
+      new PostgreSQLContainer<>("postgres:17.2-alpine");
+
   private static final KeyPair TEST_KEY_PAIR = generateRsaKeyPair();
 
   @Autowired private TestRestTemplate restTemplate;
@@ -78,6 +81,10 @@ final class AdmissionFlowIT {
 
   @DynamicPropertySource
   static void registerKey(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+    registry.add("spring.datasource.username", POSTGRES::getUsername);
+    registry.add("spring.datasource.password", POSTGRES::getPassword);
+    registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
     String pem =
         "-----BEGIN PUBLIC KEY-----\n"
             + Base64.getEncoder().encodeToString(TEST_KEY_PAIR.getPublic().getEncoded())

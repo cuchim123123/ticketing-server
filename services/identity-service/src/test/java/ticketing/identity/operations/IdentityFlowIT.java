@@ -25,27 +25,38 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 import ticketing.identity.bootstrap.IdentityApplication;
 import ticketing.identity.modules.account.application.commands.assignrole.AssignRoleCommand;
 import ticketing.identity.modules.account.application.commands.assignrole.AssignRoleHandler;
 
+@Testcontainers
 @ActiveProfiles("test")
 @SpringBootTest(
     classes = IdentityApplication.class,
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "management.server.port=0",
-      "spring.datasource.url=jdbc:h2:mem:identity_it;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
-      "spring.datasource.driver-class-name=org.h2.Driver",
-      "spring.datasource.username=sa",
-      "spring.datasource.password=",
-      "spring.flyway.enabled=false",
+      "spring.flyway.enabled=true",
       "spring.jpa.hibernate.ddl-auto=validate",
-      "spring.sql.init.mode=always",
-      "spring.sql.init.schema-locations=classpath:h2-init-identity.sql",
       "management.otlp.tracing.export.enabled=false"
     })
 final class IdentityFlowIT {
+  @Container
+  private static final PostgreSQLContainer<?> POSTGRES =
+      new PostgreSQLContainer<>("postgres:17.2-alpine");
+
+  @DynamicPropertySource
+  static void registerPostgres(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+    registry.add("spring.datasource.username", POSTGRES::getUsername);
+    registry.add("spring.datasource.password", POSTGRES::getPassword);
+    registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+  }
 
   @LocalServerPort private int port;
   @LocalManagementPort private int managementPort;
