@@ -86,52 +86,25 @@ public final class DynamoDbJournalTransactionApplier {
       return JournalApplyOutcome.CORRUPT_BATCH;
     }
 
-    JournalCheckpoint cp = findCheckpointFresh(batch.laneKey(), batch.epoch()).orElse(null);
-    long lastAppliedSeq = cp == null ? 0L : cp.lastAppliedSeq();
-    String lastAppliedHash = cp == null ? "GENESIS" : cp.lastAppliedHash();
-    boolean sealed = cp != null && cp.sealed();
-
-    if (batch.toSeq() <= lastAppliedSeq) {
-      return verifyAlreadyAppliedPayload(batch);
-    }
-    MutationBatch effectiveBatch = batch;
-    if (batch.fromSeq() <= lastAppliedSeq) {
-      if (sealed) {
-        return JournalApplyOutcome.STALE_POST_SEAL_REJECTED;
-      }
-      effectiveBatch =
-          chainVerifier.extractVerifiedUncommittedSuffix(
-              batch,
-              loadCommittedRecords(batch.laneKey(), batch.epoch()),
-              lastAppliedSeq,
-              lastAppliedHash);
-      if (effectiveBatch == null) {
-        return JournalApplyOutcome.CONFLICTING_DUPLICATE;
-      }
-    } else {
-      if (sealed) {
-        return JournalApplyOutcome.STALE_POST_SEAL_REJECTED;
-      }
-      if (batch.fromSeq() != lastAppliedSeq + 1L) {
-        return JournalApplyOutcome.GAP_DETECTED;
-      }
-      if (!lastAppliedHash.equals(batch.priorHash())) {
-        return JournalApplyOutcome.HASH_MISMATCH;
-      }
+    long expectedPrevSeq = batch.fromSeq() - 1L;
+    String expectedPrevHash = batch.priorHash();
+    boolean allowGenesisInsert = expectedPrevSeq == 0L && "GENESIS".equals(expectedPrevHash);
+    if (expectedPrevSeq == 0L && !"GENESIS".equals(expectedPrevHash)) {
+      return JournalApplyOutcome.HASH_MISMATCH;
     }
 
+    // Optimistically execute atomic conditional TransactWriteItems without a pre-flight GetItem
+    // RTT. DynamoDB enforces last_applied_seq, last_applied_hash, and sealed_flag server-side;
+    // only on cancellation (duplicate, partial overlap, gap, hash mismatch, or post-seal) do we
+    // perform strongly consistent checkpoint reads to classify or extract an uncommitted suffix.
     List<TransactWriteItem> txItems =
-        codec.buildBatchTransactionItems(effectiveBatch, cp, lastAppliedSeq, lastAppliedHash, now);
+        codec.buildBatchTransactionItems(
+            batch, allowGenesisInsert, expectedPrevSeq, expectedPrevHash, now);
     try {
-      long txStart = System.nanoTime();
-      dynamoDb.transactWriteItems(
-          TransactWriteItemsRequest.builder().transactItems(txItems).build());
-      totalTxLatencyNanos.addAndGet(System.nanoTime() - txStart);
-      dynamoTransactions.incrementAndGet();
-      totalAppliedRecords.addAndGet(effectiveBatch.records().size());
+      executeTransaction(txItems, batch.records().size());
       return JournalApplyOutcome.APPLIED;
     } catch (TransactionCanceledException ex) {
-      return classifyCanceledTransaction(effectiveBatch, ex);
+      return handleCanceledTransaction(batch, now, ex);
     }
   }
 
@@ -183,7 +156,56 @@ public final class DynamoDbJournalTransactionApplier {
     return totalReadCalls.get();
   }
 
-  private JournalApplyOutcome classifyCanceledTransaction(
+  private void executeTransaction(List<TransactWriteItem> txItems, int recordCount) {
+    long txStart = System.nanoTime();
+    dynamoDb.transactWriteItems(TransactWriteItemsRequest.builder().transactItems(txItems).build());
+    totalTxLatencyNanos.addAndGet(System.nanoTime() - txStart);
+    dynamoTransactions.incrementAndGet();
+    totalAppliedRecords.addAndGet(recordCount);
+  }
+
+  private JournalApplyOutcome handleCanceledTransaction(
+      MutationBatch batch, Instant now, TransactionCanceledException original) {
+    JournalCheckpoint freshCp = findCheckpointFresh(batch.laneKey(), batch.epoch()).orElse(null);
+    long lastAppliedSeq = freshCp == null ? 0L : freshCp.lastAppliedSeq();
+    String lastAppliedHash = freshCp == null ? "GENESIS" : freshCp.lastAppliedHash();
+    boolean sealed = freshCp != null && freshCp.sealed();
+
+    if (batch.toSeq() <= lastAppliedSeq) {
+      return verifyAlreadyAppliedPayload(batch);
+    }
+    if (sealed) {
+      return JournalApplyOutcome.STALE_POST_SEAL_REJECTED;
+    }
+    if (batch.fromSeq() <= lastAppliedSeq) {
+      MutationBatch suffix =
+          chainVerifier.extractVerifiedUncommittedSuffix(
+              batch,
+              loadCommittedRecords(batch.laneKey(), batch.epoch()),
+              lastAppliedSeq,
+              lastAppliedHash);
+      if (suffix == null) {
+        return JournalApplyOutcome.CONFLICTING_DUPLICATE;
+      }
+      List<TransactWriteItem> suffixItems =
+          codec.buildBatchTransactionItems(suffix, false, lastAppliedSeq, lastAppliedHash, now);
+      try {
+        executeTransaction(suffixItems, suffix.records().size());
+        return JournalApplyOutcome.APPLIED;
+      } catch (TransactionCanceledException retryEx) {
+        return classifyFinalCancellation(suffix, retryEx);
+      }
+    }
+    if (batch.fromSeq() != lastAppliedSeq + 1L) {
+      return JournalApplyOutcome.GAP_DETECTED;
+    }
+    if (!lastAppliedHash.equals(batch.priorHash())) {
+      return JournalApplyOutcome.HASH_MISMATCH;
+    }
+    throw original;
+  }
+
+  private JournalApplyOutcome classifyFinalCancellation(
       MutationBatch batch, TransactionCanceledException original) {
     JournalCheckpoint freshCp = findCheckpointFresh(batch.laneKey(), batch.epoch()).orElse(null);
     if (freshCp != null) {

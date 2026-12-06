@@ -42,13 +42,14 @@ final class DynamoDbJournalItemCodec {
 
   List<TransactWriteItem> buildBatchTransactionItems(
       MutationBatch batch,
-      JournalCheckpoint existingCp,
-      long lastAppliedSeq,
-      String lastAppliedHash,
+      boolean allowGenesisInsert,
+      long expectedLastSeq,
+      String expectedLastHash,
       Instant now) {
     List<TransactWriteItem> txItems = new ArrayList<>();
     txItems.add(buildJournalPut(batch, now));
-    txItems.add(buildCheckpointPut(batch, existingCp, lastAppliedSeq, lastAppliedHash, now));
+    txItems.add(
+        buildCheckpointPut(batch, allowGenesisInsert, expectedLastSeq, expectedLastHash, now));
 
     Map<UUID, ReservationSnapshot> finalReservations = new LinkedHashMap<>();
     Map<String, ReservationSnapshot> finalOperations = new LinkedHashMap<>();
@@ -198,30 +199,31 @@ final class DynamoDbJournalItemCodec {
 
   private TransactWriteItem buildCheckpointPut(
       MutationBatch batch,
-      JournalCheckpoint existingCp,
-      long lastAppliedSeq,
-      String lastAppliedHash,
+      boolean allowGenesisInsert,
+      long expectedLastSeq,
+      String expectedLastHash,
       Instant now) {
     JournalCheckpoint nextCp =
         new JournalCheckpoint(
             batch.laneKey(), batch.epoch(), batch.toSeq(), batch.endHash(), false, null, now);
     Put.Builder cpPut = Put.builder().tableName(TBL_CONTROL).item(toCheckpointItem(nextCp));
-    if (existingCp == null) {
-      cpPut.conditionExpression("attribute_not_exists(lane_key)");
-    } else {
-      cpPut
-          .conditionExpression(
-              "last_applied_seq = :expectedSeq AND last_applied_hash = :expectedHash "
-                  + "AND sealed_flag = :notSealed")
-          .expressionAttributeValues(
-              Map.of(
-                  ":expectedSeq",
-                  n(lastAppliedSeq),
-                  ":expectedHash",
-                  s(lastAppliedHash),
-                  ":notSealed",
-                  s("NO")));
-    }
+    String cond =
+        allowGenesisInsert
+            ? "attribute_not_exists(lane_key) OR "
+                + "(last_applied_seq = :expectedSeq AND last_applied_hash = :expectedHash "
+                + "AND sealed_flag = :notSealed)"
+            : "last_applied_seq = :expectedSeq AND last_applied_hash = :expectedHash "
+                + "AND sealed_flag = :notSealed";
+    cpPut
+        .conditionExpression(cond)
+        .expressionAttributeValues(
+            Map.of(
+                ":expectedSeq",
+                n(expectedLastSeq),
+                ":expectedHash",
+                s(expectedLastHash),
+                ":notSealed",
+                s("NO")));
     return TransactWriteItem.builder().put(cpPut.build()).build();
   }
 
