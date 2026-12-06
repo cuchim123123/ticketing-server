@@ -43,14 +43,14 @@ $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
         }
     }
     $mirrors = @(
-        "https://repo.maven.apache.org/maven2/$path",
-        "https://maven-central.storage-download.googleapis.com/maven2/$path"
+        "https://maven-central.storage-download.googleapis.com/maven2/$path",
+        "https://repo.maven.apache.org/maven2/$path"
     )
     $errorLog = "$destination.download-error"
     $downloaded = $false
     foreach ($url in $mirrors) {
-        $arguments = @('--fail', '--silent', '--show-error', '--retry', '6', '--retry-delay', '2',
-            '--retry-max-time', '120', '--retry-all-errors', '--connect-timeout', '15', '--max-time', '60',
+        $arguments = @('--fail', '--silent', '--show-error', '--retry', '3', '--retry-delay', '1',
+            '--retry-max-time', '30', '--retry-all-errors', '--connect-timeout', '10', '--max-time', '30',
             '--output', $destination, $url)
         & $using:curl @arguments 2> $errorLog
         if ($LASTEXITCODE -eq 0) {
@@ -76,7 +76,7 @@ $verified = @($entries.GetEnumerator() | ForEach-Object -Parallel {
         }
     }
     $path
-} -ThrottleLimit 4)
+} -ThrottleLimit 8)
 
 if ($verified.Count -ne $entries.Count) {
     throw "Verified $($verified.Count) of $($entries.Count) locked Maven artifacts."

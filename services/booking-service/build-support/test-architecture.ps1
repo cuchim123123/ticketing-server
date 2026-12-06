@@ -9,7 +9,7 @@ $origin = Split-Path -Parent $PSScriptRoot
 $project = New-Item -ItemType Directory -Path (Join-Path $Scratch 'architecture-probes')
 Get-ChildItem -LiteralPath $origin -Force | Where-Object Name -ne 'target' |
     Copy-Item -Destination $project.FullName -Recurse
-$testBaseDir = Join-Path $project.FullName 'src/test/java/ticketing/campaign'
+$testBaseDir = Join-Path $project.FullName 'src/test/java/ticketing/booking'
 if (Test-Path -LiteralPath $testBaseDir) { Get-ChildItem -LiteralPath $testBaseDir -Directory | Where-Object Name -ne 'architecture' | Remove-Item -Recurse -Force }
 $settings = Join-Path $project.FullName 'build-support/maven-settings.xml'
 $mavenArgs = @('-B', '-ntp', '-o', '-s', $settings, '-gs', $settings, "-Dmaven.repo.local=$Repository",
@@ -34,7 +34,7 @@ function Add-JavaSource([string] $Root, [string] $Package, [string] $Name, [stri
     $file
 }
 
-$base = 'ticketing.campaign'
+$base = 'ticketing.booking'
 $feature = "$base.modules.sample"
 Push-Location $project.FullName
 try {

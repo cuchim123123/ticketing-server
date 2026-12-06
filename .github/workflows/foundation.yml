@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 6
       matrix:
         service: ${{ fromJSON(needs.discover.outputs.services) }}
     steps:

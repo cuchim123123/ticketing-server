@@ -11,9 +11,9 @@ $project = New-Item -ItemType Directory -Path (Join-Path $Scratch 'compiler-fixt
 $pom = Join-Path $project.FullName 'pom.xml'
 Copy-Item -LiteralPath (Join-Path $service 'pom.xml') -Destination $pom
 $source = New-Item -ItemType Directory -Force -Path (
-    Join-Path $project.FullName 'src/main/java/ticketing/inventoryreservation/bootstrap')
+    Join-Path $project.FullName 'src/main/java/ticketing/projection/bootstrap')
 @'
-package ticketing.inventoryreservation.bootstrap;
+package ticketing.projection.bootstrap;
 
 import java.util.List;
 
