@@ -54,6 +54,7 @@ import ticketing.payment.modules.payment.infrastructure.persistence.postgres.Spr
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSchedulerLeaseRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataRefundOperationRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.UuidPaymentIdGenerator;
 import ticketing.payment.sharedkernel.transaction.TransactionRunner;
 
 /**
@@ -92,7 +93,7 @@ public final class PaymentMessagingRuntimeWorker {
   private final String commandsQueueName;
   private final String catalogRepliesQueueName;
   private final String eventsTopic;
-  private final String instanceId = "payment-" + UUID.randomUUID();
+  private final String instanceId = "payment-" + UuidPaymentIdGenerator.nextUuidV7();
   private final Map<String, String> queueUrlCache = new ConcurrentHashMap<>();
   private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(3);
 

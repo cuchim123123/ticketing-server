@@ -2,7 +2,6 @@ package ticketing.identity.modules.account.infrastructure.persistence.postgres;
 
 import java.time.Instant;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.stream.Collectors;
 import ticketing.identity.modules.account.application.ports.outbound.IdentityOutboxPort;
 import ticketing.identity.modules.account.domain.aggregates.User;
@@ -35,7 +34,7 @@ public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
             + "}";
     repository.saveAndFlush(
         new IdentityOutboxJpaEntity(
-            UUID.randomUUID(),
+            UuidGenerator.nextUuidV7(),
             user.id().value(),
             user.eligibilityVersion(),
             "UserRegistered",
@@ -64,7 +63,7 @@ public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
             + "}";
     repository.saveAndFlush(
         new IdentityOutboxJpaEntity(
-            UUID.randomUUID(),
+            UuidGenerator.nextUuidV7(),
             user.id().value(),
             user.eligibilityVersion(),
             "UserAccessChanged",

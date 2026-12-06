@@ -65,7 +65,7 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
     membershipOps.insertOutbox(
-        UUID.randomUUID(),
+        GroupUuidGenerator.nextUuidV7(),
         customerId,
         nextVersion,
         "CustomerGroupMembershipChanged",
@@ -83,7 +83,7 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
     membershipOps.insertOutbox(
-        UUID.randomUUID(),
+        GroupUuidGenerator.nextUuidV7(),
         customerId,
         nextVersion,
         "CustomerGroupMembershipChanged",
@@ -101,7 +101,7 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
       Long version = membershipOps.findEligibilityVersion(customerId);
       long nextVersion = version == null ? 1L : version;
       membershipOps.insertOutbox(
-          UUID.randomUUID(),
+          GroupUuidGenerator.nextUuidV7(),
           customerId,
           nextVersion,
           "CustomerGroupMembershipChanged",
@@ -109,7 +109,7 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
           archivedAt);
     }
     membershipOps.insertOutbox(
-        UUID.randomUUID(),
+        GroupUuidGenerator.nextUuidV7(),
         groupId.value(),
         1L,
         "CustomerGroupArchived",

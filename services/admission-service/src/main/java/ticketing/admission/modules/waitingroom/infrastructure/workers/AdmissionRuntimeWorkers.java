@@ -46,6 +46,7 @@ import ticketing.admission.modules.waitingroom.application.ports.outbound.Waitin
 import ticketing.admission.modules.waitingroom.domain.aggregates.WaitingRoom;
 import ticketing.admission.modules.waitingroom.domain.entities.QueueEntry;
 import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySignals;
+import ticketing.admission.modules.waitingroom.infrastructure.crypto.UuidAdmissionIdGenerator;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.AdmissionInboxJpaEntity;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SchedulerLeaseJpaEntity;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxRepository;
@@ -125,7 +126,7 @@ public final class AdmissionRuntimeWorkers {
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.holderId =
         (holderId == null || holderId.isBlank())
-            ? "admission-" + UUID.randomUUID()
+            ? "admission-" + UuidAdmissionIdGenerator.nextUuidV7()
             : holderId.trim();
     this.openWaitingRoomHandler =
         Objects.requireNonNull(openWaitingRoomHandler, "openWaitingRoomHandler required");

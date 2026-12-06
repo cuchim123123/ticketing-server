@@ -117,7 +117,7 @@ public final class JpaBookingRepository implements BookingRepository {
       for (BookingLine line : booking.lines()) {
         lineEntities.add(
             new BookingLineJpaEntity(
-                UUID.randomUUID(),
+                UuidBookingIdGenerator.nextUuidV7(),
                 saved.getId(),
                 line.lineIndex(),
                 line.offerId(),

@@ -34,6 +34,7 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.InventorySourceType;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.OfferPolicy;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.ReservationSnapshot;
 
@@ -216,13 +217,23 @@ final class InventoryCommandDispatcherWorker {
       case "RestoreOrRetire", "RestoreOrRetireInventory" -> {
         UUID perfId = UUID.fromString(payload.path("performanceId").asText());
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
+        boolean eligibleForResale = payload.path("eligibleForResale").asBoolean(false);
+        int laneId = resolveLaneId(payload, perfId, resId);
+        LaneKey laneKey = new LaneKey(perfId, laneId);
+        if (!eligibleForResale
+            && journalStore
+                .findLeaseFresh(laneKey)
+                .map(l -> l.state() == LaneLifecycleState.FENCING)
+                .orElse(false)) {
+          LOGGER.info(
+              "Skipping post-cancellation retire for already-fenced lane {} reservation {}",
+              laneKey.fifoGroupId(),
+              resId);
+          return true;
+        }
         restoreOrRetireHandler.execute(
             new RestoreOrRetireCommand(
-                "restore-or-retire:" + opId,
-                perfId,
-                resolveLaneId(payload, perfId, resId),
-                resId,
-                payload.path("eligibleForResale").asBoolean(false)));
+                "restore-or-retire:" + opId, perfId, laneId, resId, eligibleForResale));
         return true;
       }
       case "ExecuteEscrowTransfer" -> {

@@ -177,10 +177,10 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
               + "\",\"outcomeType\":\"COLLECTED\",\"providerCode\":\""
               + providerCode
               + "\"}";
-      UUID opId = UUID.randomUUID();
+      UUID opId = UuidPaymentIdGenerator.nextUuidV7();
       outboxRepository.saveAndFlush(
           new PaymentOutboxJpaEntity(
-              UUID.randomUUID(),
+              UuidPaymentIdGenerator.nextUuidV7(),
               "PaymentSession",
               session.id().value(),
               saved.getVersion(),
@@ -193,7 +193,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
               now));
       outboxRepository.saveAndFlush(
           new PaymentOutboxJpaEntity(
-              UUID.randomUUID(),
+              UuidPaymentIdGenerator.nextUuidV7(),
               "PaymentSession",
               session.id().value(),
               saved.getVersion(),
@@ -257,7 +257,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
     Instant now = clock.instant();
     webhookInboxRepository.saveAndFlush(
         new ProviderWebhookInboxJpaEntity(
-            UUID.randomUUID(),
+            UuidPaymentIdGenerator.nextUuidV7(),
             providerCode.value(),
             providerEventId,
             verified,
@@ -273,7 +273,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
     Instant now = clock.instant();
     quarantineRepository.saveAndFlush(
         new PaymentQuarantineJpaEntity(
-            UUID.randomUUID(),
+            UuidPaymentIdGenerator.nextUuidV7(),
             paymentSessionId,
             bookingId,
             providerCode.value(),
@@ -290,10 +290,10 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             + "\",\"outcomeType\":\"QUARANTINED\",\"detail\":\""
             + safeReason
             + "\"}";
-    UUID opId = UUID.randomUUID();
+    UUID opId = UuidPaymentIdGenerator.nextUuidV7();
     outboxRepository.saveAndFlush(
         new PaymentOutboxJpaEntity(
-            UUID.randomUUID(),
+            UuidPaymentIdGenerator.nextUuidV7(),
             "PaymentSession",
             paymentSessionId,
             0L,
@@ -306,7 +306,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             now));
     outboxRepository.saveAndFlush(
         new PaymentOutboxJpaEntity(
-            UUID.randomUUID(),
+            UuidPaymentIdGenerator.nextUuidV7(),
             "PaymentSession",
             paymentSessionId,
             0L,
@@ -379,10 +379,10 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
               + "\",\"providerRefundReference\":\""
               + ref
               + "\"}";
-      UUID opId = UUID.randomUUID();
+      UUID opId = UuidPaymentIdGenerator.nextUuidV7();
       outboxRepository.saveAndFlush(
           new PaymentOutboxJpaEntity(
-              UUID.randomUUID(),
+              UuidPaymentIdGenerator.nextUuidV7(),
               "RefundOperation",
               refund.id().value(),
               0L,
@@ -395,7 +395,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
               now));
       outboxRepository.saveAndFlush(
           new PaymentOutboxJpaEntity(
-              UUID.randomUUID(),
+              UuidPaymentIdGenerator.nextUuidV7(),
               "RefundOperation",
               refund.id().value(),
               0L,
@@ -440,10 +440,10 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             + "\",\"outcomeType\":\"RELEASE_AUTHORIZED\",\"releaseAuthorizationId\":\""
             + saved.getId()
             + "\"}";
-    UUID opId = UUID.randomUUID();
+    UUID opId = UuidPaymentIdGenerator.nextUuidV7();
     outboxRepository.saveAndFlush(
         new PaymentOutboxJpaEntity(
-            UUID.randomUUID(),
+            UuidPaymentIdGenerator.nextUuidV7(),
             "ReleaseAuthorization",
             saved.getId(),
             0L,
@@ -456,7 +456,7 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
             saved.getAuthorizedAt()));
     outboxRepository.saveAndFlush(
         new PaymentOutboxJpaEntity(
-            UUID.randomUUID(),
+            UuidPaymentIdGenerator.nextUuidV7(),
             "ReleaseAuthorization",
             saved.getId(),
             0L,

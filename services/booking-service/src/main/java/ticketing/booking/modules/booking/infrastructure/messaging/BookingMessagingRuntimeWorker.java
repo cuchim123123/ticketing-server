@@ -52,6 +52,7 @@ import ticketing.booking.modules.booking.infrastructure.persistence.postgres.Boo
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingSchedulerLeaseJpaEntity;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingSchedulerLeaseRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.UuidBookingIdGenerator;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
 
 /**
@@ -114,7 +115,9 @@ public final class BookingMessagingRuntimeWorker {
     this.enabled = enabled;
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.holderId =
-        (holderId == null || holderId.isBlank()) ? "booking-" + UUID.randomUUID() : holderId.trim();
+        (holderId == null || holderId.isBlank())
+            ? "booking-" + UuidBookingIdGenerator.nextUuidV7()
+            : holderId.trim();
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
     this.leaseRepository = Objects.requireNonNull(leaseRepository, "leaseRepository required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
@@ -219,7 +222,10 @@ public final class BookingMessagingRuntimeWorker {
     transactions.execute(
         () -> {
           Instant now = clock.instant();
-          List<BookingOutboxJpaEntity> pending = outboxRepository.findClaimableBatch(now);
+          List<BookingOutboxJpaEntity> pending =
+              kafkaRelayEnabled
+                  ? outboxRepository.findClaimableBatch(now)
+                  : outboxRepository.findClaimableSqsBatch(now);
           Set<String> failedSqsGroups = new HashSet<>();
           for (BookingOutboxJpaEntity row : pending) {
             boolean isSqs = "SQS".equalsIgnoreCase(row.getDestinationType());

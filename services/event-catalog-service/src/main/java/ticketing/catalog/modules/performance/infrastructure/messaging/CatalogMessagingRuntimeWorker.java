@@ -126,7 +126,10 @@ public final class CatalogMessagingRuntimeWorker {
     transactions.run(
         () -> {
           Instant now = clock.instant();
-          List<CatalogOutboxJpaEntity> pending = outboxRepository.findClaimableBatch(now);
+          List<CatalogOutboxJpaEntity> pending =
+              kafkaRelayEnabled
+                  ? outboxRepository.findClaimableBatch(now)
+                  : outboxRepository.findClaimableSqsBatch(now);
           for (CatalogOutboxJpaEntity row : pending) {
             boolean isSqs = "SQS".equalsIgnoreCase(row.getDestinationType());
             if (!isSqs && !kafkaRelayEnabled) {

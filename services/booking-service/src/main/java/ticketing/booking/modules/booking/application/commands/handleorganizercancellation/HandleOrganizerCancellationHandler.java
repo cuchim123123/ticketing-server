@@ -84,7 +84,10 @@ public final class HandleOrganizerCancellationHandler {
                   lastId = candidate.id();
                   Booking booking = repository.findByIdForUpdate(candidate.id()).orElse(candidate);
                   if (booking.bookingStatus() == BookingStatus.UNPAID_CLOSED
-                      || booking.bookingStatus() == BookingStatus.REFUNDED) {
+                      || booking.bookingStatus() == BookingStatus.REFUNDED
+                      || booking.bookingStatus() == BookingStatus.CANCELLATION_PENDING
+                      || booking.bookingStatus() == BookingStatus.REFUND_PENDING
+                      || booking.bookingStatus() == BookingStatus.CANCELLED) {
                     continue;
                   }
                   booking.initiateOrganizerCancellation(now);

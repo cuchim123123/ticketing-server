@@ -35,6 +35,7 @@ import ticketing.identity.modules.account.application.ports.outbound.Authorizati
 import ticketing.identity.modules.account.application.ports.outbound.JwksProvider;
 import ticketing.identity.modules.account.domain.aggregates.User;
 import ticketing.identity.modules.account.domain.valueobjects.RoleCode;
+import ticketing.identity.modules.account.infrastructure.persistence.postgres.UuidGenerator;
 
 public final class RsaJwtAccessTokenService
     implements AccessTokenIssuer, AuthorizationLeaseIssuer, JwksProvider {
@@ -129,7 +130,7 @@ public final class RsaJwtAccessTokenService
     claims.put("iss", issuer);
     claims.put("aud", audience);
     claims.put("sub", user.id().value().toString());
-    claims.put("jti", UUID.randomUUID().toString());
+    claims.put("jti", UuidGenerator.nextUuidV7().toString());
     claims.put("roles", user.roles().stream().map(RoleCode::name).sorted().toList());
     claims.put(
         "groups",
@@ -156,7 +157,7 @@ public final class RsaJwtAccessTokenService
     claims.put("iss", issuer);
     claims.put("aud", LEASE_AUDIENCE);
     claims.put("sub", userId.toString());
-    claims.put("jti", UUID.randomUUID().toString());
+    claims.put("jti", UuidGenerator.nextUuidV7().toString());
     claims.put("ev", eligibilityVersion);
     claims.put("groups", groupIds.stream().map(UUID::toString).sorted().toList());
     claims.put("cid", campaignId.toString());

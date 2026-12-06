@@ -33,6 +33,8 @@ import ticketing.inventoryreservation.modules.inventory.application.models.Reser
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryQuery;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.InventorySourceType;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.OfferPolicy;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.Sha256HashAdapter;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.UuidInventoryIdGenerator;
@@ -221,5 +223,28 @@ final class InventoryCommandDispatcherWorkerTest {
                 null,
                 null));
     assertEquals(ReserveOutcome.HELD, res2.outcome());
+
+    // Post-cancellation RestoreOrRetireInventory(eligibleForResale=false) on an already-FENCING
+    // lane must acknowledge cleanly instead of dead-lettering inventory-commands.fifo.
+    LaneKey laneKey = new LaneKey(perfId, res1.laneId());
+    var activeLease = journal.findLeaseFresh(laneKey).orElseThrow();
+    journal.transitionLaneState(
+        laneKey,
+        activeLease.epoch(),
+        activeLease.version(),
+        LaneLifecycleState.ACTIVE,
+        LaneLifecycleState.FENCING,
+        now);
+    ownership.invalidateLocalLease(laneKey);
+    laneEngine.fenceLane(laneKey, activeLease.epoch(), now);
+    String postCancelRetireMsg =
+        "{\"commandType\":\"RestoreOrRetireInventory\",\"operationId\":\""
+            + UUID.randomUUID()
+            + "\",\"payload\":{\"performanceId\":\""
+            + perfId
+            + "\",\"reservationId\":\""
+            + res1Id
+            + "\",\"eligibleForResale\":false}}";
+    assertTrue(worker.handleCommandMessage(postCancelRetireMsg));
   }
 }

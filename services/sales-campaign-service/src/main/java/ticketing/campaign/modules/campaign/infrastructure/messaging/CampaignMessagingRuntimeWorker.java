@@ -159,7 +159,10 @@ public final class CampaignMessagingRuntimeWorker {
     transactions.execute(
         () -> {
           Instant now = clock.instant();
-          List<CampaignOutboxJpaEntity> pending = outboxRepository.findClaimableBatch(now);
+          List<CampaignOutboxJpaEntity> pending =
+              kafkaRelayEnabled
+                  ? outboxRepository.findClaimableBatch(now)
+                  : outboxRepository.findClaimableSqsBatch(now);
           for (CampaignOutboxJpaEntity row : pending) {
             boolean isSqs = "SQS".equalsIgnoreCase(row.getDestinationType());
             if (!isSqs && !kafkaRelayEnabled) {

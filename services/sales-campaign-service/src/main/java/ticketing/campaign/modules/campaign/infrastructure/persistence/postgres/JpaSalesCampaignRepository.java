@@ -158,7 +158,7 @@ public class JpaSalesCampaignRepository implements SalesCampaignRepository {
     if (!revisionRepository.existsByCampaignIdAndRevision(saved.getId(), campaign.revision())) {
       revisionRepository.saveAndFlush(
           new CampaignRevisionJpaEntity(
-              UUID.randomUUID(),
+              CampaignUuidGenerator.nextUuidV7(),
               saved.getId(),
               campaign.revision(),
               serializeSnapshot(campaign),

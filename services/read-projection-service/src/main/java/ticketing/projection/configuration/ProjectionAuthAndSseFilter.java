@@ -12,6 +12,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Collections;
@@ -189,7 +190,7 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
     long afterSeq = parseLastEventId(request.getHeader("Last-Event-ID"));
     boolean admin = claims.roles().contains("ORGANIZER_ADMIN");
     UUID requesterId = claims.userId();
-    UUID sessionId = UUID.randomUUID();
+    UUID sessionId = nextUuidV7();
     Instant expiresAt = clock.instant().plusMillis(sessionTimeoutMs);
     SseSession session = new SseSession(sessionId, response, expiresAt, queueCapacity);
 
@@ -465,5 +466,33 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
         }
       }
     }
+  }
+
+  private static final SecureRandom UUID_RANDOM = new SecureRandom();
+  private static final Object UUID_LOCK = new Object();
+  private static long lastUuidTimestampMs = -1L;
+  private static int uuidSequence = 0;
+
+  private static UUID nextUuidV7() {
+    long ts;
+    int seq;
+    synchronized (UUID_LOCK) {
+      ts = System.currentTimeMillis();
+      if (ts > lastUuidTimestampMs) {
+        lastUuidTimestampMs = ts;
+        uuidSequence = UUID_RANDOM.nextInt(1024);
+      } else {
+        uuidSequence++;
+        if (uuidSequence > 0xFFF) {
+          lastUuidTimestampMs++;
+          uuidSequence = 0;
+        }
+        ts = lastUuidTimestampMs;
+      }
+      seq = uuidSequence;
+    }
+    long msb = ((ts & 0xFFFF_FFFF_FFFFL) << 16) | 0x7000L | (seq & 0x0FFFL);
+    long lsb = (UUID_RANDOM.nextLong() & 0x3FFF_FFFF_FFFF_FFFFL) | 0x8000_0000_0000_0000L;
+    return new UUID(msb, lsb);
   }
 }

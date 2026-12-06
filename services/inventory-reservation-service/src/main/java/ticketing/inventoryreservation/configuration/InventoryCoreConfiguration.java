@@ -2,7 +2,6 @@ package ticketing.inventoryreservation.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Clock;
-import java.util.UUID;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -29,7 +28,7 @@ public class InventoryCoreConfiguration {
 
   @Bean
   String processIncarnationToken() {
-    return UUID.randomUUID().toString().substring(0, 8);
+    return UuidInventoryIdGenerator.nextUuidV7().toString().substring(28);
   }
 
   @Bean

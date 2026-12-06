@@ -2,7 +2,6 @@ package ticketing.catalog.modules.event.infrastructure.persistence.postgres;
 
 import java.time.Instant;
 import java.util.Objects;
-import java.util.UUID;
 import ticketing.catalog.modules.event.application.ports.outbound.EventOutboxPort;
 import ticketing.catalog.modules.event.domain.aggregates.Event;
 
@@ -28,7 +27,7 @@ public final class JpaEventOutboxAdapter implements EventOutboxPort {
             + event.version()
             + "}";
     eventRepository.insertEventOutbox(
-        UUID.randomUUID(),
+        EventUuidGenerator.nextUuidV7(),
         event.id().value(),
         event.version(),
         eventType,

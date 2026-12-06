@@ -20,4 +20,12 @@ public interface SpringDataBookingOutboxRepository
               + " ORDER BY occurred_at ASC, sequence_no ASC LIMIT 25 FOR UPDATE SKIP LOCKED",
       nativeQuery = true)
   List<BookingOutboxJpaEntity> findClaimableBatch(@Param("now") Instant now);
+
+  @Query(
+      value =
+          "SELECT * FROM outbox_events"
+              + " WHERE status = 'PENDING' AND destination_type = 'SQS' AND next_attempt_at <= :now"
+              + " ORDER BY occurred_at ASC, sequence_no ASC LIMIT 25 FOR UPDATE SKIP LOCKED",
+      nativeQuery = true)
+  List<BookingOutboxJpaEntity> findClaimableSqsBatch(@Param("now") Instant now);
 }

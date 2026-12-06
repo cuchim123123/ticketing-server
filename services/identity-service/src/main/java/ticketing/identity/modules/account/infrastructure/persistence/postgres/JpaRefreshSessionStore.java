@@ -29,7 +29,7 @@ public class JpaRefreshSessionStore implements RefreshSessionStore {
 
   @Override
   public String issueRefreshToken(UserId userId, Instant now) {
-    UUID sessionId = UUID.randomUUID();
+    UUID sessionId = UuidGenerator.nextUuidV7();
     return issueInFamily(sessionId, userId, sessionId, now);
   }
 
@@ -49,7 +49,7 @@ public class JpaRefreshSessionStore implements RefreshSessionStore {
     if (!existing.getExpiresAt().isAfter(now)) {
       return Optional.empty();
     }
-    UUID replacementId = UUID.randomUUID();
+    UUID replacementId = UuidGenerator.nextUuidV7();
     int updated = repository.rotateIfActive(existing.getId(), replacementId, now);
     if (updated == 0) {
       // Concurrent race or reuse detected on the same token.

@@ -41,6 +41,7 @@ import ticketing.ticketing.modules.ticket.application.commands.registerperforman
 import ticketing.ticketing.modules.ticket.application.commands.registerperformancegate.RegisterPerformanceGateHandler;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingRepository;
 import ticketing.ticketing.modules.ticket.domain.aggregates.BookingEntitlement;
+import ticketing.ticketing.modules.ticket.infrastructure.crypto.UuidTicketingIdGenerator;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingOutboxRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingSchedulerLeaseRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.TicketingOutboxJpaEntity;
@@ -76,7 +77,7 @@ public final class TicketingMessagingRuntimeWorker {
   private final String commandsQueueName;
   private final String catalogRepliesQueueName;
   private final String eventsTopic;
-  private final String instanceId = "ticketing-" + UUID.randomUUID();
+  private final String instanceId = "ticketing-" + UuidTicketingIdGenerator.nextUuidV7();
   private final Map<String, String> queueUrlCache = new ConcurrentHashMap<>();
   private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(3);
 

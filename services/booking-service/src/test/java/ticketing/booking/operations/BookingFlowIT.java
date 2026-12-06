@@ -501,6 +501,47 @@ final class BookingFlowIT {
         outboxRepository.save(row);
       }
     }
+
+    // Debezium CDC starvation regression: 30 older PENDING KAFKA rows must NEVER starve SQS rows!
+    Instant past = now.minusSeconds(60);
+    for (int i = 0; i < 30; i++) {
+      messagingPort.enqueueOutbox(
+          UUID.randomUUID(),
+          "Booking",
+          UUID.randomUUID(),
+          1L,
+          "BookingMaterialized",
+          "KAFKA",
+          "booking.events",
+          "k-" + i,
+          UUID.randomUUID(),
+          UUID.randomUUID(),
+          "{}",
+          past);
+    }
+    UUID targetBookingId = UUID.randomUUID();
+    messagingPort.enqueueOutbox(
+        UUID.randomUUID(),
+        "Booking",
+        targetBookingId,
+        1L,
+        "RequestFullRefund",
+        "SQS",
+        "payment.commands.fifo",
+        "booking:" + targetBookingId,
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        "{}",
+        now);
+    List<BookingOutboxJpaEntity> sqsClaimed =
+        outboxRepository.findClaimableSqsBatch(Instant.now().plusSeconds(60));
+    assertTrue(
+        sqsClaimed.stream()
+            .anyMatch(
+                e ->
+                    targetBookingId.equals(e.getAggregateId())
+                        && "RequestFullRefund".equals(e.getEventType())),
+        "findClaimableSqsBatch must not be starved by >25 PENDING KAFKA rows");
   }
 
   private UUID materializeBooking(UUID customerId, UUID perfId, String serviceToken) {
