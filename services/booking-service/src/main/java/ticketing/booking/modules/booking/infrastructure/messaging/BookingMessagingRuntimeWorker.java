@@ -5,6 +5,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -88,8 +93,20 @@ public final class BookingMessagingRuntimeWorker {
   private final String commandsQueueName;
   private final String repliesQueueName;
   private final String eventsTopic;
+  private final String catalogBaseUrl;
+  private final HttpClient httpClient =
+      HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+  private final ConcurrentHashMap<UUID, CachedCatalogTerms> catalogTermsCache =
+      new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, String> queueUrlCache = new ConcurrentHashMap<>();
   private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(5);
+
+  private record CachedCatalogTerms(
+      UUID eventId,
+      boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant checkInClosesAt,
+      Instant expiresAt) {}
 
   public BookingMessagingRuntimeWorker(
       boolean enabled,
@@ -111,7 +128,8 @@ public final class BookingMessagingRuntimeWorker {
       Clock clock,
       String commandsQueueName,
       String repliesQueueName,
-      String eventsTopic) {
+      String eventsTopic,
+      String catalogBaseUrl) {
     this.enabled = enabled;
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.holderId =
@@ -146,6 +164,10 @@ public final class BookingMessagingRuntimeWorker {
         Objects.requireNonNull(commandsQueueName, "commandsQueueName required");
     this.repliesQueueName = Objects.requireNonNull(repliesQueueName, "repliesQueueName required");
     this.eventsTopic = Objects.requireNonNull(eventsTopic, "eventsTopic required");
+    this.catalogBaseUrl =
+        (catalogBaseUrl == null || catalogBaseUrl.isBlank())
+            ? null
+            : catalogBaseUrl.trim().replaceAll("/+$", "");
   }
 
   @PostConstruct
@@ -405,8 +427,18 @@ public final class BookingMessagingRuntimeWorker {
     UUID resId = UUID.fromString(payload.path("reservationId").asText());
     UUID customerId = UUID.fromString(payload.path("customerId").asText());
     UUID perfId = UUID.fromString(payload.path("performanceId").asText());
+    boolean needsCatalogTerms =
+        !payload.has("cancellationEnabled")
+            || !payload.hasNonNull("eventId")
+            || !payload.hasNonNull("checkInClosesAt");
+    CachedCatalogTerms catalogTerms = needsCatalogTerms ? fetchCatalogTerms(perfId) : null;
+
     UUID eventId =
-        payload.hasNonNull("eventId") ? UUID.fromString(payload.get("eventId").asText()) : perfId;
+        payload.hasNonNull("eventId")
+            ? UUID.fromString(payload.get("eventId").asText())
+            : (catalogTerms != null && catalogTerms.eventId() != null
+                ? catalogTerms.eventId()
+                : perfId);
     UUID campId = UUID.fromString(payload.path("campaignId").asText());
 
     String topCurrency = payload.path("currency").asText("");
@@ -454,15 +486,20 @@ public final class BookingMessagingRuntimeWorker {
           "MaterializeBooking payload missing authoritative checkoutDeadline/expiresAt");
     }
 
-    boolean cancelEnabled = payload.path("cancellationEnabled").asBoolean(false);
+    boolean cancelEnabled =
+        payload.has("cancellationEnabled")
+            ? payload.path("cancellationEnabled").asBoolean(false)
+            : (catalogTerms != null && catalogTerms.cancellationEnabled());
     Instant cancelDeadline =
         payload.hasNonNull("cancellationDeadline")
             ? Instant.parse(payload.get("cancellationDeadline").asText())
-            : null;
+            : (catalogTerms != null ? catalogTerms.cancellationDeadline() : null);
     Instant checkInClosesAt =
         payload.hasNonNull("checkInClosesAt")
             ? Instant.parse(payload.get("checkInClosesAt").asText())
-            : checkoutDeadline.plusSeconds(7200L);
+            : (catalogTerms != null && catalogTerms.checkInClosesAt() != null
+                ? catalogTerms.checkInClosesAt()
+                : checkoutDeadline.plusSeconds(7200L));
 
     BookingLine first = lines.getFirst();
     return new MaterializeBookingCommand(
@@ -483,6 +520,64 @@ public final class BookingMessagingRuntimeWorker {
         cancelDeadline,
         checkInClosesAt,
         lines);
+  }
+
+  private CachedCatalogTerms fetchCatalogTerms(UUID performanceId) {
+    if (catalogBaseUrl == null) {
+      return null;
+    }
+    Instant now = clock.instant();
+    CachedCatalogTerms cached = catalogTermsCache.get(performanceId);
+    if (cached != null && cached.expiresAt().isAfter(now)) {
+      return cached;
+    }
+    try {
+      HttpRequest req =
+          HttpRequest.newBuilder()
+              .uri(URI.create(catalogBaseUrl + "/api/v1/performances/" + performanceId))
+              .timeout(Duration.ofSeconds(3))
+              .GET()
+              .build();
+      HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+      if (resp.statusCode() != 200) {
+        LOGGER.warn(
+            "Catalog terms lookup HTTP {} for performance {}", resp.statusCode(), performanceId);
+        return null;
+      }
+      JsonNode perf = objectMapper.readTree(resp.body()).path("performance");
+      if (!perf.isObject()) {
+        return null;
+      }
+      UUID evId =
+          perf.hasNonNull("eventId") && !perf.get("eventId").asText().isBlank()
+              ? UUID.fromString(perf.get("eventId").asText())
+              : null;
+      boolean cancelEnabled = perf.path("cancellationEnabled").asBoolean(false);
+      Instant cancelDeadline =
+          perf.hasNonNull("cancellationDeadline")
+                  && !perf.get("cancellationDeadline").asText().isBlank()
+              ? Instant.parse(perf.get("cancellationDeadline").asText())
+              : null;
+      Instant checkInClosesAt =
+          perf.hasNonNull("checkInClosesAt") && !perf.get("checkInClosesAt").asText().isBlank()
+              ? Instant.parse(perf.get("checkInClosesAt").asText())
+              : null;
+      CachedCatalogTerms fresh =
+          new CachedCatalogTerms(
+              evId, cancelEnabled, cancelDeadline, checkInClosesAt, now.plusSeconds(60L));
+      if (catalogTermsCache.size() > 1024) {
+        catalogTermsCache.clear();
+      }
+      catalogTermsCache.put(performanceId, fresh);
+      return fresh;
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (IOException | IllegalArgumentException ex) {
+      LOGGER.warn(
+          "Catalog terms lookup failed for performance {}: {}", performanceId, ex.getMessage());
+      return null;
+    }
   }
 
   private boolean tryAcquireOrRenewLease(String leaseKey) {

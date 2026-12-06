@@ -17,7 +17,8 @@ public record BookingInfrastructureProperties(
     String grpcInternalAuthToken,
     boolean workersEnabled,
     Boolean kafkaRelayEnabled,
-    String instanceId) {
+    String instanceId,
+    String catalogBaseUrl) {
 
   public String effectiveSqsEndpoint() {
     return sqsEndpoint != null && !sqsEndpoint.isBlank() ? sqsEndpoint.trim() : null;
@@ -67,5 +68,11 @@ public record BookingInfrastructureProperties(
 
   public boolean effectiveKafkaRelayEnabled() {
     return kafkaRelayEnabled == null || kafkaRelayEnabled;
+  }
+
+  public String effectiveCatalogBaseUrl() {
+    return catalogBaseUrl != null && !catalogBaseUrl.isBlank()
+        ? catalogBaseUrl.trim().replaceAll("/+$", "")
+        : "http://127.0.0.1:8083";
   }
 }

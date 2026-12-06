@@ -72,3 +72,4 @@ ticketing:
       workers-enabled: ${BOOKING_WORKERS_ENABLED:true}
       kafka-relay-enabled: ${BOOKING_KAFKA_RELAY_ENABLED:true}
       instance-id: ${BOOKING_INSTANCE_ID:}
+      catalog-base-url: ${CATALOG_SERVICE_URL:http://127.0.0.1:8083}

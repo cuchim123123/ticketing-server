@@ -334,6 +334,7 @@ public class BookingModuleConfiguration {
         clock,
         props.effectiveCommandsQueueName(),
         props.effectiveRepliesQueueName(),
-        props.effectiveEventsTopic());
+        props.effectiveEventsTopic(),
+        props.effectiveCatalogBaseUrl());
   }
 }
