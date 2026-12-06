@@ -121,5 +121,33 @@ final class ProjectionKafkaConsumerWorkerTest {
 
     assertTrue(worker.processRecord(record));
     assertTrue(store.listPublicEvents(1L).stream().anyMatch(e -> e.eventId().equals(eventId)));
+
+    // CampaignActivated sharing the SAME domain concert eventId in payload must use Debezium's
+    // unique Kafka "id" header for deduplication — NOT payload.eventId — and publish S3 snapshot!
+    UUID campaignId = UUID.randomUUID();
+    String innerCampaign =
+        "{\"campaignId\":\""
+            + campaignId
+            + "\",\"eventId\":\""
+            + eventId
+            + "\",\"name\":\"General Sale\",\"visibility\":\"PUBLIC\",\"revision\":3,\"status\":\"ACTIVE\"}";
+    String campEnvelope =
+        "{\"schema\":{\"type\":\"string\",\"optional\":true},\"payload\":"
+            + mapper.valueToTree(innerCampaign)
+            + "}";
+    ConsumerRecord<String, String> campRecord =
+        new ConsumerRecord<>(
+            "ticketing.campaign.events.v1", 0, 3L, campaignId.toString(), campEnvelope);
+    campRecord
+        .headers()
+        .add(new RecordHeader("id", UUID.randomUUID().toString().getBytes(StandardCharsets.UTF_8)));
+    campRecord
+        .headers()
+        .add(new RecordHeader("eventType", "CampaignActivated".getBytes(StandardCharsets.UTF_8)));
+
+    assertTrue(worker.processRecord(campRecord));
+    assertTrue(
+        store.listPublicCampaigns(1L).stream().anyMatch(c -> c.campaignId().equals(campaignId)));
+    assertTrue(snapshots.findSnapshot("campaign:" + campaignId).isPresent());
   }
 }

@@ -297,9 +297,13 @@ public final class ProjectionKafkaConsumerWorker {
 
   private static UUID resolveEventId(
       JsonNode root, JsonNode payload, ConsumerRecord<String, String> record, String topic) {
-    String candidate = extractTextField(root, payload, "eventId");
-    if (candidate.isBlank()) {
-      candidate = readHeaderUtf8(record, "id");
+    // 1. Debezium Outbox EventRouter always carries the unique outbox row UUID in Kafka header "id"
+    String candidate = readHeaderUtf8(record, "id");
+    // 2. Direct relay envelopes carry top-level {"eventId":"<outbox-uuid>","payload":{...}}.
+    //    Never fall back to payload.eventId, which is the domain Concert Event UUID in catalog,
+    //    campaign, and booking payloads and would collide across unrelated outbox messages!
+    if (candidate.isBlank() && root != null && root != payload && root.hasNonNull("eventId")) {
+      candidate = root.get("eventId").asText("");
     }
     if (!candidate.isBlank()) {
       try {
