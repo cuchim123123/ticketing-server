@@ -19,7 +19,7 @@ import ticketing.inventoryreservation.bootstrap.InventoryReservationApplication;
 @ActiveProfiles("test")
 @AutoConfigureObservability
 @SpringBootTest(
-    classes = InventoryReservationApplication.class,
+    classes = {InventoryReservationApplication.class, InventoryTestConfiguration.class},
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {"management.server.port=0", "management.otlp.tracing.export.enabled=false"})
 final class LifecycleIT {

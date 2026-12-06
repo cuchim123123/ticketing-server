@@ -552,4 +552,58 @@ final class InventoryAuditHardeningTest {
                 null));
     assertEquals(ReserveOutcome.HELD, accepted.outcome());
   }
+
+  @Test
+  void backgroundOutboxFlushCompletesProcessingReservationWithoutClientRetry() {
+    Harness h = new Harness();
+    UUID perfId = UUID.randomUUID();
+    UUID catId = UUID.randomUUID();
+    UUID campId = UUID.randomUUID();
+    UUID offerId = UUID.randomUUID();
+    UUID customerId = UUID.randomUUID();
+    Instant t0 = h.clock.instant();
+    LaneKey lane0 = new LaneKey(perfId, 0);
+
+    h.init.execute(new InitializeInventoryCommand("bg-init", perfId, 1, Map.of(catId, 10)));
+    h.policy.execute(
+        new ConfigurePolicyCommand(
+            "bg-act",
+            "ACTIVATE_POLICY",
+            perfId,
+            campId,
+            activeOffer(offerId, campId, perfId, catId, 1L, t0),
+            null,
+            null));
+    h.drainAll();
+
+    // Inject transient SQS outage -> reservation returns 202 PROCESSING with unacked outbox entry
+    h.queue.injectFailNextSendBeforeEnqueue();
+    ReserveInventoryResult r1 =
+        h.reserve.execute(
+            new ReserveInventoryCommand(
+                customerId,
+                campId,
+                perfId,
+                "bg-flush-op",
+                List.of(new RequestedItem(offerId, 1L, 1)),
+                t0.plusSeconds(15),
+                null,
+                null));
+    assertEquals(ReserveOutcome.PROCESSING, r1.outcome());
+    assertEquals(1L, h.engine.pendingOutboxCount(lane0));
+
+    // Background flusher iterates locallyOwnedActiveLeases and flushes without client POST retry!
+    int flushed = 0;
+    for (var lease : h.ownership.locallyOwnedActiveLeases(h.clock.instant())) {
+      if (h.engine.pendingOutboxCount(lease.laneKey()) > 0L) {
+        flushed += h.publisher.flushPending(lease.laneKey(), lease, h.clock.instant());
+      }
+    }
+    assertEquals(1, flushed);
+    assertEquals(0L, h.engine.pendingOutboxCount(lane0));
+    h.drainAll();
+    assertEquals(
+        ReservationStatus.HELD,
+        h.journal.findJournaledReservation(r1.reservationId()).orElseThrow().status());
+  }
 }

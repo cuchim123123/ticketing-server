@@ -263,6 +263,22 @@ final class RuleFixtureTest {
     expect(issues, "A6 untyped gRPC Struct forbidden", "UntypedServer");
   }
 
+  @Test
+  void rejectsProductionTestDoubles() throws Exception {
+    var issues =
+        inspect(
+            feature(
+                "booking.infrastructure.store",
+                "InMemoryBookingStore",
+                "public final class InMemoryBookingStore {}"),
+            feature(
+                "booking.infrastructure.gateway",
+                "LocalPaymentGateway",
+                "public final class LocalPaymentGateway {}"));
+    expect(issues, "A6 test double forbidden in production", "InMemoryBookingStore");
+    expect(issues, "A6 test double forbidden in production", "LocalPaymentGateway");
+  }
+
   private Set<String> inspect(ArchitectureFixture... fixtures) throws Exception {
     return FixtureRunner.inspect(scratch, fixtures);
   }

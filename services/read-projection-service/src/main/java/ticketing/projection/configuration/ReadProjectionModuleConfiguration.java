@@ -33,11 +33,8 @@ import ticketing.projection.modules.readmodel.application.queries.getpubliccatal
 import ticketing.projection.modules.readmodel.domain.policies.OfferAvailabilityPolicy;
 import ticketing.projection.modules.readmodel.infrastructure.kafka.ProjectionKafkaConsumerWorker;
 import ticketing.projection.modules.readmodel.infrastructure.mongo.MongoGenerationProjectionStore;
-import ticketing.projection.modules.readmodel.infrastructure.realtime.InProcessRealtimeBroker;
 import ticketing.projection.modules.readmodel.infrastructure.realtime.RedisPubSubRealtimeBroker;
 import ticketing.projection.modules.readmodel.infrastructure.storage.S3AndRedisPublicSnapshotStore;
-import ticketing.projection.modules.readmodel.infrastructure.store.GenerationFencedPublicSnapshotStore;
-import ticketing.projection.modules.readmodel.infrastructure.store.InMemoryGenerationProjectionStore;
 
 @Configuration
 public class ReadProjectionModuleConfiguration {
@@ -132,26 +129,6 @@ public class ReadProjectionModuleConfiguration {
         availabilityHandler,
         bookingHandler,
         objectMapper);
-  }
-
-  // --- Isolated Test-Only Adapters (STRICTLY @Profile("test")) ---
-
-  @Bean
-  @Profile("test")
-  ProjectionStorePort testInMemoryProjectionStore() {
-    return new InMemoryGenerationProjectionStore();
-  }
-
-  @Bean
-  @Profile("test")
-  PublicSnapshotStorePort testInMemoryPublicSnapshotStore() {
-    return new GenerationFencedPublicSnapshotStore();
-  }
-
-  @Bean
-  @Profile("test")
-  RealtimeBrokerPort testInProcessRealtimeBroker() {
-    return new InProcessRealtimeBroker();
   }
 
   // --- Application Use Case Handlers ---

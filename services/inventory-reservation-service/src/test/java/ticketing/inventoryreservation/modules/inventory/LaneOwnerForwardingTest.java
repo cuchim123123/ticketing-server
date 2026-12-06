@@ -128,4 +128,72 @@ final class LaneOwnerForwardingTest {
       peerServer.stop(0);
     }
   }
+
+  @Test
+  void skipsDynamoDbLookupWhenReplicaHoldsFreshLocalLease() throws Exception {
+    ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
+    Sha256HashAdapter hash = new Sha256HashAdapter();
+    InMemoryLuaLaneEngine engine = new InMemoryLuaLaneEngine(hash, mapper);
+    InMemoryInventoryJournalStore delegate = new InMemoryInventoryJournalStore(hash, mapper);
+    Instant now = Instant.parse("2026-12-06T03:00:00Z");
+    Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+
+    UUID perfId = UUID.randomUUID();
+    UUID catId = UUID.randomUUID();
+    UUID customerId = UUID.randomUUID();
+    LaneKey lane0 = new LaneKey(perfId, 0);
+
+    var ownership =
+        new LeaseOwnershipCoordinator(
+            delegate, "node-local", "http://127.0.0.1:18081", Duration.ofSeconds(2), 500_000_000L);
+    var lease = ownership.acquireInitialLease(lane0, now, 60);
+    engine.initializeCapacity(
+        lane0, lease.epoch(), lease.ownerInstanceId(), "op-init-local", Map.of(catId, 10), now);
+
+    // Fail loudly if filter invokes findLeaseFresh despite fresh local ownership!
+    var failingStore =
+        (ticketing.inventoryreservation.modules.inventory.application.ports.outbound
+                .InventoryJournalStorePort)
+            java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {
+                  ticketing.inventoryreservation.modules.inventory.application.ports.outbound
+                      .InventoryJournalStorePort.class
+                },
+                (proxy, method, args) -> {
+                  if ("findLeaseFresh".equals(method.getName())) {
+                    throw new AssertionError(
+                        "LaneOwnerForwardingFilter must not call findLeaseFresh when locally owned");
+                  }
+                  return method.invoke(delegate, args);
+                });
+
+    LaneOwnerForwardingFilter filter =
+        new LaneOwnerForwardingFilter(engine, failingStore, ownership, mapper, clock);
+    String payload =
+        "{\"campaignId\":\""
+            + UUID.randomUUID()
+            + "\",\"performanceId\":\""
+            + perfId
+            + "\",\"items\":[]}";
+    MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/v1/reservations");
+    req.setUserPrincipal(() -> customerId.toString());
+    req.setContentType("application/json");
+    req.setContent(payload.getBytes(StandardCharsets.UTF_8));
+    MockHttpServletResponse resp = new MockHttpServletResponse();
+    AtomicBoolean localChainInvoked = new AtomicBoolean(false);
+    filter.doFilter(
+        req,
+        resp,
+        new MockFilterChain() {
+          @Override
+          public void doFilter(
+              jakarta.servlet.ServletRequest request, jakarta.servlet.ServletResponse response) {
+            localChainInvoked.set(true);
+          }
+        });
+    assertTrue(
+        localChainInvoked.get(),
+        "Locally owned lane request must dispatch locally with zero DynamoDB reads");
+  }
 }

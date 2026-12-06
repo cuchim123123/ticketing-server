@@ -44,7 +44,6 @@ import ticketing.admission.modules.waitingroom.infrastructure.crypto.EcdsaGrantE
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.HmacCohortRanker;
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.UuidAdmissionIdGenerator;
 import ticketing.admission.modules.waitingroom.infrastructure.gateway.GrpcInventoryBindingGateway;
-import ticketing.admission.modules.waitingroom.infrastructure.gateway.LocalInventoryBindingGateway;
 import ticketing.admission.modules.waitingroom.infrastructure.grpc.AdmissionGrpcServer;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomReadDao;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomRepository;
@@ -270,25 +269,6 @@ public class AdmissionModuleConfiguration {
         props.catalogRepliesQueueName(),
         props.campaignRepliesQueueName(),
         props.eventsTopic());
-  }
-
-  // --- Isolated Test-Only Adapters (STRICTLY @Profile("test")) ---
-
-  @Bean
-  @Profile("test")
-  LocalInventoryBindingGateway localInventoryBindingGateway() {
-    return new LocalInventoryBindingGateway();
-  }
-
-  @Bean
-  @Profile("test")
-  WaitingRoomReadPort testJpaWaitingRoomReadPort(
-      SpringDataWaitingRoomRepository roomRepository,
-      SpringDataQueueEntryRepository entryRepository,
-      SpringDataAdmissionGrantRepository grantRepository,
-      SpringDataGrantBindingRepository bindingRepository) {
-    return new JpaWaitingRoomReadDao(
-        roomRepository, entryRepository, grantRepository, bindingRepository);
   }
 
   // --- Application Use Case Handlers ---

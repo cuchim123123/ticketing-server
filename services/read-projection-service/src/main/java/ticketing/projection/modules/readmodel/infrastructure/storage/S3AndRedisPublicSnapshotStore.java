@@ -81,70 +81,86 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   @Override
   public boolean publishWithGenerationFence(
       String snapshotKey, long generation, String payloadJson, Instant publishedAt) {
-    Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
-    if (current.isPresent()) {
-      if (current.get().purged() && generation <= current.get().generation()) {
-        return false;
-      }
-      if (generation < current.get().generation()) {
-        return false;
-      }
-    }
-    String etag = "\"gen-" + generation + "-" + Integer.toHexString(payloadJson.hashCode()) + "\"";
-    PublicSnapshotDocument doc =
-        new PublicSnapshotDocument(snapshotKey, generation, etag, payloadJson, false, publishedAt);
-    String s3Key = s3Key(snapshotKey);
+    ReentrantLock keyLock =
+        missFillLocks.computeIfAbsent(snapshotKey, ignored -> new ReentrantLock());
+    keyLock.lock();
     try {
-      s3Client.putObject(
-          PutObjectRequest.builder()
-              .bucket(bucketName)
-              .key(s3Key)
-              .contentType("application/json")
-              .metadata(Map.of("generation", Long.toString(generation), "etag", etag))
-              .build(),
-          RequestBody.fromString(objectMapper.writeValueAsString(doc), StandardCharsets.UTF_8));
-      if (current.isPresent()
-          && current.get().purged()
-          && generation > current.get().generation()) {
-        s3Client.deleteObject(
-            DeleteObjectRequest.builder()
-                .bucket(bucketName)
-                .key(tombstoneKey(snapshotKey))
-                .build());
+      Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
+      if (current.isPresent()) {
+        if (current.get().purged() && generation <= current.get().generation()) {
+          return false;
+        }
+        if (generation < current.get().generation()) {
+          return false;
+        }
       }
-      writeCache(snapshotKey, doc);
-      return true;
-    } catch (SdkException | JsonProcessingException ex) {
-      LOGGER.warn("Failed publishing S3 snapshot key={}: {}", snapshotKey, ex.getMessage());
-      return false;
+      String etag =
+          "\"gen-" + generation + "-" + Integer.toHexString(payloadJson.hashCode()) + "\"";
+      PublicSnapshotDocument doc =
+          new PublicSnapshotDocument(
+              snapshotKey, generation, etag, payloadJson, false, publishedAt);
+      String s3Key = s3Key(snapshotKey);
+      try {
+        s3Client.putObject(
+            PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(s3Key)
+                .contentType("application/json")
+                .metadata(Map.of("generation", Long.toString(generation), "etag", etag))
+                .build(),
+            RequestBody.fromString(objectMapper.writeValueAsString(doc), StandardCharsets.UTF_8));
+        if (current.isPresent()
+            && current.get().purged()
+            && generation > current.get().generation()) {
+          s3Client.deleteObject(
+              DeleteObjectRequest.builder()
+                  .bucket(bucketName)
+                  .key(tombstoneKey(snapshotKey))
+                  .build());
+        }
+        writeCache(snapshotKey, doc);
+        return true;
+      } catch (SdkException | JsonProcessingException ex) {
+        LOGGER.warn("Failed publishing S3 snapshot key={}: {}", snapshotKey, ex.getMessage());
+        return false;
+      }
+    } finally {
+      keyLock.unlock();
     }
   }
 
   @Override
   public boolean purgeWithPrivacyTombstone(String snapshotKey, long generation, Instant purgedAt) {
-    Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
-    if (current.isPresent() && generation < current.get().generation()) {
-      return false;
-    }
-    String s3Key = s3Key(snapshotKey);
-    PublicSnapshotDocument tombstone =
-        new PublicSnapshotDocument(
-            snapshotKey, generation, "\"purged-gen-" + generation + "\"", "{}", true, purgedAt);
+    ReentrantLock keyLock =
+        missFillLocks.computeIfAbsent(snapshotKey, ignored -> new ReentrantLock());
+    keyLock.lock();
     try {
-      s3Client.deleteObject(DeleteObjectRequest.builder().bucket(bucketName).key(s3Key).build());
-      s3Client.putObject(
-          PutObjectRequest.builder()
-              .bucket(bucketName)
-              .key(tombstoneKey(snapshotKey))
-              .contentType("application/json")
-              .build(),
-          RequestBody.fromString(
-              objectMapper.writeValueAsString(tombstone), StandardCharsets.UTF_8));
-      writeCache(snapshotKey, tombstone);
-      return true;
-    } catch (SdkException | JsonProcessingException ex) {
-      LOGGER.warn("Failed purging S3 snapshot key={}: {}", snapshotKey, ex.getMessage());
-      return false;
+      Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
+      if (current.isPresent() && generation < current.get().generation()) {
+        return false;
+      }
+      String s3Key = s3Key(snapshotKey);
+      PublicSnapshotDocument tombstone =
+          new PublicSnapshotDocument(
+              snapshotKey, generation, "\"purged-gen-" + generation + "\"", "{}", true, purgedAt);
+      try {
+        s3Client.deleteObject(DeleteObjectRequest.builder().bucket(bucketName).key(s3Key).build());
+        s3Client.putObject(
+            PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(tombstoneKey(snapshotKey))
+                .contentType("application/json")
+                .build(),
+            RequestBody.fromString(
+                objectMapper.writeValueAsString(tombstone), StandardCharsets.UTF_8));
+        writeCache(snapshotKey, tombstone);
+        return true;
+      } catch (SdkException | JsonProcessingException ex) {
+        LOGGER.warn("Failed purging S3 snapshot key={}: {}", snapshotKey, ex.getMessage());
+        return false;
+      }
+    } finally {
+      keyLock.unlock();
     }
   }
 

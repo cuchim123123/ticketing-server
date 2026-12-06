@@ -58,6 +58,7 @@ final class ArchitectureChecks {
       }
       inspectUnboundedExecutors(type, violations);
       inspectUntypedProtobufStruct(type, violations);
+      inspectProductionTestDoubles(type, violations);
       inspectConsistencyProtocolBoundaries(type, role, violations);
       if (role.layer() == PackageRole.Layer.DOMAIN
           && Set.of("aggregates", "entities", "valueobjects").contains(role.section())) {
@@ -258,5 +259,37 @@ final class ArchitectureChecks {
                     && method.getModifiers().contains(JavaModifier.PUBLIC)
                     && method.getRawReturnType().getName().equals("void"))
         .forEach(method -> violations.add("A5 public domain setter: " + method.getFullName()));
+  }
+
+  private static void inspectProductionTestDoubles(JavaClass type, Set<String> violations) {
+    String simple = type.getSimpleName();
+    if (simple.startsWith("InMemory")
+        || simple.startsWith("InProcess")
+        || (simple.startsWith("Local") && simple.endsWith("Gateway"))) {
+      violations.add("A6 test double forbidden in production: " + type.getName());
+    }
+    boolean hasTestProfile =
+        type.getMethods().stream()
+            .flatMap(m -> m.getAnnotations().stream())
+            .anyMatch(
+                ann -> {
+                  if (!ann.getRawType()
+                      .getName()
+                      .equals("org.springframework.context.annotation.Profile")) {
+                    return false;
+                  }
+                  Object val = ann.getProperties().get("value");
+                  if (val instanceof String[] arr) {
+                    for (String p : arr) {
+                      if ("test".equals(p)) {
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                });
+    if (hasTestProfile) {
+      violations.add("A6 @Profile(test) bean forbidden in production: " + type.getName());
+    }
   }
 }

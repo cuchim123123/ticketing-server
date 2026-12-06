@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -93,15 +94,20 @@ public final class LaneOwnerForwardingFilter extends OncePerRequestFilter {
 
     Optional<LaneKey> targetLane = resolveTargetLane(request, body);
     if (targetLane.isPresent()) {
-      Optional<LaneLease> leaseOpt = journalStore.findLeaseFresh(targetLane.get());
-      if (leaseOpt.isPresent()) {
-        LaneLease lease = leaseOpt.get();
-        if (lease.isValidAt(clock.instant())
-            && !ownership.ownerInstanceId().equals(lease.ownerInstanceId())
-            && !lease.ownerEndpoint().isBlank()
-            && !lease.ownerEndpoint().equals(ownership.ownerEndpoint())) {
-          forwardToOwner(request, response, lease.ownerEndpoint(), body);
-          return;
+      Instant now = clock.instant();
+      // Fast path: when this replica holds a fresh local active lease, dispatch locally without an
+      // extra synchronous DynamoDB GetItem round-trip on the HTTP ingress path.
+      if (!ownership.hasFreshLocalOwnership(targetLane.get(), now)) {
+        Optional<LaneLease> leaseOpt = journalStore.findLeaseFresh(targetLane.get());
+        if (leaseOpt.isPresent()) {
+          LaneLease lease = leaseOpt.get();
+          if (lease.isValidAt(now)
+              && !ownership.ownerInstanceId().equals(lease.ownerInstanceId())
+              && !lease.ownerEndpoint().isBlank()
+              && !lease.ownerEndpoint().equals(ownership.ownerEndpoint())) {
+            forwardToOwner(request, response, lease.ownerEndpoint(), body);
+            return;
+          }
         }
       }
     }

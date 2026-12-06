@@ -46,7 +46,7 @@ import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
 @ActiveProfiles("test")
 @SpringBootTest(
-    classes = AdmissionApplication.class,
+    classes = {AdmissionApplication.class, AdmissionTestConfiguration.class},
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "server.address=127.0.0.1",

@@ -194,6 +194,24 @@ public final class LeaseOwnershipCoordinator implements LaneOwnershipPort {
   }
 
   @Override
+  public boolean hasFreshLocalOwnership(LaneKey laneKey, Instant now) {
+    CachedOwnership cached = ownedLeases.get(laneKey);
+    if (cached == null || localCacheTtlNanos <= 0L) {
+      return false;
+    }
+    return (System.nanoTime() - cached.fetchedNanos()) < localCacheTtlNanos
+        && cached.lease().isOwnedAndValidAt(ownerInstanceId, now, clockSkewMargin.multipliedBy(2));
+  }
+
+  @Override
+  public List<LaneLease> locallyOwnedActiveLeases(Instant now) {
+    return ownedLeases.values().stream()
+        .map(CachedOwnership::lease)
+        .filter(l -> l.isOwnedAndValidAt(ownerInstanceId, now, clockSkewMargin))
+        .toList();
+  }
+
+  @Override
   public void invalidateLocalLease(LaneKey laneKey) {
     ownedLeases.remove(laneKey);
   }

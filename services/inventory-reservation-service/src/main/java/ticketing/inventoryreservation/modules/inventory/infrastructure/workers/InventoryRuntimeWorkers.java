@@ -26,6 +26,7 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.rec
 import ticketing.inventoryreservation.modules.inventory.application.commands.recoverlane.RecoverLaneHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.releasereservation.ReleaseReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
@@ -46,6 +47,8 @@ public final class InventoryRuntimeWorkers {
   private final InventoryJournalStorePort journalStore;
   private final InventoryOutboxRelayWorker outboxRelayWorker;
   private final InventoryCommandDispatcherWorker commandDispatcherWorker;
+  private final InventoryLaneEnginePort laneEngine;
+  private final DurableMutationPublisherPort publisher;
   private final LaneOwnershipPort ownership;
   private final Clock clock;
   private final String recoveryQueueName;
@@ -65,6 +68,7 @@ public final class InventoryRuntimeWorkers {
       ExecuteEscrowTransferHandler executeEscrowTransferHandler,
       RecoverLaneHandler recoverLaneHandler,
       InventoryLaneEnginePort laneEngine,
+      DurableMutationPublisherPort publisher,
       InventoryJournalStorePort journalStore,
       LaneOwnershipPort ownership,
       SqsClient sqsClient,
@@ -84,6 +88,8 @@ public final class InventoryRuntimeWorkers {
     this.recoverLaneHandler =
         Objects.requireNonNull(recoverLaneHandler, "recoverLaneHandler required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
+    this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
+    this.publisher = Objects.requireNonNull(publisher, "publisher required");
     this.ownership = Objects.requireNonNull(ownership, "ownership required");
     this.clock = Objects.requireNonNull(clock, "clock required");
     this.recoveryQueueName =
@@ -123,7 +129,7 @@ public final class InventoryRuntimeWorkers {
             campaignRepliesQueueName,
             this.leaseSeconds,
             this::runPersistenceStep);
-    this.executor = new ScheduledThreadPoolExecutor(10, new WorkerThreadFactory());
+    this.executor = new ScheduledThreadPoolExecutor(11, new WorkerThreadFactory());
     this.executor.setRemoveOnCancelPolicy(true);
   }
 
@@ -137,6 +143,8 @@ public final class InventoryRuntimeWorkers {
     executor.scheduleWithFixedDelay(this::runPersistenceStep, 60, 15, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runPersistenceStep, 70, 15, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runPersistenceStep, 80, 15, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(
+        this::runPendingOutboxFlushStep, 200, 250, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runOutboxRelayStep, 150, 50, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runCommandsConsumerStep, 200, 100, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runRecoveryQueueStep, 250, 250, TimeUnit.MILLISECONDS);
@@ -231,6 +239,28 @@ public final class InventoryRuntimeWorkers {
     } catch (Throwable ex) {
       LOGGER.warn("Persistence handoff worker cycle error: {}", ex.getMessage());
     }
+  }
+
+  public int runPendingOutboxFlushStep() {
+    int flushed = 0;
+    try {
+      Instant now = clock.instant();
+      for (LaneLease lease : ownership.locallyOwnedActiveLeases(now)) {
+        try {
+          if (laneEngine.pendingOutboxCount(lease.laneKey()) > 0L) {
+            flushed += publisher.flushPending(lease.laneKey(), lease, now);
+          }
+        } catch (RuntimeException laneEx) {
+          LOGGER.debug(
+              "Deferred pending outbox flush on {}: {}",
+              lease.laneKey().fifoGroupId(),
+              laneEx.getMessage());
+        }
+      }
+    } catch (Throwable ex) {
+      LOGGER.warn("Pending outbox flusher cycle error: {}", ex.getMessage());
+    }
+    return flushed;
   }
 
   public void runOutboxRelayStep() {

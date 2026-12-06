@@ -6,10 +6,8 @@ import java.util.UUID;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Profile;
 import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.AuthorizationLeaseVerifierPort;
-import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
@@ -18,13 +16,10 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.Sha256HashAdapter;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.UuidInventoryIdGenerator;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.InMemoryInventoryJournalStore;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.recovery.DeterministicLaneStateReconstructor;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.InMemoryLuaLaneEngine;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptRegistry;
-import ticketing.inventoryreservation.modules.inventory.infrastructure.sqs.InMemoryFifoHandoffQueue;
 
-/** Core shared beans (clock, JWT security, crypto, reconstructor) and test-only adapters. */
+/** Core shared beans (clock, JWT security, crypto, reconstructor). */
 @Configuration
 public class InventoryCoreConfiguration {
   @Bean
@@ -97,23 +92,5 @@ public class InventoryCoreConfiguration {
   @Bean
   LaneStateReconstructorPort laneStateReconstructor(HashPort hashPort, ObjectMapper objectMapper) {
     return new DeterministicLaneStateReconstructor(hashPort, objectMapper);
-  }
-
-  @Bean
-  @Profile("test")
-  InventoryLaneEnginePort testInMemoryLaneEngine(HashPort hashPort, ObjectMapper objectMapper) {
-    return new InMemoryLuaLaneEngine(hashPort, objectMapper);
-  }
-
-  @Bean
-  @Profile("test")
-  FifoHandoffQueuePort testInMemoryFifoQueue() {
-    return new InMemoryFifoHandoffQueue();
-  }
-
-  @Bean
-  @Profile("test")
-  InventoryJournalStorePort testInMemoryJournalStore(HashPort hashPort, ObjectMapper objectMapper) {
-    return new InMemoryInventoryJournalStore(hashPort, objectMapper);
   }
 }

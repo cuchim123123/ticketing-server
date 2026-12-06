@@ -41,7 +41,7 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Offe
 @ActiveProfiles("test")
 @AutoConfigureObservability
 @SpringBootTest(
-    classes = InventoryReservationApplication.class,
+    classes = {InventoryReservationApplication.class, InventoryTestConfiguration.class},
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "server.address=127.0.0.1",

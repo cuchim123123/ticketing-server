@@ -45,7 +45,7 @@ import ticketing.projection.bootstrap.ReadProjectionApplication;
 
 @ActiveProfiles("test")
 @SpringBootTest(
-    classes = ReadProjectionApplication.class,
+    classes = {ReadProjectionApplication.class, ReadProjectionTestConfiguration.class},
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "server.address=127.0.0.1",

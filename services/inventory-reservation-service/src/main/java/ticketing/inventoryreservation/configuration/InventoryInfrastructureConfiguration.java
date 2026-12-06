@@ -31,6 +31,7 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.pro
 import ticketing.inventoryreservation.modules.inventory.application.commands.recoverlane.RecoverLaneHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.releasereservation.ReleaseReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
@@ -210,6 +211,7 @@ public class InventoryInfrastructureConfiguration {
       ExecuteEscrowTransferHandler executeEscrowTransferHandler,
       RecoverLaneHandler recoverLaneHandler,
       InventoryLaneEnginePort laneEngine,
+      DurableMutationPublisherPort publisher,
       InventoryJournalStorePort journalStore,
       LaneOwnershipPort ownership,
       SqsClient sqsClient,
@@ -230,6 +232,7 @@ public class InventoryInfrastructureConfiguration {
             executeEscrowTransferHandler,
             recoverLaneHandler,
             laneEngine,
+            publisher,
             journalStore,
             ownership,
             sqsClient,

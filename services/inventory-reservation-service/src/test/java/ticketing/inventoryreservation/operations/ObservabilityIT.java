@@ -29,7 +29,11 @@ import ticketing.inventoryreservation.bootstrap.InventoryReservationApplication;
 @AutoConfigureObservability
 @ExtendWith(OutputCaptureExtension.class)
 @SpringBootTest(
-    classes = {InventoryReservationApplication.class, ObservabilityIT.TestProbeConfig.class},
+    classes = {
+      InventoryReservationApplication.class,
+      InventoryTestConfiguration.class,
+      ObservabilityIT.TestProbeConfig.class
+    },
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "management.server.port=0",
