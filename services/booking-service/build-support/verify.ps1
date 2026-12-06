@@ -62,8 +62,8 @@ try {
         $archPrefix = "$basePackage.architecture"
         $fixtures = @('NamingFixtureTest', 'RuleFixtureTest', 'TransportFixtureTest')
         $fixtureFqns = $fixtures | ForEach-Object { "$archPrefix.$_" }
-        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns
-        $opsFailsafe = @("$basePackage.operations.CampaignFlowIT")
+        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns + @('ticketing.booking.modules.booking.infrastructure.grpc.BookingGrpcContractTest')
+        $opsFailsafe = @('ticketing.booking.operations.BookingFlowIT')
         switch ($Gate) {
             'V03' {
                 Invoke-Maven clean test '-Dtest=ArchitectureTest'
@@ -74,12 +74,12 @@ try {
                 Assert-Reports 'target/surefire-reports' $fixtureFqns
             }
             'V07' {
-                Invoke-Maven clean verify '-Dit.test=CampaignFlowIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Invoke-Maven clean verify '-Dit.test=BookingFlowIT'
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.BookingFlowIT")
             }
             'V08' {
-                Invoke-Maven clean verify '-Dit.test=CampaignFlowIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Invoke-Maven clean verify '-Dit.test=BookingFlowIT'
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.BookingFlowIT")
             }
             default {
                 Invoke-Maven clean verify

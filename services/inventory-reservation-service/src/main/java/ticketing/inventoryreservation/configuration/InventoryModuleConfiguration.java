@@ -1,5 +1,6 @@
 package ticketing.inventoryreservation.configuration;
 
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
@@ -99,6 +100,12 @@ public class InventoryModuleConfiguration {
             publisher,
             OrderedLaneMutationPublisher::totalEstimatedPendingOutbox)
         .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_pending_handoff_oldest_seconds",
+            publisher,
+            p -> p.totalEstimatedPendingOutbox() > 0 ? p.averageSqsAckMillis() / 1000.0 : 0.0)
+        .register(meterRegistry);
+    Counter.builder("ticketing_inventory_conservation_violations").register(meterRegistry);
     return publisher;
   }
 
@@ -224,6 +231,23 @@ public class InventoryModuleConfiguration {
             store ->
                 store.listAllLeases().stream()
                     .filter(l -> l.state() == LaneLifecycleState.QUARANTINED)
+                    .count())
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_poison_staging_records",
+            journalStore,
+            store ->
+                store.listAllLeases().stream()
+                    .mapToLong(l -> store.listPoisonMessages(l.laneKey()).size())
+                    .sum())
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_sequence_gap_count",
+            journalStore,
+            store ->
+                store.listAllLeases().stream()
+                    .flatMap(l -> store.listPoisonMessages(l.laneKey()).stream())
+                    .filter(p -> p.reason() != null && p.reason().contains("GAP"))
                     .count())
         .register(meterRegistry);
     return handler;

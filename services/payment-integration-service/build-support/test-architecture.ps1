@@ -64,7 +64,8 @@ public interface Reader { java.sql.Connection read(); }
     Invoke-ArchitectureProbe 'foreign effective source root' @('A7 production source root must be')
 
     $localRoot = [Security.SecurityElement]::Escape((Join-Path $project.FullName 'src/main/java'))
-    $roots = "<compileSourceRoots><compileSourceRoot>$localRoot</compileSourceRoot><compileSourceRoot>$escaped</compileSourceRoot></compileSourceRoots>"
+    $protoRoot = [Security.SecurityElement]::Escape((Join-Path $project.FullName 'target/generated-sources/protobuf'))
+    $roots = "<compileSourceRoots><compileSourceRoot>$localRoot</compileSourceRoot><compileSourceRoot>$protoRoot</compileSourceRoot><compileSourceRoot>$escaped</compileSourceRoot></compileSourceRoots>"
     $compiler = '<artifactId>maven-compiler-plugin</artifactId>'
     $extraRoot = "<executions><execution><id>default-compile</id><configuration>$roots</configuration></execution></executions>"
     $pom.Replace($compiler, "$compiler$extraRoot") | Set-Content -LiteralPath 'pom.xml'

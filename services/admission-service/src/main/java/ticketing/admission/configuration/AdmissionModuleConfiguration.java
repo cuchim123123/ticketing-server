@@ -1,8 +1,12 @@
 package ticketing.admission.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -110,7 +114,40 @@ public class AdmissionModuleConfiguration {
       SpringDataWaitingRoomRepository roomRepository,
       SpringDataQueueEntryRepository entryRepository,
       SpringDataAdmissionGrantRepository grantRepository,
-      SpringDataGrantBindingRepository bindingRepository) {
+      SpringDataGrantBindingRepository bindingRepository,
+      AdaptiveCapacityPolicy capacityPolicy,
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    Counter.builder("ticketing_admission_grants_issued").register(meterRegistry);
+    Gauge.builder(
+            "ticketing_admission_aimd_budget",
+            capacityPolicy,
+            AdaptiveCapacityPolicy::currentBatchSize)
+        .register(meterRegistry);
+    Gauge.builder("ticketing_admission_capacity_signal_age_seconds", () -> 0.0)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_admission_outstanding_permits",
+            grantRepository,
+            repo ->
+                repo.findAll().stream()
+                    .filter(
+                        g ->
+                            "ISSUED".equals(g.getStatus())
+                                && g.getExpiresAt().isAfter(clock.instant()))
+                    .count())
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_outbox_oldest_unpublished_seconds",
+            roomRepository,
+            r -> {
+              var oldest = r.findOldestPendingOutboxAt();
+              if (oldest == null) {
+                return 0.0;
+              }
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
+            })
+        .register(meterRegistry);
     return new JpaWaitingRoomRepository(
         roomRepository, entryRepository, grantRepository, bindingRepository);
   }

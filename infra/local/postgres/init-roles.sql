@@ -53,36 +53,43 @@ CREATE EXTENSION IF NOT EXISTS btree_gist;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO catalog_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE catalog_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect identity_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO identity_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE identity_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect campaign_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO campaign_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE campaign_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect admission_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO admission_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE admission_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect booking_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO booking_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE booking_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect payment_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO payment_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE payment_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect ticketing_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO ticketing_app;
 GRANT USAGE ON SCHEMA public TO debezium_cdc;
+ALTER DEFAULT PRIVILEGES FOR ROLE ticketing_app IN SCHEMA public GRANT SELECT ON TABLES TO debezium_cdc;
 
 \connect probe_a_db
 REVOKE ALL ON SCHEMA public FROM PUBLIC;

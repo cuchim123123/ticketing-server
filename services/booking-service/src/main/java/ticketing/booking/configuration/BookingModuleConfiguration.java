@@ -1,8 +1,12 @@
 package ticketing.booking.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -95,7 +99,29 @@ public class BookingModuleConfiguration {
   BookingMessagingPort bookingMessagingPort(
       SpringDataBookingInboxRepository inboxRepo,
       SpringDataBookingTimelineRepository timelineRepo,
-      SpringDataBookingOutboxRepository outboxRepo) {
+      SpringDataBookingOutboxRepository outboxRepo,
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    Counter.builder("ticketing_booking_transitions")
+        .tag("status", "CONFIRMED")
+        .register(meterRegistry);
+    Counter.builder("ticketing_booking_transitions")
+        .tag("status", "CANCELLED")
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_outbox_oldest_unpublished_seconds",
+            outboxRepo,
+            repo -> {
+              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
+              if (pending.isEmpty()) {
+                return 0.0;
+              }
+              return Math.max(
+                  0.0,
+                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
+                      .toSeconds());
+            })
+        .register(meterRegistry);
     return new JpaBookingMessagingAdapter(inboxRepo, timelineRepo, outboxRepo);
   }
 

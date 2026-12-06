@@ -8,10 +8,20 @@ variable "alb_security_group_id" { type = string }
 variable "container_image_registry" { type = string }
 variable "image_tag" { type = string }
 variable "prescale_multiplier" { type = number }
+variable "alb_certificate_arn" {
+  type    = string
+  default = ""
+}
+variable "cloudfront_origin_verify_secret" {
+  type      = string
+  sensitive = true
+  default   = ""
+}
 variable "http_services" {
   type = map(object({
     port       = number
     mgmt_port  = number
+    grpc_port  = optional(number, 0)
     cpu        = number
     memory     = number
     min_tasks  = number
@@ -54,6 +64,62 @@ resource "aws_lb" "gateway" {
   idle_timeout       = 300 # Supports long-lived authenticated SSE streams
 }
 
+resource "aws_lb_target_group" "gateway" {
+  name        = "${var.name_prefix}-gw-tg"
+  port        = 8080
+  protocol    = "HTTP"
+  target_type = "ip"
+  vpc_id      = var.vpc_id
+
+  health_check {
+    enabled             = true
+    path                = "/actuator/health/readiness"
+    port                = "9080"
+    protocol            = "HTTP"
+    matcher             = "200"
+    interval            = 15
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+  }
+}
+
+resource "aws_lb_listener" "gateway_https" {
+  count             = var.alb_certificate_arn != "" ? 1 : 0
+  load_balancer_arn = aws_lb.gateway.arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.alb_certificate_arn
+
+  default_action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "application/json"
+      message_body = "{\"error\":\"FORBIDDEN_DIRECT_ORIGIN\"}"
+      status_code  = "403"
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "gateway_cloudfront_verified" {
+  count        = var.alb_certificate_arn != "" ? 1 : 0
+  listener_arn = aws_lb_listener.gateway_https[0].arn
+  priority     = 10
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.gateway.arn
+  }
+
+  condition {
+    http_header {
+      http_header_name = "X-Origin-Verify"
+      values           = [var.cloudfront_origin_verify_secret]
+    }
+  }
+}
+
 resource "aws_service_discovery_service" "http" {
   for_each = var.http_services
   name     = each.key
@@ -84,14 +150,25 @@ resource "aws_ecs_task_definition" "http" {
       image       = "${var.container_image_registry}/${each.key}:${var.image_tag}"
       essential   = true
       stopTimeout = 60
-      portMappings = [
-        { containerPort = each.value.port, protocol = "tcp" }
-      ]
-      environment = [
-        { name = "SPRING_PROFILES_ACTIVE", value = "prod" },
-        { name = "MANAGEMENT_SERVER_ADDRESS", value = "127.0.0.1" },
-        { name = "MANAGEMENT_SERVER_PORT", value = tostring(each.value.mgmt_port) }
-      ]
+      portMappings = concat(
+        [
+          { containerPort = each.value.port, protocol = "tcp" },
+          { containerPort = each.value.mgmt_port, protocol = "tcp" }
+        ],
+        each.value.grpc_port > 0 ? [{ containerPort = each.value.grpc_port, protocol = "tcp" }] : []
+      )
+      environment = concat(
+        [
+          { name = "SPRING_PROFILES_ACTIVE", value = "prod" },
+          { name = "SERVER_ADDRESS", value = "0.0.0.0" },
+          { name = "MANAGEMENT_ADDRESS", value = each.value.public_alb ? "0.0.0.0" : "127.0.0.1" },
+          { name = "MANAGEMENT_PORT", value = tostring(each.value.mgmt_port) }
+        ],
+        each.value.grpc_port > 0 ? [
+          { name = "GRPC_BIND_ADDRESS", value = "0.0.0.0" },
+          { name = "GRPC_PORT", value = tostring(each.value.grpc_port) }
+        ] : []
+      )
     }
   ])
 }
@@ -107,6 +184,15 @@ resource "aws_ecs_service" "http" {
   deployment_circuit_breaker {
     enable   = true
     rollback = true
+  }
+
+  dynamic "load_balancer" {
+    for_each = each.value.public_alb ? [1] : []
+    content {
+      target_group_arn = aws_lb_target_group.gateway.arn
+      container_name   = each.key
+      container_port   = each.value.port
+    }
   }
 
   network_configuration {

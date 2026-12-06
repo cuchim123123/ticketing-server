@@ -1,8 +1,12 @@
 package ticketing.payment.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -113,7 +117,44 @@ public class PaymentModuleConfiguration {
       SpringDataRefundOperationRepository refundRepository,
       SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository,
       SpringDataPaymentOutboxRepository outboxRepository,
-      Clock clock) {
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    Counter.builder("ticketing_payment_quarantined").register(meterRegistry);
+    Counter.builder("ticketing_payment_attempts")
+        .tags("provider", "stripe", "outcome", "initiated")
+        .register(meterRegistry);
+    Counter.builder("ticketing_payment_safe_release_authorized").register(meterRegistry);
+    Counter.builder("ticketing_payment_refunds_succeeded")
+        .tag("provider", "stripe")
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_payment_unknown_attempts_past_deadline_seconds",
+            attemptRepository,
+            repo ->
+                repo.findAll().stream()
+                    .filter(a -> "UNKNOWN".equals(a.getStatus()))
+                    .mapToDouble(
+                        a ->
+                            Math.max(
+                                0.0,
+                                Duration.between(a.getUpdatedAt(), clock.instant()).toSeconds()))
+                    .max()
+                    .orElse(0.0))
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_outbox_oldest_unpublished_seconds",
+            outboxRepository,
+            repo -> {
+              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
+              if (pending.isEmpty()) {
+                return 0.0;
+              }
+              return Math.max(
+                  0.0,
+                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
+                      .toSeconds());
+            })
+        .register(meterRegistry);
     return new JpaPaymentSessionRepository(
         sessionRepository,
         attemptRepository,

@@ -3,6 +3,10 @@ package ticketing.projection.configuration;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.net.URI;
 import java.time.Clock;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -212,17 +216,27 @@ public class ReadProjectionModuleConfiguration {
       RealtimeBrokerPort realtimeBroker,
       ProjectionInfrastructureProperties props,
       ObjectMapper objectMapper,
-      Clock clock) {
-    return new ProjectionAuthAndSseFilter(
-        jwtVerifier,
-        streamSnapshotHandler,
-        realtimeBroker,
-        objectMapper,
-        clock,
-        props.effectiveSseMaxConnections(),
-        props.effectiveSseHeartbeatIntervalMs(),
-        props.effectiveSseSessionTimeoutMs(),
-        props.effectiveSseQueueCapacity());
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    ProjectionAuthAndSseFilter filter =
+        new ProjectionAuthAndSseFilter(
+            jwtVerifier,
+            streamSnapshotHandler,
+            realtimeBroker,
+            objectMapper,
+            clock,
+            props.effectiveSseMaxConnections(),
+            props.effectiveSseHeartbeatIntervalMs(),
+            props.effectiveSseSessionTimeoutMs(),
+            props.effectiveSseQueueCapacity());
+    Gauge.builder(
+            "ticketing_projection_sse_active_streams",
+            filter,
+            ProjectionAuthAndSseFilter::activeConnectionCount)
+        .register(meterRegistry);
+    Counter.builder("ticketing_projection_privacy_purge_failures").register(meterRegistry);
+    Timer.builder("ticketing_projection_lag").publishPercentileHistogram().register(meterRegistry);
+    return filter;
   }
 
   @Bean

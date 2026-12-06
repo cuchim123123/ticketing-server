@@ -57,6 +57,7 @@ final class ArchitectureChecks {
         inspectAmbientCalls(type, violations);
       }
       inspectUnboundedExecutors(type, violations);
+      inspectUntypedProtobufStruct(type, violations);
       inspectConsistencyProtocolBoundaries(type, role, violations);
       if (role.layer() == PackageRole.Layer.DOMAIN
           && Set.of("aggregates", "entities", "valueobjects").contains(role.section())) {
@@ -216,6 +217,14 @@ final class ArchitectureChecks {
         || methodName.equals("prepareDedicatedAllocation")
         || methodName.equals("activateOfferPolicy")
         || methodName.equals("closeCampaign");
+  }
+
+  private static void inspectUntypedProtobufStruct(JavaClass type, Set<String> violations) {
+    for (var edge : type.getDirectDependenciesFromSelf()) {
+      if (edge.getTargetClass().getName().equals("com.google.protobuf.Struct")) {
+        violations.add("A6 untyped gRPC Struct forbidden: " + edge.getDescription());
+      }
+    }
   }
 
   private static boolean isAmbient(AccessTarget.CodeUnitAccessTarget method) {

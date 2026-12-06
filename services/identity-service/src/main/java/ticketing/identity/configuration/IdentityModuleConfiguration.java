@@ -1,7 +1,10 @@
 package ticketing.identity.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -123,7 +126,22 @@ public class IdentityModuleConfiguration {
   }
 
   @Bean
-  IdentityOutboxPort identityOutboxPort(SpringDataIdentityOutboxRepository repository) {
+  IdentityOutboxPort identityOutboxPort(
+      SpringDataIdentityOutboxRepository repository, Clock clock, MeterRegistry meterRegistry) {
+    Gauge.builder(
+            "ticketing_outbox_oldest_unpublished_seconds",
+            repository,
+            repo -> {
+              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
+              if (pending.isEmpty()) {
+                return 0.0;
+              }
+              return Math.max(
+                  0.0,
+                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
+                      .toSeconds());
+            })
+        .register(meterRegistry);
     return new JpaIdentityOutboxAdapter(repository);
   }
 

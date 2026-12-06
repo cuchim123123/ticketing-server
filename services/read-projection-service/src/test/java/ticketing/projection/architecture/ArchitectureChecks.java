@@ -23,7 +23,8 @@ final class ArchitectureChecks {
       Set.of(
           "java.util.concurrent.Executors.newCachedThreadPool",
           "java.util.concurrent.Executors.newFixedThreadPool",
-          "java.util.concurrent.Executors.newSingleThreadExecutor");
+          "java.util.concurrent.Executors.newSingleThreadExecutor",
+          "java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor");
   private static final Set<String> CLOCK_TYPES =
       Set.of("java.time.Clock", "java.time.InstantSource");
   private final String base;
@@ -47,6 +48,7 @@ final class ArchitectureChecks {
         inspectAmbientCalls(type, violations);
       }
       inspectUnboundedExecutors(type, violations);
+      inspectUntypedProtobufStruct(type, violations);
       if (role.layer() == PackageRole.Layer.DOMAIN
           && Set.of("aggregates", "entities", "valueobjects").contains(role.section())) {
         inspectDomainModel(type, role.section().equals("valueobjects"), violations);
@@ -108,6 +110,14 @@ final class ArchitectureChecks {
                 UNBOUNDED_EXECUTOR_METHODS.contains(
                     access.getTarget().getOwner().getName() + "." + access.getTarget().getName()))
         .forEach(access -> violations.add("A6 unbounded executor: " + access.getDescription()));
+  }
+
+  private static void inspectUntypedProtobufStruct(JavaClass type, Set<String> violations) {
+    for (var edge : type.getDirectDependenciesFromSelf()) {
+      if (edge.getTargetClass().getName().equals("com.google.protobuf.Struct")) {
+        violations.add("A6 untyped gRPC Struct forbidden: " + edge.getDescription());
+      }
+    }
   }
 
   private static boolean isAmbient(AccessTarget.CodeUnitAccessTarget method) {

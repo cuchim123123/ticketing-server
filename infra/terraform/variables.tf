@@ -41,6 +41,12 @@ variable "rds_instance_class" {
   default     = "db.m7g.large"
 }
 
+variable "docdb_instance_class" {
+  description = "Amazon DocumentDB (MongoDB-compatible) instance class for read-projection-service."
+  type        = string
+  default     = "db.r6g.large"
+}
+
 variable "inventory_redis_node_type" {
   description = "ElastiCache node type for ADR-01 Inventory Redis Cluster (3 shards x 2 nodes)."
   type        = string
@@ -73,4 +79,17 @@ variable "allowed_payment_egress_cidrs" {
   description = "Allowlisted destination CIDRs permitted via payment-egress-gateway (e.g. Stripe API ranges)."
   type        = list(string)
   default     = []
+}
+
+variable "alb_certificate_arn" {
+  description = "ACM TLS certificate ARN attached to the Gateway ALB HTTPS listener."
+  type        = string
+  default     = ""
+}
+
+variable "cloudfront_origin_verify_secret" {
+  description = "Shared secret sent by CloudFront in X-Origin-Verify and enforced by ALB listener rules."
+  type        = string
+  sensitive   = true
+  default     = ""
 }

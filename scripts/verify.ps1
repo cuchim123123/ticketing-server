@@ -13,6 +13,27 @@ if ($Service) {
     $paths = @($Service)
 }
 
+# Verify byte-for-byte parity between canonical contracts/grpc/proto/* and every service's src/main/protobuf/*
+if ($Gate -in @('All', 'V03', 'V04', 'V09')) {
+    $canonicalRoot = Join-Path $repository 'contracts/grpc/proto'
+    foreach ($path in $paths) {
+        $svcProtoRoot = Join-Path $repository "$path/src/main/protobuf"
+        if (-not (Test-Path -LiteralPath $svcProtoRoot -PathType Container)) { continue }
+        foreach ($protoFile in Get-ChildItem -LiteralPath $svcProtoRoot -Filter '*.proto' -Recurse -File) {
+            $rel = [IO.Path]::GetRelativePath($svcProtoRoot, $protoFile.FullName)
+            $canonicalFile = Join-Path $canonicalRoot $rel
+            if (-not (Test-Path -LiteralPath $canonicalFile -PathType Leaf)) {
+                throw "Proto drift detected: $path/src/main/protobuf/$rel has no canonical counterpart in contracts/grpc/proto/."
+            }
+            $svcHash = (Get-FileHash -LiteralPath $protoFile.FullName -Algorithm SHA256).Hash
+            $canHash = (Get-FileHash -LiteralPath $canonicalFile -Algorithm SHA256).Hash
+            if ($svcHash -ne $canHash) {
+                throw "Proto drift detected: $path/src/main/protobuf/$rel differs from contracts/grpc/proto/$rel."
+            }
+        }
+    }
+}
+
 if ($Gate -in @('All', 'V01', 'V02', 'V03', 'V04', 'V07', 'V08', 'V09')) {
     foreach ($path in $paths) {
         $global:LASTEXITCODE = 0
@@ -23,15 +44,16 @@ if ($Gate -in @('All', 'V01', 'V02', 'V03', 'V04', 'V07', 'V08', 'V09')) {
     }
 }
 
-if (-not $Service -and $Gate -in @('V05', 'V06')) {
+if (-not $Service -and $Gate -in @('All', 'V05', 'V06')) {
     $infraRunner = Join-Path $repository 'tests/ops/verify-infra.ps1'
     if (-not (Test-Path -LiteralPath $infraRunner -PathType Leaf)) {
         throw "Infrastructure verification runner is missing: $infraRunner"
     }
+    $infraGate = if ($Gate -eq 'All') { 'V05' } else { $Gate }
     $global:LASTEXITCODE = 0
-    & $infraRunner -Gate $Gate
+    & $infraRunner -Gate $infraGate
     if ($LASTEXITCODE -ne 0) {
-        throw "Infrastructure gate $Gate failed with exit code $LASTEXITCODE."
+        throw "Infrastructure gate $infraGate failed with exit code $LASTEXITCODE."
     }
 }
 

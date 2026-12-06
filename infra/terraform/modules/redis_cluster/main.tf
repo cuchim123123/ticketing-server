@@ -10,20 +10,47 @@ resource "aws_elasticache_subnet_group" "this" {
   subnet_ids = var.data_subnet_ids
 }
 
-resource "aws_elasticache_parameter_group" "noeviction_cluster" {
-  name   = "${var.name_prefix}-redis7-noeviction-cluster"
+# Cluster-Mode-Enabled parameter group strictly for ADR-01 Inventory Redis Cluster
+resource "aws_elasticache_parameter_group" "inventory_cluster_noeviction" {
+  name   = "${var.name_prefix}-redis7-inv-cluster"
   family = "redis7"
 
-  # Authoritative Inventory & Admission state MUST NEVER evict keys under memory pressure.
+  parameter {
+    name  = "cluster-enabled"
+    value = "yes"
+  }
+
   parameter {
     name  = "maxmemory-policy"
     value = "noeviction"
   }
 }
 
-resource "aws_elasticache_parameter_group" "projection_lru" {
-  name   = "${var.name_prefix}-redis7-projection-lru"
+# Cluster-Mode-Disabled parameter group for isolated Admission Redis (noeviction)
+resource "aws_elasticache_parameter_group" "admission_noeviction" {
+  name   = "${var.name_prefix}-redis7-adm-noevict"
   family = "redis7"
+
+  parameter {
+    name  = "cluster-enabled"
+    value = "no"
+  }
+
+  parameter {
+    name  = "maxmemory-policy"
+    value = "noeviction"
+  }
+}
+
+# Cluster-Mode-Disabled parameter group for isolated Projection / SSE PubSub Redis (allkeys-lru)
+resource "aws_elasticache_parameter_group" "projection_lru" {
+  name   = "${var.name_prefix}-redis7-proj-lru"
+  family = "redis7"
+
+  parameter {
+    name  = "cluster-enabled"
+    value = "no"
+  }
 
   parameter {
     name  = "maxmemory-policy"
@@ -40,7 +67,7 @@ resource "aws_elasticache_replication_group" "inventory" {
   node_type                  = var.inventory_redis_node_type
   num_node_groups            = 3
   replicas_per_node_group    = 1
-  parameter_group_name       = aws_elasticache_parameter_group.noeviction_cluster.name
+  parameter_group_name       = aws_elasticache_parameter_group.inventory_cluster_noeviction.name
   subnet_group_name          = aws_elasticache_subnet_group.this.name
   security_group_ids         = [var.security_group_id]
   at_rest_encryption_enabled = true
@@ -50,7 +77,7 @@ resource "aws_elasticache_replication_group" "inventory" {
   multi_az_enabled           = false
 }
 
-# 2. Admission Redis (isolated from Inventory)
+# 2. Admission Redis (isolated from Inventory; cluster mode disabled)
 resource "aws_elasticache_replication_group" "admission" {
   replication_group_id       = "${var.name_prefix}-admission"
   description                = "ADR-03 Admission waiting-room hot index (noeviction, rebuildable from admission_db)"
@@ -58,7 +85,7 @@ resource "aws_elasticache_replication_group" "admission" {
   engine_version             = "7.1"
   node_type                  = var.aux_redis_node_type
   num_cache_clusters         = 2
-  parameter_group_name       = aws_elasticache_parameter_group.noeviction_cluster.name
+  parameter_group_name       = aws_elasticache_parameter_group.admission_noeviction.name
   subnet_group_name          = aws_elasticache_subnet_group.this.name
   security_group_ids         = [var.security_group_id]
   at_rest_encryption_enabled = true
@@ -68,7 +95,7 @@ resource "aws_elasticache_replication_group" "admission" {
   multi_az_enabled           = true
 }
 
-# 3. Projection / SSE PubSub Redis (isolated cache tier)
+# 3. Projection / SSE PubSub Redis (isolated cache tier; cluster mode disabled)
 resource "aws_elasticache_replication_group" "projection" {
   replication_group_id       = "${var.name_prefix}-projection"
   description                = "ADR-08 Read Projection cache & SSE PubSub (allkeys-lru)"
@@ -85,3 +112,7 @@ resource "aws_elasticache_replication_group" "projection" {
   automatic_failover_enabled = true
   multi_az_enabled           = true
 }
+
+output "inventory_configuration_endpoint" { value = aws_elasticache_replication_group.inventory.configuration_endpoint_address }
+output "admission_primary_endpoint" { value = aws_elasticache_replication_group.admission.primary_endpoint_address }
+output "projection_primary_endpoint" { value = aws_elasticache_replication_group.projection.primary_endpoint_address }

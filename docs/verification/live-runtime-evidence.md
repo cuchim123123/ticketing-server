@@ -176,3 +176,55 @@ Every request below was a **fresh distinct-buyer `201 HELD` reservation** on a *
 > 1. **Hot-path publish latency (`ddbVerify = 135.3–169.8 ms`):** Synchronous strongly consistent `GetItem` against `inventory_lane_control` before `ack_outbox_prefix.lua` accounts for **72–85%** of batch publish time, contending with `TransactWriteItems` on DynamoDB Local's single-writer SQLite engine (`ddbTx = 95.0–344.1 ms`).
 > 2. **Sustained Journal Deficit (`154.9 RPS` accepted vs `44.2 muts/s` applied at 16 lanes):** Even with 4 concurrent persistence consumers and `DeleteMessageBatch`, DynamoDB Local's SQLite lock caps total `TransactWriteItems` throughput at `~44–45 muts/s`, accumulating `684` queued mutations (`12.9s` catchup).
 > 3. **Architectural Amplification Remaining:** At low per-lane concurrency (`48 threads / 16 lanes = 3`), `avgBatch` drops from `18.46 -> 2.02`, raising `ddbTx/mut` `9.2x` (`0.054 -> 0.496`) and total DynamoDB ops (`3N+2` items per transaction + `leaseReads`). Production sustained throughput (`500 RPS` at `p99 <= 500ms` with bounded journal lag) remains **UNVERIFIED** pending managed AWS ElastiCache + SQS FIFO + DynamoDB staging benchmarks.
+
+---
+
+## 8. Pass 2 Full-System Remediation (`ISS-007` – `ISS-036`) — Live 11-Service Docker Runtime, CDC, SSE, Metrics & Load Evidence
+
+Executed after completing all 6 remediation waves across all 11 services, `contracts/grpc/proto/*`, `infra/local/`, `infra/terraform/`, and CI scripts against the real WSL2 Docker stack (`DOCKER_VERSION=29.4.0`, PostgreSQL 17.2, 6-node Redis Cluster, Admission Redis, Projection Redis, DynamoDB Local, LocalStack SQS FIFO & S3, Kafka KRaft, Debezium Connect `3.0.0.Final`, MongoDB rs0):
+
+### 8.1 Re-Executed Real-Infra Inventory Verification & Single-Hot-SKU Benchmark (`-Dticketing.realInfra=true`, `3/3 PASS`, `0 skipped`)
+
+| Lanes | Fresh Holds (`HELD`) | Accept RPS | Live Journal Muts/s | Burst-End Backlog (`Catchup`) | p50 / p95 / p99 | Redis (`evalSha` + `nonLua` = `total`)/res | SQS Batches (`Avg Batch`) | DDB (`tx`, `tx/mut`) | Component Latency ms (`evalSha` / `sqsSend` / `ddbVerify` / `ackLua` / `ddbTx`) | Post-Run Integrity |
+| ---: | ---: | ---: | ---: | --- | --- | --- | --- | --- | --- | --- |
+| **1** | `240 / 240` | **52.2** | **25.0** | `192` (`4,986.5 ms`) | `444.2 / 1,030.6 / 1,183.5 ms` | `1.07 + 0.14 = 1.21` (`loads=14`) | `17` (**14.12**) | `17` (**0.071**) | `10.32 / 57.39 / 158.22 / 4.63 / 404.13` | `pendingOutbox=0`, `maxSeqLag=0` |
+| **4** | `480 / 480` | **80.4** | **31.6** | `372` (`9,232.5 ms`) | `412.0 / 858.8 / 1,000.0 ms` | `1.92 total` | `147` (**3.27**) | `147` (**0.306**) | `3.43 / 20.06 / 108.00 / 2.54 / 207.96` | `pendingOutbox=0`, `maxSeqLag=0` |
+| **16** | `800 / 800` | **140.8** | **35.0** | `734` (`17,181.7 ms`) | `359.3 / 603.6 / 761.3 ms` | `2.64 total` | `438` (**1.83**) | `438` (**0.548**) | `3.88 / 31.47 / 95.76 / 3.27 / 121.83` | `pendingOutbox=0`, `maxSeqLag=0` |
+
+- **Real Redis Wipe + Deterministic Rebuild (`REAL_INFRA_RECOVERY`):** `oldEpoch=1 -> newEpoch=2`, `sealedSeq=9`, `state=ACTIVE`, **`durationMs = 207.68 ms`**.
+
+### 8.2 Live 11-Service Multi-Container Stack, Debezium CDC, Persistent QR, Continuous SSE & `OBS-001` Verification
+
+1. **11/11 Real Spring Boot JARs UP (`@Profile("!test")`) + 8/8 Typed Protobuf Netty gRPC Servers Listening:**
+   - All 8 gRPC services compiled directly from `contracts/grpc/proto/*` (`0` `com.google.protobuf.Struct` references across all `src/main`), listening on `9181..9188` and verified with generated-stub `*GrpcContractTest`s.
+2. **7/7 Debezium CDC Connectors `RUNNING` with PG17 Filtered `publish = 'insert'` Publications (`ISS-016`):**
+   - `outbox-identity`, `outbox-catalog`, `outbox-campaign`, `outbox-admission`, `outbox-booking`, `outbox-payment`, `outbox-ticketing` all `RUNNING` (`task 0 RUNNING`).
+   - Verified in PostgreSQL 17.2 `pg_publication_tables`: `dbz_publication|outbox_events|((destination_type)::text = 'KAFKA'::text)`.
+   - **Real Production Defect Caught & Fixed Live:** Initial live run revealed PostgreSQL 17 rejecting Java SQS outbox relay `UPDATE outbox_events` with `SQLState: 42P10 (Column used in the publication WHERE expression is not part of the replica identity)`. Adding `WITH (publish = 'insert')` in `infra/local/debezium/register-connectors.sh` eliminated `100%` of `42P10` errors (`0` errors observed live) while matching append-only Debezium Outbox `EventRouter` semantics.
+3. **Edge Gateway RS256/JWKS & Security Enforcement (`ISS-014`, `ISS-020`):**
+   - `GET /.well-known/jwks.json` via `api-gateway` returned `200` (`kid=live-rsa-v1`); `POST /api/v1/auth/register` succeeded (`201`); duplicate `Authorization` header rejected with **`401 UNAUTHORIZED`**; edge access to `/api/v1/internal/*` blocked with **`403 FORBIDDEN`**.
+4. **Persistent ES256 QR Credentials Across Restart + Atomic Check-In (`ISS-009`, `ISS-010`):**
+   - Issued 2 tickets, retrieved credentials with `Cache-Control: no-store`, **terminated and restarted `ticketing-service` JVM**, then verified post-restart check-in: ticket 1 -> `ADMITTED`, duplicate scan -> `ALREADY_USED`, `block-entitlement` -> ticket 2 scan rejected with **`ENTITLEMENT_BLOCKED`** (`admitted=false`).
+5. **Continuous Async SSE + `Last-Event-ID` Replay + `PUBLIC -> RESTRICTED` Privacy Purge (`ISS-015`):**
+   - `SEC-004`: `GET /api/v1/bookings/{id}/stream?token=...` rejected with **`400 BAD REQUEST`**.
+   - Continuous SSE through `api-gateway -> read-projection-service -> Projection Redis Pub/Sub` streamed live incremental `BookingConfirmed` frame without disconnecting; reconnect with `Last-Event-ID: 1` replayed `event: BookingConfirmed` (`seq=2`) without duplicating `event: BookingAwaitingPayment` (`seq=1`).
+   - `PUBLIC -> RESTRICTED` campaign transition purged campaign from live `GET /api/v1/public/catalog-snapshot` backed by real MongoDB rs0 + LocalStack S3 + Projection Redis.
+6. **21/21 `OBS-001` Custom Prometheus Metrics Verified LIVE (`ISS-017`):**
+   - Scraped all 11 live `/actuator/prometheus` management endpoints and verified **21/21** custom metrics referenced by `infra/local/observability/alerts.yml` and all 3 Grafana dashboards are emitted live.
+
+### 8.3 Sustained Multi-Service Gateway + Projection Load Benchmark (15s, 24 Threads) — Real Cache-Penetration Fix Verified
+
+Live load testing of `GET /api/v1/public/catalog-snapshot` through `api-gateway -> read-projection-service -> MongoDB rs0 + Projection Redis + LocalStack S3` exposed and verified a real cache-penetration bug in `S3AndRedisPublicSnapshotStore.findSnapshot()` (uncached S3 negative misses caused 2 synchronous LocalStack S3 `GetObject` calls per request under concurrency) plus an `AsyncContext.complete()` race in `EdgeProxyFilter`:
+
+| Run | Duration | Concurrent Threads | HTTP `200 OK` | HTTP `502` / `5xx` | Achieved RPS | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Before Fix** (uncached S3 miss storm) | `16.26s` | `24` | `309` | `72` (`18.9%`) | `19.0/s` | `327.97 ms` | `4,015.33 ms` | `4,030.63 ms` |
+| **After Fix** (Redis negative-miss TTL + single-flight lock) | `15.08s` | `24` | **`3,642`** (`100%`) | **`0`** (`0.00%`) | **`241.4/s`** (`12.7x`) | **`95.58 ms`** | **`182.82 ms`** (`22.0x` faster) | **`256.74 ms`** (`15.7x` faster) |
+
+### 8.4 Terraform IaC Static Validation (`ISS-025`, Zero AWS Spend)
+
+- Executed via `hashicorp/terraform:1.9.8` on `infra/terraform/`:
+  - `terraform fmt -recursive -check` -> **PASS (`0`)**
+  - `terraform init -backend=false` -> **PASS (`0`)**
+  - `terraform validate` -> **`Success! The configuration is valid.` (`0`)**
+- No `terraform plan`/`apply` was executed (`$0.00` cloud spend per `GOV-001`).

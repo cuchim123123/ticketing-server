@@ -54,4 +54,9 @@ public interface SpringDataWaitingRoomRepository extends JpaRepository<WaitingRo
       nativeQuery = true)
   void insertRoomPerformance(
       @Param("campaignId") UUID campaignId, @Param("performanceId") UUID performanceId);
+
+  @Query(
+      value = "SELECT MIN(occurred_at) FROM outbox_events WHERE status = 'PENDING'",
+      nativeQuery = true)
+  Instant findOldestPendingOutboxAt();
 }

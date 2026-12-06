@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
@@ -41,6 +42,9 @@ import ticketing.projection.modules.readmodel.domain.valueobjects.PublicSnapshot
  */
 public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStorePort, AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(S3AndRedisPublicSnapshotStore.class);
+  private static final String NEGATIVE_MISS_SENTINEL = "__ABSENT__";
+  private static final long POSITIVE_CACHE_TTL_SECONDS = 30L;
+  private static final long NEGATIVE_CACHE_TTL_SECONDS = 5L;
 
   private final S3Client s3Client;
   private final String bucketName;
@@ -49,6 +53,7 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   private final AtomicReference<StatefulRedisConnection<String, String>> connection =
       new AtomicReference<>();
   private final ReentrantLock connectLock = new ReentrantLock();
+  private final ConcurrentHashMap<String, ReentrantLock> missFillLocks = new ConcurrentHashMap<>();
 
   public S3AndRedisPublicSnapshotStore(
       S3Client s3Client,
@@ -145,17 +150,29 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
 
   @Override
   public Optional<PublicSnapshotDocument> findSnapshot(String snapshotKey) {
-    try {
-      String cached = conn().sync().get(cacheKey(snapshotKey));
-      if (cached != null) {
-        return Optional.of(objectMapper.readValue(cached, PublicSnapshotDocument.class));
-      }
-    } catch (RedisException | JsonProcessingException ex) {
-      LOGGER.debug("Projection Redis snapshot cache miss: {}", ex.getMessage());
+    Optional<Optional<PublicSnapshotDocument>> fastHit = readCache(snapshotKey);
+    if (fastHit.isPresent()) {
+      return fastHit.get();
     }
-    Optional<PublicSnapshotDocument> authoritative = readAuthoritativeFromS3(snapshotKey);
-    authoritative.ifPresent(doc -> writeCache(snapshotKey, doc));
-    return authoritative;
+    // Single-flight S3 fill prevents cache-penetration thundering herds on missing or expired keys.
+    ReentrantLock keyLock =
+        missFillLocks.computeIfAbsent(snapshotKey, ignored -> new ReentrantLock());
+    keyLock.lock();
+    try {
+      Optional<Optional<PublicSnapshotDocument>> secondHit = readCache(snapshotKey);
+      if (secondHit.isPresent()) {
+        return secondHit.get();
+      }
+      Optional<PublicSnapshotDocument> authoritative = readAuthoritativeFromS3(snapshotKey);
+      if (authoritative.isPresent()) {
+        writeCache(snapshotKey, authoritative.get());
+      } else {
+        writeNegativeCache(snapshotKey);
+      }
+      return authoritative;
+    } finally {
+      keyLock.unlock();
+    }
   }
 
   @Override
@@ -190,11 +207,42 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
     }
   }
 
+  private Optional<Optional<PublicSnapshotDocument>> readCache(String snapshotKey) {
+    try {
+      String cached = conn().sync().get(cacheKey(snapshotKey));
+      if (cached == null) {
+        return Optional.empty();
+      }
+      if (NEGATIVE_MISS_SENTINEL.equals(cached)) {
+        return Optional.of(Optional.empty());
+      }
+      return Optional.of(Optional.of(objectMapper.readValue(cached, PublicSnapshotDocument.class)));
+    } catch (RedisException | JsonProcessingException ex) {
+      LOGGER.debug("Projection Redis snapshot cache miss: {}", ex.getMessage());
+      return Optional.empty();
+    }
+  }
+
   private void writeCache(String snapshotKey, PublicSnapshotDocument doc) {
     try {
-      conn().sync().setex(cacheKey(snapshotKey), 30, objectMapper.writeValueAsString(doc));
+      conn()
+          .sync()
+          .setex(
+              cacheKey(snapshotKey),
+              POSITIVE_CACHE_TTL_SECONDS,
+              objectMapper.writeValueAsString(doc));
     } catch (RedisException | JsonProcessingException ex) {
       LOGGER.debug("Projection Redis cache write skipped: {}", ex.getMessage());
+    }
+  }
+
+  private void writeNegativeCache(String snapshotKey) {
+    try {
+      conn()
+          .sync()
+          .setex(cacheKey(snapshotKey), NEGATIVE_CACHE_TTL_SECONDS, NEGATIVE_MISS_SENTINEL);
+    } catch (RedisException ex) {
+      LOGGER.debug("Projection Redis negative cache write skipped: {}", ex.getMessage());
     }
   }
 

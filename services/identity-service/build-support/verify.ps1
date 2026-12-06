@@ -62,8 +62,8 @@ try {
         $archPrefix = "$basePackage.architecture"
         $fixtures = @('NamingFixtureTest', 'RuleFixtureTest', 'TransportFixtureTest')
         $fixtureFqns = $fixtures | ForEach-Object { "$archPrefix.$_" }
-        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns
-        $opsFailsafe = @("$basePackage.operations.IdentityFlowIT")
+        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns + @('ticketing.identity.modules.account.infrastructure.grpc.IdentityGrpcContractTest')
+        $opsFailsafe = @('ticketing.identity.operations.IdentityFlowIT')
         switch ($Gate) {
             'V03' {
                 Invoke-Maven clean test '-Dtest=ArchitectureTest'
@@ -75,11 +75,11 @@ try {
             }
             'V07' {
                 Invoke-Maven clean verify '-Dit.test=IdentityFlowIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.IdentityFlowIT")
             }
             'V08' {
                 Invoke-Maven clean verify '-Dit.test=IdentityFlowIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.IdentityFlowIT")
             }
             default {
                 Invoke-Maven clean verify

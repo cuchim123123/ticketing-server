@@ -15,15 +15,23 @@ resource "aws_sqs_queue" "inventory_persistence" {
   kms_master_key_id           = var.kms_key_arn
 }
 
-# Workflow SQS FIFO queues with explicit DLQ protection
+# All 14 workflow & reply SQS FIFO queues with explicit DLQ protection (1:1 parity with infra/local/aws/init-aws.sh & Java adapters)
 locals {
   workflow_queues = [
-    "catalog-lifecycle",
-    "campaign-lifecycle",
+    "inventory-commands",
+    "inventory-recovery",
+    "admission-commands",
+    "catalog-commands",
+    "campaign-commands",
     "booking-commands",
     "payment-commands",
+    "payment-resolution",
+    "refund-commands",
     "ticketing-commands",
-    "admission-commands",
+    "booking-replies",
+    "catalog-replies",
+    "campaign-replies",
+    "admission-replies",
   ]
 }
 
@@ -53,19 +61,14 @@ resource "aws_sqs_queue" "workflow" {
   })
 }
 
-# ADR-01 / ADR-02 DynamoDB authoritative durability tables
-resource "aws_dynamodb_table" "inventory_ledger" {
-  name         = "${var.name_prefix}-inventory-ledger"
+# ADR-01 / ADR-02 DynamoDB authoritative durability tables (1:1 parity with Java DynamoDB adapters & init-aws.sh)
+resource "aws_dynamodb_table" "inventory_lane_control" {
+  name         = "${var.name_prefix}-inventory_lane_control"
   billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "lane_pk"
-  range_key    = "seq_sk"
+  hash_key     = "lane_key"
 
   attribute {
-    name = "lane_pk"
-    type = "S"
-  }
-  attribute {
-    name = "seq_sk"
+    name = "lane_key"
     type = "S"
   }
 
@@ -76,13 +79,35 @@ resource "aws_dynamodb_table" "inventory_ledger" {
   }
 }
 
-resource "aws_dynamodb_table" "inventory_lane_meta" {
-  name         = "${var.name_prefix}-inventory-lane-meta"
+resource "aws_dynamodb_table" "inventory_lane_journal" {
+  name         = "${var.name_prefix}-inventory_lane_journal"
   billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "lane_pk"
+  hash_key     = "lane_key"
+  range_key    = "epoch_seq"
 
   attribute {
-    name = "lane_pk"
+    name = "lane_key"
+    type = "S"
+  }
+  attribute {
+    name = "epoch_seq"
+    type = "S"
+  }
+
+  point_in_time_recovery { enabled = true }
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = var.kms_key_arn
+  }
+}
+
+resource "aws_dynamodb_table" "inventory_operations" {
+  name         = "${var.name_prefix}-inventory_operations"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "operation_key"
+
+  attribute {
+    name = "operation_key"
     type = "S"
   }
 
@@ -94,18 +119,51 @@ resource "aws_dynamodb_table" "inventory_lane_meta" {
 }
 
 resource "aws_dynamodb_table" "inventory_poison_staging" {
-  name         = "${var.name_prefix}-inventory-poison-staging"
+  name         = "${var.name_prefix}-inventory_poison_staging"
   billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "lane_pk"
-  range_key    = "poison_sk"
+  hash_key     = "lane_key"
+  range_key    = "staged_key"
 
   attribute {
-    name = "lane_pk"
+    name = "lane_key"
     type = "S"
   }
   attribute {
-    name = "poison_sk"
+    name = "staged_key"
     type = "S"
+  }
+
+  point_in_time_recovery { enabled = true }
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = var.kms_key_arn
+  }
+}
+
+resource "aws_dynamodb_table" "inventory_reservations" {
+  name         = "${var.name_prefix}-inventory_reservations"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "reservation_id"
+  range_key    = "item_key"
+
+  attribute {
+    name = "reservation_id"
+    type = "S"
+  }
+  attribute {
+    name = "item_key"
+    type = "S"
+  }
+  attribute {
+    name = "performance_id"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "gsi_performance_reservations"
+    hash_key        = "performance_id"
+    range_key       = "reservation_id"
+    projection_type = "ALL"
   }
 
   point_in_time_recovery { enabled = true }
@@ -116,13 +174,28 @@ resource "aws_dynamodb_table" "inventory_poison_staging" {
 }
 
 resource "aws_dynamodb_table" "inventory_outbox" {
-  name         = "${var.name_prefix}-inventory-outbox"
+  name         = "${var.name_prefix}-inventory_outbox"
   billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "event_id"
+  hash_key     = "outbox_id"
 
   attribute {
-    name = "event_id"
+    name = "outbox_id"
     type = "S"
+  }
+  attribute {
+    name = "published_flag"
+    type = "S"
+  }
+  attribute {
+    name = "occurred_at"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "gsi_unpublished_outbox"
+    hash_key        = "published_flag"
+    range_key       = "occurred_at"
+    projection_type = "ALL"
   }
 
   point_in_time_recovery { enabled = true }
@@ -133,3 +206,17 @@ resource "aws_dynamodb_table" "inventory_outbox" {
 }
 
 output "inventory_persistence_queue_url" { value = aws_sqs_queue.inventory_persistence.url }
+output "inventory_persistence_queue_arn" { value = aws_sqs_queue.inventory_persistence.arn }
+output "workflow_queue_arns" { value = { for k, q in aws_sqs_queue.workflow : k => q.arn } }
+output "dynamodb_table_arns" {
+  value = [
+    aws_dynamodb_table.inventory_lane_control.arn,
+    aws_dynamodb_table.inventory_lane_journal.arn,
+    aws_dynamodb_table.inventory_operations.arn,
+    aws_dynamodb_table.inventory_poison_staging.arn,
+    aws_dynamodb_table.inventory_reservations.arn,
+    "${aws_dynamodb_table.inventory_reservations.arn}/index/*",
+    aws_dynamodb_table.inventory_outbox.arn,
+    "${aws_dynamodb_table.inventory_outbox.arn}/index/*",
+  ]
+}

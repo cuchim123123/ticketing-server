@@ -8,6 +8,11 @@ output "public_snapshot_bucket_name" {
   value       = module.edge_cloudfront_waf.public_snapshot_bucket_name
 }
 
+output "catalog_media_bucket_name" {
+  description = "Private S3 bucket for event catalog media assets."
+  value       = module.edge_cloudfront_waf.catalog_media_bucket_name
+}
+
 output "ecs_cluster_name" {
   description = "ECS Fargate cluster running all 11 services and isolated worker pools."
   value       = module.ecs_services.cluster_name
@@ -26,4 +31,9 @@ output "inventory_persistence_queue_url" {
 output "rds_endpoint" {
   description = "Multi-AZ PostgreSQL endpoint hosting the 7 isolated logical service databases."
   value       = module.rds_postgres.endpoint
+}
+
+output "docdb_projection_endpoint" {
+  description = "Amazon DocumentDB (MongoDB-compatible) cluster endpoint for read-projection-service."
+  value       = module.docdb_projection.endpoint
 }

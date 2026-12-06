@@ -62,8 +62,8 @@ try {
         $archPrefix = "$basePackage.architecture"
         $fixtures = @('NamingFixtureTest', 'RuleFixtureTest', 'TransportFixtureTest')
         $fixtureFqns = $fixtures | ForEach-Object { "$archPrefix.$_" }
-        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns
-        $opsFailsafe = @("$basePackage.operations.CatalogFlowIT")
+        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns + @('ticketing.catalog.modules.performance.infrastructure.grpc.CatalogGrpcContractTest')
+        $opsFailsafe = @('ticketing.catalog.operations.CatalogFlowIT', 'ticketing.catalog.operations.CatalogLifecycleIT')
         switch ($Gate) {
             'V03' {
                 Invoke-Maven clean test '-Dtest=ArchitectureTest'
@@ -75,11 +75,11 @@ try {
             }
             'V07' {
                 Invoke-Maven clean verify '-Dit.test=CatalogFlowIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.CatalogFlowIT")
             }
             'V08' {
-                Invoke-Maven clean verify '-Dit.test=CatalogFlowIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Invoke-Maven clean verify '-Dit.test=CatalogLifecycleIT'
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.CatalogLifecycleIT")
             }
             default {
                 Invoke-Maven clean verify

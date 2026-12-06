@@ -232,6 +232,35 @@ final class RuleFixtureTest {
         issues::toString);
   }
 
+  @Test
+  void rejectsVirtualThreadExecutorAndUntypedProtobufStruct() throws Exception {
+    var issues =
+        inspect(
+            new ArchitectureFixture(
+                "com.google.protobuf", "Struct", "public final class Struct {}"),
+            feature(
+                "booking.infrastructure.workers",
+                "VirtualPool",
+                """
+                import java.util.concurrent.ExecutorService;
+                import java.util.concurrent.Executors;
+                public final class VirtualPool {
+                  public ExecutorService create() { return Executors.newVirtualThreadPerTaskExecutor(); }
+                }
+                """),
+            feature(
+                "booking.infrastructure.grpc",
+                "UntypedServer",
+                """
+                import com.google.protobuf.Struct;
+                public final class UntypedServer {
+                  public Struct handle(Struct input) { return input; }
+                }
+                """));
+    expect(issues, "A6 unbounded executor", "VirtualPool");
+    expect(issues, "A6 untyped gRPC Struct forbidden", "UntypedServer");
+  }
+
   private Set<String> inspect(ArchitectureFixture... fixtures) throws Exception {
     return FixtureRunner.inspect(scratch, fixtures);
   }

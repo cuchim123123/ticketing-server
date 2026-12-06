@@ -21,9 +21,24 @@ provider "aws" {
 
   default_tags {
     tags = {
-      Project     = "ticketing-platform"
-      Environment = var.environment
-      ManagedBy   = "terraform"
+      Project      = "ticketing-platform"
+      Environment  = var.environment
+      ManagedBy    = "terraform"
+      Architecture = "v4.2-adr-closed"
+    }
+  }
+}
+
+# Required by AWS WAFv2 for scope = "CLOUDFRONT" resources.
+provider "aws" {
+  alias  = "us_east_1"
+  region = "us-east-1"
+
+  default_tags {
+    tags = {
+      Project      = "ticketing-platform"
+      Environment  = var.environment
+      ManagedBy    = "terraform"
       Architecture = "v4.2-adr-closed"
     }
   }

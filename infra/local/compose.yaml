@@ -22,7 +22,8 @@ services:
       - -ec
       - >-
         exec redis-server --port 7001 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no
+        --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -42,7 +43,8 @@ services:
       - -ec
       - >-
         exec redis-server --port 7002 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no
+        --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -62,7 +64,8 @@ services:
       - -ec
       - >-
         exec redis-server --port 7003 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no
+        --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -82,7 +85,8 @@ services:
       - -ec
       - >-
         exec redis-server --port 7004 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no
+        --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -102,7 +106,8 @@ services:
       - -ec
       - >-
         exec redis-server --port 7005 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no
+        --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -122,7 +127,8 @@ services:
       - -ec
       - >-
         exec redis-server --port 7006 --cluster-enabled yes --cluster-config-file nodes.conf
-        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no --appendonly yes
+        --cluster-node-timeout 5000 --cluster-replica-no-failover yes --cluster-require-full-coverage no
+        --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --requirepass "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --masterauth "${INVENTORY_REDIS_PASSWORD:-local-inventory-redis-pass}"
         --user default off
@@ -160,7 +166,7 @@ services:
       - sh
       - -ec
       - >-
-        exec redis-server --port 6379 --appendonly yes
+        exec redis-server --port 6379 --maxmemory 192mb --maxmemory-policy noeviction --appendonly yes
         --user default off
         --user admission_app on ">${ADMISSION_REDIS_PASSWORD:-local-admission-redis-pass}" "~*" "&*" "+@all"
     ports:
@@ -276,7 +282,7 @@ services:
       KAFKA_NODE_ID: "1"
       KAFKA_PROCESS_ROLES: "broker,controller"
       KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:19092"
-      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://127.0.0.1:${KAFKA_PORT:-19092}"
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
       KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
@@ -347,7 +353,7 @@ services:
       - sh
       - -ec
       - >-
-        exec redis-server --port 6379
+        exec redis-server --port 6379 --maxmemory 192mb --maxmemory-policy allkeys-lru
         --user default off
         --user projection_app on ">${PROJECTION_REDIS_PASSWORD:-local-projection-redis-pass}" "~*" "&*" "+@all"
     ports:
@@ -386,6 +392,8 @@ services:
   prometheus:
     image: prom/prometheus:v3.1.0
     profiles: ["observability"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -393,6 +401,11 @@ services:
       - "${BIND_HOST:-127.0.0.1}:9095:9090"
     networks:
       - observability-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
     deploy:
       resources:
         limits:
@@ -404,6 +417,7 @@ services:
     profiles: ["observability"]
     volumes:
       - ./observability/dashboards:/var/lib/grafana/dashboards:ro
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-local-grafana-only}
@@ -412,6 +426,11 @@ services:
       - "${BIND_HOST:-127.0.0.1}:3000:3000"
     networks:
       - observability-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
     deploy:
       resources:
         limits:

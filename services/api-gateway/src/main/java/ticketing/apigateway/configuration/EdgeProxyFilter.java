@@ -2,6 +2,8 @@ package ticketing.apigateway.configuration;
 
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.AsyncContext;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -24,9 +26,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.web.filter.OncePerRequestFilter;
 import ticketing.apigateway.modules.routing.application.commands.proxyrequest.ProxyRequestCommand;
 import ticketing.apigateway.modules.routing.application.commands.proxyrequest.ProxyRequestHandler;
@@ -51,7 +56,15 @@ public final class EdgeProxyFilter extends OncePerRequestFilter {
   private final Clock clock;
   private final HttpClient sseClient;
   private final Semaphore ssePermits = new Semaphore(MAX_CONCURRENT_SSE);
-  private final ExecutorService sseExecutor = Executors.newVirtualThreadPerTaskExecutor();
+  private final ExecutorService sseExecutor =
+      new ThreadPoolExecutor(
+          4,
+          MAX_CONCURRENT_SSE,
+          60L,
+          TimeUnit.SECONDS,
+          new ArrayBlockingQueue<>(MAX_CONCURRENT_SSE),
+          Thread.ofVirtual().name("gateway-sse-", 0).factory(),
+          new ThreadPoolExecutor.AbortPolicy());
 
   public EdgeProxyFilter(
       ProxyRequestHandler handler,
@@ -208,13 +221,43 @@ public final class EdgeProxyFilter extends OncePerRequestFilter {
     if (request.isAsyncSupported()) {
       AsyncContext async = request.startAsync(request, response);
       async.setTimeout(0L);
+      AtomicBoolean asyncFinished = new AtomicBoolean(false);
+      async.addListener(
+          new AsyncListener() {
+            @Override
+            public void onComplete(AsyncEvent event) {
+              asyncFinished.set(true);
+            }
+
+            @Override
+            public void onTimeout(AsyncEvent event) {
+              asyncFinished.set(true);
+            }
+
+            @Override
+            public void onError(AsyncEvent event) {
+              asyncFinished.set(true);
+            }
+
+            @Override
+            public void onStartAsync(AsyncEvent event) {
+              // No-op
+            }
+          });
       sseExecutor.execute(
           () -> {
             try {
               pumpSse(reqBuilder.build(), (HttpServletResponse) async.getResponse());
             } finally {
               ssePermits.release();
-              async.complete();
+              if (asyncFinished.compareAndSet(false, true)) {
+                try {
+                  async.complete();
+                } catch (IllegalStateException ignored) {
+                  // Container already completed AsyncContext on client disconnect/error.
+                  return;
+                }
+              }
             }
           });
       return;

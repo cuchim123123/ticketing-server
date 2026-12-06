@@ -62,8 +62,8 @@ try {
         $archPrefix = "$basePackage.architecture"
         $fixtures = @('NamingFixtureTest', 'RuleFixtureTest', 'TransportFixtureTest')
         $fixtureFqns = $fixtures | ForEach-Object { "$archPrefix.$_" }
-        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns
-        $opsFailsafe = @("$basePackage.operations.PaymentIntegrationIT")
+        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns + @('ticketing.payment.modules.payment.infrastructure.grpc.PaymentGrpcContractTest')
+        $opsFailsafe = @('ticketing.payment.operations.PaymentIntegrationIT', 'ticketing.payment.operations.PaymentLifecycleIT')
         switch ($Gate) {
             'V03' {
                 Invoke-Maven clean test '-Dtest=ArchitectureTest'
@@ -75,11 +75,11 @@ try {
             }
             'V07' {
                 Invoke-Maven clean verify '-Dit.test=PaymentIntegrationIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.PaymentIntegrationIT")
             }
             'V08' {
-                Invoke-Maven clean verify '-Dit.test=PaymentIntegrationIT'
-                Assert-Reports 'target/failsafe-reports' $opsFailsafe
+                Invoke-Maven clean verify '-Dit.test=PaymentLifecycleIT'
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.PaymentLifecycleIT")
             }
             default {
                 Invoke-Maven clean verify

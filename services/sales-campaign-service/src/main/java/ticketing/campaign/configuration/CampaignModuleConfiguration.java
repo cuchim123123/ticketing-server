@@ -1,8 +1,11 @@
 package ticketing.campaign.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -140,7 +143,23 @@ public class CampaignModuleConfiguration {
   CampaignLifecyclePort campaignLifecyclePort(
       SpringDataCampaignOutboxRepository outboxRepository,
       SpringDataCampaignInboxRepository inboxRepository,
-      SpringDataCampaignBarrierRepository barrierRepository) {
+      SpringDataCampaignBarrierRepository barrierRepository,
+      Clock clock,
+      MeterRegistry meterRegistry) {
+    Gauge.builder(
+            "ticketing_outbox_oldest_unpublished_seconds",
+            outboxRepository,
+            repo -> {
+              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
+              if (pending.isEmpty()) {
+                return 0.0;
+              }
+              return Math.max(
+                  0.0,
+                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
+                      .toSeconds());
+            })
+        .register(meterRegistry);
     return new JpaCampaignLifecycleAdapter(outboxRepository, inboxRepository, barrierRepository);
   }
 

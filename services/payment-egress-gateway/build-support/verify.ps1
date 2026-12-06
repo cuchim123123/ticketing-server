@@ -62,8 +62,8 @@ try {
         $archPrefix = "$basePackage.architecture"
         $fixtures = @('NamingFixtureTest', 'RuleFixtureTest', 'TransportFixtureTest')
         $fixtureFqns = $fixtures | ForEach-Object { "$archPrefix.$_" }
-        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns
-        $opsFailsafe = @("$basePackage.operations.LifecycleIT", "$basePackage.operations.ObservabilityIT")
+        $allSurefire = @("$archPrefix.ArchitectureTest") + $fixtureFqns + @()
+        $opsFailsafe = @('ticketing.paymentegress.operations.PaymentEgressGatewayIT')
         switch ($Gate) {
             'V03' {
                 Invoke-Maven clean test '-Dtest=ArchitectureTest'
@@ -74,18 +74,16 @@ try {
                 Assert-Reports 'target/surefire-reports' $fixtureFqns
             }
             'V07' {
-                Invoke-Maven clean verify '-Dit.test=LifecycleIT' '-Dtest=ConfigurationTest'
-                Assert-Reports 'target/surefire-reports' @("$basePackage.operations.ConfigurationTest")
-                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.LifecycleIT")
+                Invoke-Maven clean verify '-Dit.test=PaymentEgressGatewayIT'
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.PaymentEgressGatewayIT")
             }
             'V08' {
-                Invoke-Maven clean verify '-Dit.test=ObservabilityIT' '-Dtest=ConfigurationTest'
-                Assert-Reports 'target/surefire-reports' @("$basePackage.operations.ConfigurationTest")
-                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.ObservabilityIT")
+                Invoke-Maven clean verify '-Dit.test=PaymentEgressGatewayIT'
+                Assert-Reports 'target/failsafe-reports' @("$basePackage.operations.PaymentEgressGatewayIT")
             }
             default {
                 Invoke-Maven clean verify
-                Assert-Reports 'target/surefire-reports' ($allSurefire + @("$basePackage.operations.ConfigurationTest"))
+                Assert-Reports 'target/surefire-reports' $allSurefire
                 Assert-Reports 'target/failsafe-reports' $opsFailsafe
                 $first = Get-BuildArtifactHash
                 $jar = (Get-ChildItem -LiteralPath 'target' -Filter '*.jar' -File | Where-Object Name -notlike '*.original').FullName
@@ -102,7 +100,7 @@ try {
         Push-Location $isolated.FullName
         try {
             Invoke-Maven clean verify
-            Assert-Reports 'target/surefire-reports' ($allSurefire + @("$basePackage.operations.ConfigurationTest"))
+            Assert-Reports 'target/surefire-reports' $allSurefire
             Assert-Reports 'target/failsafe-reports' $opsFailsafe
             $second = Get-BuildArtifactHash
             if ($first -ne $second) { throw "JAR digest changed: $first and $second" }
