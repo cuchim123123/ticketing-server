@@ -54,21 +54,36 @@ public interface SpringDataMembershipOperations extends Repository<CustomerGroup
   @Query(value = "SELECT eligibility_version FROM users WHERE id = :customerId", nativeQuery = true)
   Long findEligibilityVersion(@Param("customerId") UUID customerId);
 
+  @Query(
+      value =
+          "INSERT INTO kafka_outbox_cursors "
+              + "(group_key, last_issued_seq, last_published_seq, next_attempt_at, attempt_count, quarantined, fence_token) "
+              + "VALUES (:groupKey, 1, 0, :now, 0, FALSE, 0) "
+              + "ON CONFLICT (group_key) DO UPDATE "
+              + "SET last_issued_seq = kafka_outbox_cursors.last_issued_seq + 1, "
+              + "    next_attempt_at = LEAST(kafka_outbox_cursors.next_attempt_at, EXCLUDED.next_attempt_at) "
+              + "RETURNING last_issued_seq",
+      nativeQuery = true)
+  long allocateKafkaOutboxSequence(@Param("groupKey") String groupKey, @Param("now") Instant now);
+
   @Modifying
   @Query(
       value =
-          "INSERT INTO outbox_events (id, aggregate_id, aggregate_version, event_type, "
-              + "schema_version, payload, occurred_at, status, attempt_count, next_attempt_at, "
-              + "destination_type, topic_or_queue, partition_or_group_key) "
-              + "VALUES (:id, :aggregateId, :aggregateVersion, :eventType, "
-              + "1, :payload, :occurredAt, 'PENDING', 0, :occurredAt, "
-              + "'KAFKA', 'ticketing.identity.events.v1', CAST(:aggregateId AS VARCHAR))",
+          "INSERT INTO kafka_outbox_events (id, aggregate_type, aggregate_id, aggregate_version, "
+              + "event_type, schema_version, topic, partition_key, group_sequence, operation_id, "
+              + "correlation_id, payload_json, occurred_at) "
+              + "VALUES (:id, :aggregateType, :aggregateId, :aggregateVersion, :eventType, "
+              + "1, 'ticketing.identity.events.v1', :partitionKey, :groupSequence, :id, :id, "
+              + ":payload, :occurredAt)",
       nativeQuery = true)
   void insertOutbox(
       @Param("id") UUID id,
+      @Param("aggregateType") String aggregateType,
       @Param("aggregateId") UUID aggregateId,
       @Param("aggregateVersion") long aggregateVersion,
       @Param("eventType") String eventType,
+      @Param("partitionKey") String partitionKey,
+      @Param("groupSequence") long groupSequence,
       @Param("payload") String payload,
       @Param("occurredAt") Instant occurredAt);
 }

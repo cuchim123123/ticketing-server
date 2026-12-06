@@ -17,21 +17,24 @@ public final class ApplyCatalogEventHandler {
 
   public ApplyCatalogEventResult handle(ApplyCatalogEventCommand command) {
     Objects.requireNonNull(command, "command required");
-    long gen = store.activeGeneration();
-    if (command.eventId() != null && !store.markEventProcessedOnce(command.eventId())) {
-      return new ApplyCatalogEventResult(command.sourceEventId(), false, true, gen);
-    }
     Instant now = clock.instant();
-    boolean applied =
-        store.upsertEventListing(
-            gen,
-            new EventListingView(
-                command.sourceEventId(),
-                command.slug(),
-                command.title(),
-                command.status(),
-                command.sourceVersion(),
-                now));
-    return new ApplyCatalogEventResult(command.sourceEventId(), applied, false, gen);
+    return store.executeAtomically(
+        () -> {
+          long gen = store.activeGeneration();
+          if (command.eventId() != null && !store.markEventProcessedOnce(command.eventId())) {
+            return new ApplyCatalogEventResult(command.sourceEventId(), false, true, gen);
+          }
+          boolean applied =
+              store.upsertEventListing(
+                  gen,
+                  new EventListingView(
+                      command.sourceEventId(),
+                      command.slug(),
+                      command.title(),
+                      command.status(),
+                      command.sourceVersion(),
+                      now));
+          return new ApplyCatalogEventResult(command.sourceEventId(), applied, false, gen);
+        });
   }
 }

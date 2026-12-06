@@ -39,6 +39,24 @@ public final class ClosePerformanceGateHandler {
     return transactions.execute(
         () -> {
           Optional<PerformanceGate> gateOpt = repository.findGateForUpdate(command.performanceId());
+          if (command.messageId() != null) {
+            boolean fresh =
+                repository.recordInboxOnce(
+                    command.messageId(),
+                    "event-catalog-service",
+                    opId,
+                    "ClosePerformanceGate",
+                    now);
+            if (!fresh && gateOpt.isPresent()) {
+              PerformanceGate existing = gateOpt.get();
+              return new ClosePerformanceGateResult(
+                  existing.performanceId(),
+                  existing.gateStatus().name(),
+                  0,
+                  0,
+                  existing.updatedAt());
+            }
+          }
           PerformanceGate gate;
           if (gateOpt.isPresent()) {
             gate = gateOpt.get();

@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.AdmissionIdGenerator;
+import ticketing.admission.modules.waitingroom.application.ports.outbound.AdmissionMetricsPort;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.domain.aggregates.WaitingRoom;
 import ticketing.admission.modules.waitingroom.domain.entities.AdmissionGrant;
@@ -24,6 +25,7 @@ public final class IssueGrantsHandler {
   private final AdaptiveCapacityPolicy capacityPolicy;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final AdmissionMetricsPort metrics;
 
   public IssueGrantsHandler(
       WaitingRoomRepository repository,
@@ -31,16 +33,28 @@ public final class IssueGrantsHandler {
       AdaptiveCapacityPolicy capacityPolicy,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, idGenerator, capacityPolicy, transactions, clock, AdmissionMetricsPort.noop());
+  }
+
+  public IssueGrantsHandler(
+      WaitingRoomRepository repository,
+      AdmissionIdGenerator idGenerator,
+      AdaptiveCapacityPolicy capacityPolicy,
+      TransactionRunner transactions,
+      Clock clock,
+      AdmissionMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.capacityPolicy = Objects.requireNonNull(capacityPolicy, "capacityPolicy");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public IssueGrantsResult handle(IssueGrantsCommand command) {
     Objects.requireNonNull(command, "command required");
     Instant now = clock.instant();
+    metrics.recordCapacitySignalObserved(command.signals().observedAt());
     return transactions.execute(
         () -> {
           WaitingRoom room =
@@ -97,9 +111,28 @@ public final class IssueGrantsHandler {
             issuedIds.add(grant.id());
           }
           room.advanceServedPosition(issuedIds.size(), now);
-          repository.saveRoom(room);
+          WaitingRoom savedRoom = repository.saveRoom(room);
+          if (!issuedIds.isEmpty()) {
+            metrics.recordGrantsIssued(issuedIds.size());
+            repository.enqueueKafkaEvent(
+                savedRoom.campaignId(),
+                savedRoom.version(),
+                "AdmissionGrantsIssued",
+                "{\"eventType\":\"AdmissionGrantsIssued\",\"campaignId\":\""
+                    + savedRoom.campaignId()
+                    + "\",\"issuedCount\":"
+                    + issuedIds.size()
+                    + ",\"servedPosition\":"
+                    + savedRoom.servedPosition()
+                    + ",\"sourceVersion\":"
+                    + (savedRoom.version() + 1L)
+                    + ",\"occurredAt\":\""
+                    + now
+                    + "\"}",
+                now);
+          }
           return new IssueGrantsResult(
-              command.campaignId(), issuedIds.size(), issuedIds, room.status().name());
+              command.campaignId(), issuedIds.size(), issuedIds, savedRoom.status().name());
         });
   }
 }

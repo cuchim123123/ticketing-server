@@ -1,12 +1,12 @@
 package ticketing.ticketing.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -31,6 +31,7 @@ import ticketing.ticketing.modules.ticket.application.commands.registerperforman
 import ticketing.ticketing.modules.ticket.application.ports.outbound.QrCredentialSignerPort;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketReadPort;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingIdGenerator;
+import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingMetricsPort;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingRepository;
 import ticketing.ticketing.modules.ticket.application.queries.getticketcredential.GetTicketCredentialHandler;
 import ticketing.ticketing.modules.ticket.application.queries.listcustomertickets.ListCustomerTicketsHandler;
@@ -38,13 +39,20 @@ import ticketing.ticketing.modules.ticket.infrastructure.crypto.Es256QrCredentia
 import ticketing.ticketing.modules.ticket.infrastructure.crypto.UuidTicketingIdGenerator;
 import ticketing.ticketing.modules.ticket.infrastructure.grpc.TicketingGrpcServer;
 import ticketing.ticketing.modules.ticket.infrastructure.messaging.TicketingMessagingRuntimeWorker;
+import ticketing.ticketing.modules.ticket.infrastructure.observability.MicrometerTicketingMetricsAdapter;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.JpaTicketReadDao;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.JpaTicketingRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataBookingEntitlementRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataPerformanceGateRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketCheckInRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingInboxDeadLetterRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingInboxGroupBarrierRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingInboxRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingInboxRetryStateRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingKafkaOutboxCursorRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingKafkaOutboxRepository;
+import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingOutboxGroupCursorRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingOutboxRepository;
 import ticketing.ticketing.modules.ticket.infrastructure.persistence.postgres.SpringDataTicketingSchedulerLeaseRepository;
 import ticketing.ticketing.sharedkernel.transaction.TransactionRunner;
@@ -93,6 +101,11 @@ public class TicketingModuleConfiguration {
   }
 
   @Bean
+  TicketingMetricsPort ticketingMetricsPort(MeterRegistry meterRegistry) {
+    return new MicrometerTicketingMetricsAdapter(meterRegistry);
+  }
+
+  @Bean
   TicketingRepository ticketingRepository(
       SpringDataPerformanceGateRepository gateRepo,
       SpringDataBookingEntitlementRepository entitlementRepo,
@@ -100,26 +113,32 @@ public class TicketingModuleConfiguration {
       SpringDataTicketCheckInRepository checkInRepo,
       SpringDataTicketingOutboxRepository outboxRepo,
       SpringDataTicketingInboxRepository inboxRepo,
+      SpringDataTicketingOutboxGroupCursorRepository sqsCursorRepo,
+      SpringDataTicketingKafkaOutboxRepository kafkaOutboxRepo,
+      SpringDataTicketingKafkaOutboxCursorRepository kafkaCursorRepo,
       Clock clock,
       MeterRegistry meterRegistry) {
-    Counter.builder("ticketing_issuance_past_cutoff").register(meterRegistry);
-    Counter.builder("ticketing_credentials_verified_available").register(meterRegistry);
     Gauge.builder(
             "ticketing_outbox_oldest_unpublished_seconds",
             outboxRepo,
             repo -> {
-              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
-              if (pending.isEmpty()) {
+              Instant oldest = repo.findOldestPendingOccurredAt();
+              if (oldest == null) {
                 return 0.0;
               }
-              return Math.max(
-                  0.0,
-                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
-                      .toSeconds());
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
             })
         .register(meterRegistry);
     return new JpaTicketingRepository(
-        gateRepo, entitlementRepo, ticketRepo, checkInRepo, outboxRepo, inboxRepo);
+        gateRepo,
+        entitlementRepo,
+        ticketRepo,
+        checkInRepo,
+        outboxRepo,
+        inboxRepo,
+        sqsCursorRepo,
+        kafkaOutboxRepo,
+        kafkaCursorRepo);
   }
 
   @Bean
@@ -160,8 +179,9 @@ public class TicketingModuleConfiguration {
       QrCredentialSignerPort signer,
       TicketingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
-    return new IssueTicketsHandler(repository, signer, idGenerator, transactions, clock);
+      Clock clock,
+      TicketingMetricsPort metrics) {
+    return new IssueTicketsHandler(repository, signer, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -235,6 +255,12 @@ public class TicketingModuleConfiguration {
   TicketingMessagingRuntimeWorker ticketingMessagingRuntimeWorker(
       TicketingInfrastructureProperties props,
       SpringDataTicketingOutboxRepository outboxRepository,
+      SpringDataTicketingOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataTicketingKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataTicketingKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataTicketingInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataTicketingInboxRetryStateRepository retryStateRepository,
+      SpringDataTicketingInboxDeadLetterRepository deadLetterRepository,
       SpringDataTicketingSchedulerLeaseRepository leaseRepository,
       TicketingRepository ticketingRepository,
       TransactionRunner transactions,
@@ -250,6 +276,12 @@ public class TicketingModuleConfiguration {
         props.workersEnabled(),
         props.effectiveKafkaRelayEnabled(),
         outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
         leaseRepository,
         ticketingRepository,
         transactions,

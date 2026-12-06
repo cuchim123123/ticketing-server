@@ -65,6 +65,20 @@ public final class BlockBookingEntitlementHandler {
                               "Performance gate not found: " + command.performanceId()));
           Optional<BookingEntitlement> existingOpt =
               repository.findEntitlementForUpdate(command.bookingId());
+          if (command.messageId() != null) {
+            boolean fresh =
+                repository.recordInboxOnce(
+                    command.messageId(), "booking-service", opId, "BlockBookingEntitlement", now);
+            if (!fresh && existingOpt.isPresent()) {
+              BookingEntitlement already = existingOpt.get();
+              return new BlockBookingEntitlementResult(
+                  already.bookingId(),
+                  already.entitlementStatus().name(),
+                  already.expectedQuantity() == 0,
+                  0,
+                  already.updatedAt());
+            }
+          }
           if (existingOpt.isPresent()
               && existingOpt.get().entitlementStatus() == EntitlementStatus.BLOCKED) {
             // ISS-008: Re-emit BookingEntitlementBlocked idempotently so organizer cancellation
@@ -147,6 +161,30 @@ public final class BlockBookingEntitlementHandler {
             + "\",\"resultType\":\"BLOCKED\",\"preIssuanceTombstone\":"
             + preIssuanceTombstone
             + "}",
+        now);
+    repository.enqueueOutbox(
+        idGenerator.nextId(),
+        "BookingEntitlement",
+        entitlement.bookingId(),
+        entitlement.version(),
+        "EntitlementBlocked",
+        "KAFKA",
+        "ticketing.entitlement.events.v1",
+        entitlement.bookingId().toString(),
+        opId,
+        "{\"eventType\":\"EntitlementBlocked\",\"bookingId\":\""
+            + entitlement.bookingId()
+            + "\",\"performanceId\":\""
+            + entitlement.performanceId()
+            + "\",\"customerId\":\""
+            + entitlement.customerId()
+            + "\",\"entitlementStatus\":\"BLOCKED\",\"preIssuanceTombstone\":"
+            + preIssuanceTombstone
+            + ",\"sourceVersion\":"
+            + (entitlement.version() + 1L)
+            + ",\"occurredAt\":\""
+            + now
+            + "\"}",
         now);
   }
 }

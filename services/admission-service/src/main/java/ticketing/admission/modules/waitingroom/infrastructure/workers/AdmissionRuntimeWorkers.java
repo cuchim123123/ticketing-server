@@ -9,17 +9,20 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
@@ -27,9 +30,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
+import software.amazon.awssdk.services.sqs.model.MessageSystemAttributeName;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 import ticketing.admission.modules.waitingroom.application.commands.closewaitingroom.CloseWaitingRoomCommand;
@@ -45,36 +50,52 @@ import ticketing.admission.modules.waitingroom.application.commands.openwaitingr
 import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.domain.aggregates.WaitingRoom;
 import ticketing.admission.modules.waitingroom.domain.entities.QueueEntry;
+import ticketing.admission.modules.waitingroom.domain.exceptions.AdmissionDomainException;
 import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySignals;
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.UuidAdmissionIdGenerator;
-import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.AdmissionInboxJpaEntity;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.AdmissionInboxDeadLetterJpaEntity;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.AdmissionKafkaOutboxCursorJpaEntity;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.AdmissionKafkaOutboxJpaEntity;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SchedulerLeaseJpaEntity;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxDeadLetterRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxGroupBarrierRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxRetryStateRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionKafkaOutboxCursorRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionKafkaOutboxRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataSchedulerLeaseRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.redis.RedisAdmissionAcceleratedReadPort;
 import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
 /**
- * Production runtime workers for {@code admission-service}:
+ * Production runtime workers for {@code admission-service} (AUD-01, AUD-02, AUD-03, AUD-04, AUD-05,
+ * AUD-06):
  *
  * <ul>
- *   <li>SQS FIFO command consumer ({@code PrepareWaitingRoom}, {@code CloseWaitingRoom}, {@code
- *       PerformanceCancellationBarrier}) with deterministic inbox deduplication and non-deletion on
- *       transient failure.
- *   <li>DB-leased ({@code scheduler_leases}) cohort freeze scheduler invoking {@link
- *       FreezeCohortHandler} at cutoff.
- *   <li>DB-leased AIMD grant issuance scheduler invoking {@link IssueGrantsHandler} per active
- *       room.
- *   <li>DB-leased grant expiry sweeper invoking {@link ExpireGrantsHandler}.
+ *   <li>SQS FIFO batch command consumer requesting {@code MESSAGE_GROUP_ID}, short-circuiting
+ *       same-group tail messages with visibility reset, quarantining poison prerequisites via
+ *       {@code inbox_group_barriers}, failing closed on unknown commands, and writing atomic inbox
+ *       rows inside handler transactions.
+ *   <li>3-phase per-group cursor Kafka outbox relay from {@code kafka_outbox_events} when {@code
+ *       kafkaRelayEnabled=true} (Debezium {@code outbox-admission} streams the same table when
+ *       {@code false}), plus fenced Kafka retention pruning.
+ *   <li>Fenced, deadline-bounded DB-leased cohort freeze, AIMD grant issuance, and grant expiry.
  * </ul>
  */
 public final class AdmissionRuntimeWorkers {
   private static final Logger LOGGER = LoggerFactory.getLogger(AdmissionRuntimeWorkers.class);
   private static final long KAFKA_ACK_TIMEOUT_SECONDS = 5L;
-  private static final Duration LEASE_DURATION = Duration.ofSeconds(10);
+  private static final Duration LEASE_DURATION = Duration.ofSeconds(15);
+  private static final Duration OUTBOX_GROUP_LEASE = Duration.ofSeconds(20);
+  private static final Duration KAFKA_RETENTION = Duration.ofDays(7);
+  private static final int MAX_GROUPS_PER_POLL = 16;
+  private static final int MAX_ROWS_PER_GROUP = 25;
+  private static final int MAX_OUTBOX_ATTEMPTS = 20;
+  private static final int MAX_INBOX_TRANSIENT_ATTEMPTS = 15;
   private static final String LEASE_FREEZE = "admission-cohort-freeze";
   private static final String LEASE_ISSUE = "admission-grant-issuer";
   private static final String LEASE_EXPIRE = "admission-grant-expiry";
+  private static final String LEASE_KAFKA_PRUNE = "admission-kafka-outbox-prune";
 
   private final boolean enabled;
   private final boolean kafkaRelayEnabled;
@@ -85,8 +106,13 @@ public final class AdmissionRuntimeWorkers {
   private final CloseWaitingRoomHandler closeWaitingRoomHandler;
   private final ExpireGrantsHandler expireGrantsHandler;
   private final WaitingRoomRepository waitingRoomRepository;
+  private final SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository;
+  private final SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository;
   private final SpringDataSchedulerLeaseRepository leaseRepository;
   private final SpringDataAdmissionInboxRepository inboxRepository;
+  private final SpringDataAdmissionInboxGroupBarrierRepository groupBarrierRepository;
+  private final SpringDataAdmissionInboxRetryStateRepository retryStateRepository;
+  private final SpringDataAdmissionInboxDeadLetterRepository deadLetterRepository;
   private final TransactionRunner transactions;
   private final RedisAdmissionAcceleratedReadPort redisReadPort;
   private final SqsClient sqsClient;
@@ -98,7 +124,23 @@ public final class AdmissionRuntimeWorkers {
   private final String campaignRepliesQueueName;
   private final String eventsTopic;
   private final ConcurrentHashMap<String, String> queueUrlCache = new ConcurrentHashMap<>();
-  private final ScheduledExecutorService executor;
+  private final ScheduledExecutorService executor = new ScheduledThreadPoolExecutor(6);
+
+  private record ClaimedKafkaGroup(
+      String groupKey,
+      long lastPublishedSeq,
+      long fenceToken,
+      int attemptCount,
+      List<AdmissionKafkaOutboxJpaEntity> rows) {}
+
+  private enum InboundDisposition {
+    SUCCEEDED,
+    TRANSIENT_FAILURE,
+    PERMANENT_POISON
+  }
+
+  private record InboundOutcome(
+      InboundDisposition disposition, UUID messageId, String commandType, String reason) {}
 
   public AdmissionRuntimeWorkers(
       boolean enabled,
@@ -110,8 +152,13 @@ public final class AdmissionRuntimeWorkers {
       CloseWaitingRoomHandler closeWaitingRoomHandler,
       ExpireGrantsHandler expireGrantsHandler,
       WaitingRoomRepository waitingRoomRepository,
+      SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataSchedulerLeaseRepository leaseRepository,
       SpringDataAdmissionInboxRepository inboxRepository,
+      SpringDataAdmissionInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataAdmissionInboxRetryStateRepository retryStateRepository,
+      SpringDataAdmissionInboxDeadLetterRepository deadLetterRepository,
       TransactionRunner transactions,
       RedisAdmissionAcceleratedReadPort redisReadPort,
       SqsClient sqsClient,
@@ -140,8 +187,18 @@ public final class AdmissionRuntimeWorkers {
         Objects.requireNonNull(expireGrantsHandler, "expireGrantsHandler required");
     this.waitingRoomRepository =
         Objects.requireNonNull(waitingRoomRepository, "waitingRoomRepository required");
+    this.kafkaOutboxRepository =
+        Objects.requireNonNull(kafkaOutboxRepository, "kafkaOutboxRepository required");
+    this.kafkaCursorRepository =
+        Objects.requireNonNull(kafkaCursorRepository, "kafkaCursorRepository required");
     this.leaseRepository = Objects.requireNonNull(leaseRepository, "leaseRepository required");
     this.inboxRepository = Objects.requireNonNull(inboxRepository, "inboxRepository required");
+    this.groupBarrierRepository =
+        Objects.requireNonNull(groupBarrierRepository, "groupBarrierRepository required");
+    this.retryStateRepository =
+        Objects.requireNonNull(retryStateRepository, "retryStateRepository required");
+    this.deadLetterRepository =
+        Objects.requireNonNull(deadLetterRepository, "deadLetterRepository required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.redisReadPort = Objects.requireNonNull(redisReadPort, "redisReadPort required");
     this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient required");
@@ -155,7 +212,6 @@ public final class AdmissionRuntimeWorkers {
     this.campaignRepliesQueueName =
         Objects.requireNonNull(campaignRepliesQueueName, "campaignRepliesQueueName required");
     this.eventsTopic = Objects.requireNonNull(eventsTopic, "eventsTopic required");
-    this.executor = Executors.newScheduledThreadPool(4);
   }
 
   @PostConstruct
@@ -167,10 +223,16 @@ public final class AdmissionRuntimeWorkers {
     executor.scheduleWithFixedDelay(this::runCohortFreezeSafe, 500, 1_000, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runGrantIssuanceSafe, 600, 1_000, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runGrantExpirySafe, 1_500, 5_000, TimeUnit.MILLISECONDS);
+    if (kafkaRelayEnabled) {
+      executor.scheduleWithFixedDelay(this::relayKafkaOutboxSafe, 300, 300, TimeUnit.MILLISECONDS);
+    }
+    executor.scheduleWithFixedDelay(
+        this::pruneKafkaOutboxSafe, 60_000, 300_000, TimeUnit.MILLISECONDS);
     LOGGER.info(
-        "AdmissionRuntimeWorkers started holder={} queue={} (freeze + AIMD grants + expiry)",
+        "AdmissionRuntimeWorkers started holder={} queue={} kafkaRelay={} (freeze + AIMD grants + expiry + outbox)",
         holderId,
-        commandsQueueName);
+        commandsQueueName,
+        kafkaRelayEnabled);
   }
 
   @PreDestroy
@@ -210,14 +272,150 @@ public final class AdmissionRuntimeWorkers {
     }
   }
 
-  public void runCohortFreezeCycle() {
-    if (!tryAcquireOrRenewLease(LEASE_FREEZE)) {
+  private void relayKafkaOutboxSafe() {
+    try {
+      relayKafkaOutbox();
+    } catch (Throwable ex) {
+      LOGGER.warn("Admission Kafka outbox relay cycle error: {}", ex.getMessage());
+    }
+  }
+
+  private void pruneKafkaOutboxSafe() {
+    try {
+      pruneKafkaOutbox();
+    } catch (Throwable ex) {
+      LOGGER.warn("Admission kafka_outbox_events prune error: {}", ex.getMessage());
+    }
+  }
+
+  public void relayKafkaOutbox() {
+    if (!kafkaRelayEnabled) {
       return;
     }
-    Instant now = clock.instant();
+    Instant claimNow = clock.instant();
+    List<ClaimedKafkaGroup> claimed =
+        transactions.execute(
+            () -> {
+              List<AdmissionKafkaOutboxCursorJpaEntity> cursors =
+                  kafkaCursorRepository.claimReadyGroups(
+                      holderId, claimNow, claimNow.plus(OUTBOX_GROUP_LEASE), MAX_GROUPS_PER_POLL);
+              List<ClaimedKafkaGroup> groups = new ArrayList<>(cursors.size());
+              for (AdmissionKafkaOutboxCursorJpaEntity cursor : cursors) {
+                List<AdmissionKafkaOutboxJpaEntity> rows =
+                    kafkaOutboxRepository.findContiguousRange(
+                        cursor.getGroupKey(),
+                        cursor.getLastPublishedSeq(),
+                        cursor.getLastIssuedSeq(),
+                        MAX_ROWS_PER_GROUP);
+                groups.add(
+                    new ClaimedKafkaGroup(
+                        cursor.getGroupKey(),
+                        cursor.getLastPublishedSeq(),
+                        cursor.getFenceToken(),
+                        cursor.getAttemptCount(),
+                        rows));
+              }
+              return groups;
+            });
+
+    for (ClaimedKafkaGroup group : claimed) {
+      long expectedSeq = group.lastPublishedSeq() + 1L;
+      long ackedSeq = group.lastPublishedSeq();
+      String failureMessage = null;
+      for (AdmissionKafkaOutboxJpaEntity row : group.rows()) {
+        if (row.getGroupSequence() != expectedSeq) {
+          failureMessage =
+              "Kafka outbox group_sequence gap detected expected="
+                  + expectedSeq
+                  + " actual="
+                  + row.getGroupSequence();
+          break;
+        }
+        try {
+          Map<String, Object> env = new LinkedHashMap<>();
+          env.put("eventId", row.getId().toString());
+          env.put("eventType", row.getEventType());
+          env.put("aggregateId", row.getAggregateId().toString());
+          env.put("payload", objectMapper.readTree(row.getPayloadJson()));
+          String targetTopic =
+              (row.getTopic() == null || row.getTopic().isBlank()) ? eventsTopic : row.getTopic();
+          kafkaTemplate
+              .send(targetTopic, row.getPartitionKey(), objectMapper.writeValueAsString(env))
+              .get(KAFKA_ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+          ackedSeq = row.getGroupSequence();
+          expectedSeq++;
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          failureMessage = "Interrupted during Kafka publish";
+          break;
+        } catch (JsonProcessingException
+            | ExecutionException
+            | TimeoutException
+            | RuntimeException ex) {
+          failureMessage =
+              ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+          LOGGER.warn(
+              "Admission Kafka outbox relay error group={} id={} seq={}: {}",
+              group.groupKey(),
+              row.getId(),
+              row.getGroupSequence(),
+              failureMessage);
+          break;
+        }
+      }
+      final long finalAckedSeq = ackedSeq;
+      final String finalError = failureMessage;
+      Instant finishNow = clock.instant();
+      transactions.executeVoid(
+          () -> {
+            if (finalAckedSeq > group.lastPublishedSeq()) {
+              kafkaOutboxRepository.markPublishedUpTo(group.groupKey(), finalAckedSeq, finishNow);
+            }
+            if (finalError == null) {
+              kafkaCursorRepository.completeGroupBatch(
+                  group.groupKey(), group.fenceToken(), finalAckedSeq, finishNow);
+            } else {
+              Instant nextAt = finishNow.plus(computeBackoff(group.attemptCount() + 1));
+              kafkaCursorRepository.recordGroupFailure(
+                  group.groupKey(),
+                  group.fenceToken(),
+                  finalAckedSeq,
+                  nextAt,
+                  truncate(finalError, 512),
+                  MAX_OUTBOX_ATTEMPTS);
+            }
+          });
+    }
+  }
+
+  public void pruneKafkaOutbox() {
+    if (tryAcquireOrRenewLease(LEASE_KAFKA_PRUNE).isEmpty()) {
+      return;
+    }
+    Instant cutoff = clock.instant().minus(KAFKA_RETENTION);
+    int deleted =
+        transactions.execute(
+            () ->
+                kafkaRelayEnabled
+                    ? kafkaOutboxRepository.pruneRelayedBefore(cutoff)
+                    : kafkaOutboxRepository.pruneCdcBefore(cutoff));
+    if (deleted > 0) {
+      LOGGER.info("Pruned {} expired admission kafka_outbox_events rows", deleted);
+    }
+  }
+
+  public void runCohortFreezeCycle() {
+    Instant acquiredAt = clock.instant();
+    if (tryAcquireOrRenewLease(LEASE_FREEZE).isEmpty()) {
+      return;
+    }
+    Instant deadline = acquiredAt.plus(LEASE_DURATION).minusSeconds(3);
     List<WaitingRoom> ready =
-        transactions.execute(() -> waitingRoomRepository.findRoomsReadyToFreeze(now));
+        transactions.execute(() -> waitingRoomRepository.findRoomsReadyToFreeze(acquiredAt));
     for (WaitingRoom room : ready) {
+      if (!clock.instant().isBefore(deadline)) {
+        break;
+      }
       try {
         var result = freezeCohortHandler.handle(new FreezeCohortCommand(room.campaignId()));
         if (result.rankedPrequeueCount() > 0) {
@@ -234,14 +432,19 @@ public final class AdmissionRuntimeWorkers {
   }
 
   public void runGrantIssuanceCycle() {
-    if (!tryAcquireOrRenewLease(LEASE_ISSUE)) {
+    Instant acquiredAt = clock.instant();
+    if (tryAcquireOrRenewLease(LEASE_ISSUE).isEmpty()) {
       return;
     }
-    Instant now = clock.instant();
+    Instant deadline = acquiredAt.plus(LEASE_DURATION).minusSeconds(3);
     List<WaitingRoom> ready =
-        transactions.execute(() -> waitingRoomRepository.findRoomsReadyToIssue(now));
+        transactions.execute(() -> waitingRoomRepository.findRoomsReadyToIssue(acquiredAt));
     for (WaitingRoom room : ready) {
+      if (!clock.instant().isBefore(deadline)) {
+        break;
+      }
       try {
+        Instant now = clock.instant();
         int activeUnused =
             (int)
                 Math.min(
@@ -262,7 +465,7 @@ public final class AdmissionRuntimeWorkers {
   }
 
   public void runGrantExpiryCycle() {
-    if (!tryAcquireOrRenewLease(LEASE_EXPIRE)) {
+    if (tryAcquireOrRenewLease(LEASE_EXPIRE).isEmpty()) {
       return;
     }
     var result = expireGrantsHandler.handle(new ExpireGrantsCommand(500));
@@ -279,17 +482,40 @@ public final class AdmissionRuntimeWorkers {
               .receiveMessage(
                   ReceiveMessageRequest.builder()
                       .queueUrl(qUrl)
+                      .messageSystemAttributeNames(MessageSystemAttributeName.MESSAGE_GROUP_ID)
                       .maxNumberOfMessages(10)
                       .waitTimeSeconds(1)
                       .build())
               .messages();
+      Set<String> failedGroups = new HashSet<>();
+      Set<String> quarantinedInBatch = new HashSet<>();
       for (Message msg : messages) {
-        if (handleMessage(msg.messageId(), msg.body())) {
-          sqsClient.deleteMessage(
-              DeleteMessageRequest.builder()
-                  .queueUrl(qUrl)
-                  .receiptHandle(msg.receiptHandle())
-                  .build());
+        String groupId = extractGroupId(msg);
+        if (failedGroups.contains(groupId)) {
+          resetMessageVisibility(qUrl, msg);
+          continue;
+        }
+        if (quarantinedInBatch.contains(groupId) || isGroupQuarantined(groupId)) {
+          stageDependentDeadLetter(commandsQueueName, groupId, msg);
+          deleteMessage(qUrl, msg);
+          continue;
+        }
+        InboundOutcome outcome = handleMessage(msg);
+        if (outcome.disposition() == InboundDisposition.SUCCEEDED) {
+          deleteMessage(qUrl, msg);
+        } else if (outcome.disposition() == InboundDisposition.PERMANENT_POISON) {
+          quarantinePoisonMessage(commandsQueueName, groupId, outcome, msg.body());
+          quarantinedInBatch.add(groupId);
+          deleteMessage(qUrl, msg);
+        } else {
+          int attempts = recordTransientFailure(outcome.messageId(), groupId, outcome.reason());
+          if (attempts >= MAX_INBOX_TRANSIENT_ATTEMPTS) {
+            quarantinePoisonMessage(commandsQueueName, groupId, outcome, msg.body());
+            quarantinedInBatch.add(groupId);
+            deleteMessage(qUrl, msg);
+          } else {
+            failedGroups.add(groupId);
+          }
         }
       }
     } catch (SdkException ex) {
@@ -297,23 +523,30 @@ public final class AdmissionRuntimeWorkers {
     }
   }
 
-  private boolean handleMessage(String sqsMessageId, String body) {
+  private InboundOutcome handleMessage(Message msg) {
+    UUID msgId =
+        UUID.nameUUIDFromBytes(
+            (msg.messageId() != null ? msg.messageId() : msg.body())
+                .getBytes(StandardCharsets.UTF_8));
+    String type = "UNKNOWN";
     try {
-      JsonNode root = objectMapper.readTree(body);
-      String type = root.path("commandType").asText(root.path("eventType").asText(""));
+      JsonNode root = objectMapper.readTree(msg.body());
+      type = root.path("commandType").asText(root.path("eventType").asText(""));
       JsonNode payload =
           root.has("payload") && root.get("payload").isObject() ? root.get("payload") : root;
+      String rawEventId = root.path("eventId").asText(root.path("messageId").asText(""));
       String rawOpId = root.path("operationId").asText("");
       UUID opId =
           parseUuidOrDerived(
               rawOpId,
-              (sqsMessageId != null && !sqsMessageId.isBlank()) ? sqsMessageId + ":op" : body);
-      UUID msgId =
+              (msg.messageId() != null && !msg.messageId().isBlank())
+                  ? msg.messageId() + ":op"
+                  : msg.body());
+      msgId =
           parseUuidOrDerived(
-              root.path("eventId").asText(root.path("messageId").asText("")),
-              (sqsMessageId != null && !sqsMessageId.isBlank())
-                  ? sqsMessageId
-                  : (type + ":" + opId));
+              rawEventId, !rawOpId.isBlank() ? type + ":" + rawOpId : type + ":" + msg.messageId());
+      final UUID finalMsgId = msgId;
+      final String finalType = type;
       Instant now = clock.instant();
 
       if ("OpenWaitingRoom".equals(type)
@@ -333,16 +566,20 @@ public final class AdmissionRuntimeWorkers {
                 ? Instant.parse(payload.get("prequeueOpensAt").asText())
                 : startsAt.minusSeconds(300);
         int permitTtl = payload.path("permitTtlSeconds").asInt(600);
-        openWaitingRoomHandler.handle(
-            new OpenWaitingRoomCommand(campId, policy, prequeueAt, startsAt, endsAt, permitTtl));
         Set<UUID> linkedPerfIds = extractPerformanceIds(payload);
-        if (!linkedPerfIds.isEmpty()) {
-          transactions.executeVoid(
-              () -> waitingRoomRepository.linkRoomPerformances(campId, linkedPerfIds));
-        }
-        recordInboxIfNew(msgId, "CAMPAIGN", opId, type, now);
+        transactions.executeVoid(
+            () -> {
+              if (inboxRepository.insertIgnore(finalMsgId, "CAMPAIGN", opId, finalType, now) == 0) {
+                return;
+              }
+              openWaitingRoomHandler.handle(
+                  new OpenWaitingRoomCommand(
+                      campId, policy, prequeueAt, startsAt, endsAt, permitTtl));
+              if (!linkedPerfIds.isEmpty()) {
+                waitingRoomRepository.linkRoomPerformances(campId, linkedPerfIds);
+              }
+            });
         redisReadPort.evictCampaign(campId);
-        publishKafkaIfEnabled(campId.toString(), body);
         sendReply(
             campaignRepliesQueueName,
             campId.toString(),
@@ -351,23 +588,31 @@ public final class AdmissionRuntimeWorkers {
             campId.toString(),
             opId.toString(),
             revision);
-        return true;
+        return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
       }
 
       if ("CloseWaitingRoom".equals(type)) {
         UUID campId = UUID.fromString(payload.path("campaignId").asText());
         String reason = payload.path("reason").asText("CAMPAIGN_CLOSED");
-        closeWaitingRoomHandler.handle(new CloseWaitingRoomCommand(campId, reason));
-        recordInboxIfNew(msgId, "CAMPAIGN", opId, type, now);
+        transactions.executeVoid(
+            () -> {
+              if (inboxRepository.insertIgnore(finalMsgId, "CAMPAIGN", opId, finalType, now) == 0) {
+                return;
+              }
+              closeWaitingRoomHandler.handle(new CloseWaitingRoomCommand(campId, reason));
+            });
         redisReadPort.evictCampaign(campId);
-        publishKafkaIfEnabled(campId.toString(), body);
-        return true;
+        return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
       }
 
       if ("PerformanceCancellationBarrier".equals(type)
           || "CloseWaitingRoomForPerformance".equals(type)) {
         UUID perfId = UUID.fromString(payload.path("performanceId").asText());
         String reason = payload.path("reason").asText("PERFORMANCE_CANCELLED");
+        if (Boolean.TRUE.equals(
+            transactions.execute(() -> inboxRepository.existsById(finalMsgId)))) {
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
+        }
         List<UUID> affectedCampaigns =
             transactions.execute(
                 () -> waitingRoomRepository.findCampaignIdsByPerformanceId(perfId));
@@ -375,8 +620,6 @@ public final class AdmissionRuntimeWorkers {
           closeWaitingRoomHandler.handle(new CloseWaitingRoomCommand(campId, reason));
           redisReadPort.evictCampaign(campId);
         }
-        recordInboxIfNew(msgId, "CATALOG", opId, type, now);
-        publishKafkaIfEnabled(perfId.toString(), body);
         sendReply(
             catalogRepliesQueueName,
             perfId.toString(),
@@ -385,60 +628,164 @@ public final class AdmissionRuntimeWorkers {
             perfId.toString(),
             opId.toString(),
             0L);
-        return true;
+        transactions.executeVoid(
+            () -> inboxRepository.insertIgnore(finalMsgId, "CATALOG", opId, finalType, now));
+        return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
       }
-      LOGGER.warn("Ignoring unsupported admission command type={}", type);
-      return true;
-    } catch (JsonProcessingException | IllegalArgumentException ex) {
-      LOGGER.warn("Malformed admission SQS message left for DLQ redrive: {}", ex.getMessage());
-      return false;
-    } catch (InterruptedException ex) {
-      Thread.currentThread().interrupt();
-      return false;
-    } catch (ExecutionException | TimeoutException | RuntimeException ex) {
-      LOGGER.warn("Transient admission SQS failure (will retry): {}", ex.getMessage());
-      return false;
+
+      LOGGER.error(
+          "Unrecognized admission commandType={} (failing closed -> quarantining group)", type);
+      return new InboundOutcome(
+          InboundDisposition.PERMANENT_POISON,
+          finalMsgId,
+          type.isBlank() ? "MISSING_COMMAND_TYPE" : type,
+          "UNRECOGNIZED_COMMAND_TYPE:" + type);
+    } catch (JsonProcessingException | IllegalArgumentException | AdmissionDomainException ex) {
+      LOGGER.error("Permanent malformed admission command type={}: {}", type, ex.getMessage());
+      return new InboundOutcome(
+          InboundDisposition.PERMANENT_POISON, msgId, type, truncate(ex.getMessage(), 512));
+    } catch (RuntimeException ex) {
+      LOGGER.warn(
+          "Transient admission SQS failure type={} (will retry): {}", type, ex.getMessage());
+      return new InboundOutcome(
+          InboundDisposition.TRANSIENT_FAILURE, msgId, type, truncate(ex.getMessage(), 512));
     }
   }
 
-  private boolean tryAcquireOrRenewLease(String leaseKey) {
+  private boolean isGroupQuarantined(String groupId) {
+    return Boolean.TRUE.equals(
+        transactions.execute(() -> groupBarrierRepository.isGroupQuarantined(groupId)));
+  }
+
+  private int recordTransientFailure(UUID messageId, String groupId, String reason) {
+    Instant now = clock.instant();
+    return transactions.execute(
+        () ->
+            retryStateRepository.incrementAttempt(messageId, groupId, truncate(reason, 512), now));
+  }
+
+  private void quarantinePoisonMessage(
+      String queueName, String groupId, InboundOutcome outcome, String payloadJson) {
+    Instant now = clock.instant();
+    UUID deadLetterId = UuidAdmissionIdGenerator.nextUuidV7();
+    String reason = outcome.reason() != null ? outcome.reason() : "POISON_COMMAND";
+    transactions.executeVoid(
+        () -> {
+          groupBarrierRepository.quarantineGroup(
+              groupId, outcome.messageId(), outcome.commandType(), reason, now);
+          deadLetterRepository.saveAndFlush(
+              new AdmissionInboxDeadLetterJpaEntity(
+                  deadLetterId,
+                  outcome.messageId(),
+                  groupId,
+                  outcome.commandType(),
+                  payloadJson,
+                  reason,
+                  now));
+        });
+    forwardToDlqBestEffort(queueName, groupId, outcome.messageId(), payloadJson);
+  }
+
+  private void stageDependentDeadLetter(String queueName, String groupId, Message msg) {
+    Instant now = clock.instant();
+    UUID msgId =
+        UUID.nameUUIDFromBytes(
+            (msg.messageId() != null ? msg.messageId() : msg.body())
+                .getBytes(StandardCharsets.UTF_8));
+    String commandType = "DEPENDENT_ON_QUARANTINED_GROUP";
+    try {
+      JsonNode root = objectMapper.readTree(msg.body());
+      commandType =
+          root.path("commandType")
+              .asText(root.path("eventType").asText("DEPENDENT_ON_QUARANTINED_GROUP"));
+    } catch (JsonProcessingException ex) {
+      LOGGER.debug(
+          "Could not parse dependent admission dead-letter group={}: {}", groupId, ex.getMessage());
+    }
+    final String finalType = commandType;
+    UUID deadLetterId = UuidAdmissionIdGenerator.nextUuidV7();
+    transactions.executeVoid(
+        () ->
+            deadLetterRepository.saveAndFlush(
+                new AdmissionInboxDeadLetterJpaEntity(
+                    deadLetterId,
+                    msgId,
+                    groupId,
+                    finalType,
+                    msg.body(),
+                    "PREREQUISITE_GROUP_QUARANTINED",
+                    now)));
+    forwardToDlqBestEffort(queueName, groupId, msgId, msg.body());
+  }
+
+  private void forwardToDlqBestEffort(
+      String mainQueueName, String groupId, UUID messageId, String body) {
+    if (mainQueueName == null || !mainQueueName.endsWith(".fifo")) {
+      return;
+    }
+    String dlqName = mainQueueName.substring(0, mainQueueName.length() - 5) + "-dlq.fifo";
+    try {
+      sqsClient.sendMessage(
+          SendMessageRequest.builder()
+              .queueUrl(queueUrl(dlqName))
+              .messageGroupId(groupId)
+              .messageDeduplicationId("dlq-" + messageId)
+              .messageBody(body)
+              .build());
+    } catch (RuntimeException ex) {
+      LOGGER.debug(
+          "DLQ forward skipped for queue={} messageId={}: {}", dlqName, messageId, ex.getMessage());
+    }
+  }
+
+  private void resetMessageVisibility(String qUrl, Message msg) {
+    try {
+      sqsClient.changeMessageVisibility(
+          ChangeMessageVisibilityRequest.builder()
+              .queueUrl(qUrl)
+              .receiptHandle(msg.receiptHandle())
+              .visibilityTimeout(0)
+              .build());
+    } catch (RuntimeException ex) {
+      LOGGER.warn(
+          "Failed to reset visibility timeout for msg={}: {}", msg.messageId(), ex.getMessage());
+    }
+  }
+
+  private void deleteMessage(String qUrl, Message msg) {
+    sqsClient.deleteMessage(
+        DeleteMessageRequest.builder().queueUrl(qUrl).receiptHandle(msg.receiptHandle()).build());
+  }
+
+  private String extractGroupId(Message msg) {
+    if (msg.attributes() != null) {
+      String attr = msg.attributes().get(MessageSystemAttributeName.MESSAGE_GROUP_ID);
+      if (attr != null && !attr.isBlank()) {
+        return attr;
+      }
+    }
+    return "default:" + (msg.messageId() != null ? msg.messageId() : "unknown");
+  }
+
+  private OptionalLong tryAcquireOrRenewLease(String leaseKey) {
     return transactions.execute(
         () -> {
           Instant now = clock.instant();
           Instant until = now.plus(LEASE_DURATION);
           var existing = leaseRepository.findByLeaseKeyForUpdate(leaseKey);
           if (existing.isEmpty()) {
-            leaseRepository.saveAndFlush(new SchedulerLeaseJpaEntity(leaseKey, holderId, until));
-            return true;
+            leaseRepository.saveAndFlush(
+                new SchedulerLeaseJpaEntity(leaseKey, holderId, until, 1L));
+            return OptionalLong.of(1L);
           }
           SchedulerLeaseJpaEntity lease = existing.get();
           if (holderId.equals(lease.getHolderId()) || !lease.getLeaseUntil().isAfter(now)) {
-            lease.setHolderId(holderId);
-            lease.setLeaseUntil(until);
+            long fence = lease.renew(holderId, until);
             leaseRepository.saveAndFlush(lease);
-            return true;
+            return OptionalLong.of(fence);
           }
-          return false;
+          return OptionalLong.empty();
         });
-  }
-
-  private void recordInboxIfNew(
-      UUID messageId, String producer, UUID operationId, String messageType, Instant now) {
-    transactions.executeVoid(
-        () -> {
-          if (!inboxRepository.existsById(messageId)) {
-            inboxRepository.saveAndFlush(
-                new AdmissionInboxJpaEntity(messageId, producer, operationId, messageType, now));
-          }
-        });
-  }
-
-  private void publishKafkaIfEnabled(String key, String body)
-      throws ExecutionException, InterruptedException, TimeoutException {
-    if (!kafkaRelayEnabled) {
-      return;
-    }
-    kafkaTemplate.send(eventsTopic, key, body).get(KAFKA_ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
   }
 
   private void sendReply(
@@ -472,28 +819,52 @@ public final class AdmissionRuntimeWorkers {
             sqsClient.getQueueUrl(GetQueueUrlRequest.builder().queueName(name).build()).queueUrl());
   }
 
+  private static Duration computeBackoff(int attempts) {
+    long millis = Math.min(30_000L, 500L * (1L << Math.min(6, Math.max(0, attempts - 1))));
+    return Duration.ofMillis(millis);
+  }
+
+  private static String truncate(String raw, int max) {
+    if (raw == null) {
+      return "";
+    }
+    return raw.length() <= max ? raw : raw.substring(0, max);
+  }
+
   private static Set<UUID> extractPerformanceIds(JsonNode payload) {
-    Set<UUID> result = new LinkedHashSet<>();
-    if (payload.hasNonNull("performanceId")) {
-      try {
-        result.add(UUID.fromString(payload.get("performanceId").asText()));
-      } catch (IllegalArgumentException ex) {
-        LOGGER.debug("Ignoring invalid performanceId in admission payload");
+    Set<UUID> ids = new LinkedHashSet<>();
+    if (payload.has("performanceIds") && payload.get("performanceIds").isArray()) {
+      for (JsonNode n : payload.get("performanceIds")) {
+        try {
+          ids.add(UUID.fromString(n.asText()));
+        } catch (IllegalArgumentException ignored) {
+          LOGGER.debug("Ignoring invalid performanceId in waiting room payload: {}", n.asText());
+        }
       }
     }
-    JsonNode offers = payload.path("offers");
-    if (offers.isArray()) {
-      for (JsonNode offer : offers) {
-        if (offer.hasNonNull("performanceId")) {
+    if (payload.has("offers") && payload.get("offers").isArray()) {
+      for (JsonNode offer : payload.get("offers")) {
+        String raw = offer.path("performanceId").asText("");
+        if (!raw.isBlank()) {
           try {
-            result.add(UUID.fromString(offer.get("performanceId").asText()));
-          } catch (IllegalArgumentException ex) {
-            LOGGER.debug("Ignoring invalid offer performanceId in admission payload");
+            ids.add(UUID.fromString(raw));
+          } catch (IllegalArgumentException ignored) {
+            LOGGER.debug("Ignoring invalid offer performanceId: {}", raw);
           }
         }
       }
     }
-    return result;
+    if (payload.hasNonNull("performanceId")) {
+      String raw = payload.get("performanceId").asText("");
+      if (!raw.isBlank()) {
+        try {
+          ids.add(UUID.fromString(raw));
+        } catch (IllegalArgumentException ignored) {
+          LOGGER.debug("Ignoring invalid top-level performanceId: {}", raw);
+        }
+      }
+    }
+    return ids;
   }
 
   private static UUID parseUuidOrDerived(String raw, String fallbackSeed) {

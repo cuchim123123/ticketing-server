@@ -111,6 +111,43 @@ public interface InventoryJournalStorePort {
 
   void markOutboxPublished(OutboxEventRecord record);
 
+  /**
+   * Conditionally claims an unpublished outbox item for {@code leaseSeconds} so multiple replicas
+   * do not concurrently duplicate Kafka/SQS relay for the same outbox item.
+   */
+  default boolean tryClaimOutboxItem(
+      OutboxEventRecord record, String ownerInstanceId, Instant now, int leaseSeconds) {
+    return true;
+  }
+
+  /**
+   * Records a per-item outbox relay failure and transitions the item out of the unpublished index
+   * once {@code maxAttempts} is reached so a single poison item never starves healthy outbox items.
+   */
+  default int recordOutboxFailure(
+      OutboxEventRecord record, String errorMessage, Instant now, int maxAttempts) {
+    return 1;
+  }
+
+  default boolean isCommandGroupQuarantined(String groupKey) {
+    return false;
+  }
+
+  default int incrementCommandRetryCount(
+      String messageId, String groupKey, String errorMessage, Instant now) {
+    return 1;
+  }
+
+  default void clearCommandRetryCount(String messageId) {}
+
+  default void quarantineCommandGroup(
+      String groupKey,
+      String messageId,
+      String commandType,
+      String rawPayload,
+      String reason,
+      Instant now) {}
+
   void saveTransfer(EscrowTransfer transfer);
 
   Optional<EscrowTransfer> findTransfer(UUID transferId);

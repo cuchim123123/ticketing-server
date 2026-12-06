@@ -37,7 +37,7 @@ final class InMemoryJournalEffectStager {
         opUpdates.put(snap.operationId(), snap);
       }
       String eventType = DynamoDbJournalItemCodec.mapOutboxEventType(rec.mutationType());
-      if (eventType != null && rec.reservationId() != null) {
+      if (eventType != null) {
         UUID detId =
             DynamoDbJournalItemCodec.deterministicOutboxEventId(
                 batch.laneKey(), rec.epoch(), rec.sequence(), eventType);
@@ -50,13 +50,15 @@ final class InMemoryJournalEffectStager {
           }
           payloadJson = codec.toJson(reserveSnap);
         }
+        UUID aggregateId =
+            rec.reservationId() != null ? rec.reservationId() : batch.laneKey().performanceId();
         outboxUpdates.add(
             new OutboxEventRecord(
                 detId,
                 "ticketing.inventory.events.v1",
                 batch.laneKey().fifoGroupId(),
                 eventType,
-                rec.reservationId(),
+                aggregateId,
                 rec.epoch(),
                 rec.sequence(),
                 payloadJson,

@@ -1,12 +1,12 @@
 package ticketing.admission.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -32,6 +32,7 @@ import ticketing.admission.modules.waitingroom.application.commands.issuegrants.
 import ticketing.admission.modules.waitingroom.application.commands.joinqueue.JoinQueueHandler;
 import ticketing.admission.modules.waitingroom.application.commands.openwaitingroom.OpenWaitingRoomHandler;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.AdmissionIdGenerator;
+import ticketing.admission.modules.waitingroom.application.ports.outbound.AdmissionMetricsPort;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.CohortRankerPort;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.GrantEvidenceSignerPort;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.InventoryBindingGatewayPort;
@@ -45,10 +46,16 @@ import ticketing.admission.modules.waitingroom.infrastructure.crypto.HmacCohortR
 import ticketing.admission.modules.waitingroom.infrastructure.crypto.UuidAdmissionIdGenerator;
 import ticketing.admission.modules.waitingroom.infrastructure.gateway.GrpcInventoryBindingGateway;
 import ticketing.admission.modules.waitingroom.infrastructure.grpc.AdmissionGrpcServer;
+import ticketing.admission.modules.waitingroom.infrastructure.observability.MicrometerAdmissionMetricsAdapter;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomReadDao;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.JpaWaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionGrantRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxDeadLetterRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxGroupBarrierRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionInboxRetryStateRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionKafkaOutboxCursorRepository;
+import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataAdmissionKafkaOutboxRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataGrantBindingRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataQueueEntryRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataSchedulerLeaseRepository;
@@ -109,38 +116,40 @@ public class AdmissionModuleConfiguration {
   }
 
   @Bean
+  AdmissionMetricsPort admissionMetricsPort(MeterRegistry meterRegistry, Clock clock) {
+    return new MicrometerAdmissionMetricsAdapter(meterRegistry, clock);
+  }
+
+  @Bean
   WaitingRoomRepository waitingRoomRepository(
       SpringDataWaitingRoomRepository roomRepository,
       SpringDataQueueEntryRepository entryRepository,
       SpringDataAdmissionGrantRepository grantRepository,
       SpringDataGrantBindingRepository bindingRepository,
+      SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository,
       AdaptiveCapacityPolicy capacityPolicy,
+      AdmissionInfrastructureProperties props,
       Clock clock,
       MeterRegistry meterRegistry) {
-    Counter.builder("ticketing_admission_grants_issued").register(meterRegistry);
     Gauge.builder(
             "ticketing_admission_aimd_budget",
             capacityPolicy,
             AdaptiveCapacityPolicy::currentBatchSize)
         .register(meterRegistry);
-    Gauge.builder("ticketing_admission_capacity_signal_age_seconds", () -> 0.0)
-        .register(meterRegistry);
     Gauge.builder(
             "ticketing_admission_outstanding_permits",
             grantRepository,
-            repo ->
-                repo.findAll().stream()
-                    .filter(
-                        g ->
-                            "ISSUED".equals(g.getStatus())
-                                && g.getExpiresAt().isAfter(clock.instant()))
-                    .count())
+            repo -> repo.countByStatusAndExpiresAtAfter("ISSUED", clock.instant()))
         .register(meterRegistry);
     Gauge.builder(
             "ticketing_outbox_oldest_unpublished_seconds",
-            roomRepository,
-            r -> {
-              var oldest = r.findOldestPendingOutboxAt();
+            kafkaOutboxRepository,
+            repo -> {
+              if (!props.effectiveKafkaRelayEnabled()) {
+                return 0.0;
+              }
+              Instant oldest = repo.findOldestUnpublishedOccurredAt();
               if (oldest == null) {
                 return 0.0;
               }
@@ -148,7 +157,12 @@ public class AdmissionModuleConfiguration {
             })
         .register(meterRegistry);
     return new JpaWaitingRoomRepository(
-        roomRepository, entryRepository, grantRepository, bindingRepository);
+        roomRepository,
+        entryRepository,
+        grantRepository,
+        bindingRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository);
   }
 
   // --- Production / Local Infrastructure Adapters (@Profile("!test")) ---
@@ -239,8 +253,13 @@ public class AdmissionModuleConfiguration {
       CloseWaitingRoomHandler closeWaitingRoomHandler,
       ExpireGrantsHandler expireGrantsHandler,
       WaitingRoomRepository waitingRoomRepository,
+      SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataSchedulerLeaseRepository leaseRepository,
       SpringDataAdmissionInboxRepository inboxRepository,
+      SpringDataAdmissionInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataAdmissionInboxRetryStateRepository retryStateRepository,
+      SpringDataAdmissionInboxDeadLetterRepository deadLetterRepository,
       TransactionRunner transactions,
       RedisAdmissionAcceleratedReadPort redisReadPort,
       SqsClient sqsClient,
@@ -257,8 +276,13 @@ public class AdmissionModuleConfiguration {
         closeWaitingRoomHandler,
         expireGrantsHandler,
         waitingRoomRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
         leaseRepository,
         inboxRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
         transactions,
         redisReadPort,
         sqsClient,
@@ -303,8 +327,10 @@ public class AdmissionModuleConfiguration {
       AdmissionIdGenerator idGenerator,
       AdaptiveCapacityPolicy capacityPolicy,
       TransactionRunner transactions,
-      Clock clock) {
-    return new IssueGrantsHandler(repository, idGenerator, capacityPolicy, transactions, clock);
+      Clock clock,
+      AdmissionMetricsPort metrics) {
+    return new IssueGrantsHandler(
+        repository, idGenerator, capacityPolicy, transactions, clock, metrics);
   }
 
   @Bean

@@ -65,6 +65,9 @@ public class BookingOutboxJpaEntity {
   @Column(name = "sequence_no", insertable = false, updatable = false)
   private Long sequenceNo;
 
+  @Column(name = "group_sequence", nullable = false)
+  private long groupSequence;
+
   protected BookingOutboxJpaEntity() {}
 
   public BookingOutboxJpaEntity(
@@ -80,6 +83,36 @@ public class BookingOutboxJpaEntity {
       UUID correlationId,
       String payloadJson,
       Instant occurredAt) {
+    this(
+        id,
+        aggregateType,
+        aggregateId,
+        aggregateVersion,
+        eventType,
+        destinationType,
+        topicOrQueue,
+        partitionOrGroupKey,
+        0L,
+        operationId,
+        correlationId,
+        payloadJson,
+        occurredAt);
+  }
+
+  public BookingOutboxJpaEntity(
+      UUID id,
+      String aggregateType,
+      UUID aggregateId,
+      long aggregateVersion,
+      String eventType,
+      String destinationType,
+      String topicOrQueue,
+      String partitionOrGroupKey,
+      long groupSequence,
+      UUID operationId,
+      UUID correlationId,
+      String payloadJson,
+      Instant occurredAt) {
     this.id = id;
     this.aggregateType = aggregateType;
     this.aggregateId = aggregateId;
@@ -89,6 +122,7 @@ public class BookingOutboxJpaEntity {
     this.destinationType = destinationType;
     this.topicOrQueue = topicOrQueue;
     this.partitionOrGroupKey = partitionOrGroupKey;
+    this.groupSequence = groupSequence;
     this.operationId = operationId;
     this.correlationId = correlationId;
     this.payloadJson = payloadJson;
@@ -148,6 +182,18 @@ public class BookingOutboxJpaEntity {
 
   public Long getSequenceNo() {
     return sequenceNo;
+  }
+
+  public long getGroupSequence() {
+    return groupSequence;
+  }
+
+  public long getAggregateVersion() {
+    return aggregateVersion;
+  }
+
+  public UUID getCorrelationId() {
+    return correlationId;
   }
 
   public void markPublished(Instant now) {

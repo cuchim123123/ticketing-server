@@ -73,7 +73,7 @@ final class DynamoDbJournalItemCodec {
     }
     for (MutationRecord rec : batch.records()) {
       String eventType = mapOutboxEventType(rec.mutationType());
-      if (eventType != null && rec.reservationId() != null) {
+      if (eventType != null) {
         txItems.add(buildOutboxPut(batch, rec, eventType, now));
       }
     }
@@ -156,6 +156,16 @@ final class DynamoDbJournalItemCodec {
     }
     if (type == MutationType.RELEASE || type == MutationType.RELEASE_RETIRE) {
       return "ReservationReleased";
+    }
+    if (type == MutationType.PREPARE_ALLOCATION
+        || type == MutationType.ACTIVATE_POLICY
+        || type == MutationType.CLOSE_CAMPAIGN
+        || type == MutationType.RESTORE
+        || type == MutationType.RETIRE
+        || type == MutationType.TRANSFER_SOURCE_DEBIT
+        || type == MutationType.TRANSFER_DEST_CREDIT
+        || type == MutationType.COMPLETE_TRANSFER_IN_TRANSIT) {
+      return "OfferAvailabilityChanged";
     }
     return null;
   }
@@ -261,13 +271,15 @@ final class DynamoDbJournalItemCodec {
       }
       payloadJson = toJson(reserveSnap);
     }
+    UUID aggregateId =
+        rec.reservationId() != null ? rec.reservationId() : batch.laneKey().performanceId();
     OutboxEventRecord outboxRecord =
         new OutboxEventRecord(
             eventId,
             "ticketing.inventory.events.v1",
             batch.laneKey().fifoGroupId(),
             eventType,
-            rec.reservationId(),
+            aggregateId,
             rec.epoch(),
             rec.sequence(),
             payloadJson,

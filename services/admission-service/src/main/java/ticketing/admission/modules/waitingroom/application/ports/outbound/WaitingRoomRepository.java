@@ -56,4 +56,7 @@ public interface WaitingRoomRepository {
   long findMaxBindingGeneration(UUID grantId);
 
   GrantBinding saveBinding(GrantBinding binding);
+
+  default void enqueueKafkaEvent(
+      UUID aggregateId, long aggregateVersion, String eventType, String payloadJson, Instant now) {}
 }

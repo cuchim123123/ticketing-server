@@ -271,9 +271,14 @@ final class InventoryAuditHardeningTest {
         h.journal.findJournaledReservation(r1.reservationId()).orElseThrow().status());
 
     List<OutboxEventRecord> events = h.journal.listOutboxEvents();
-    assertEquals(2, events.size());
-    OutboxEventRecord accepted = events.get(0);
-    OutboxEventRecord committed = events.get(1);
+    List<OutboxEventRecord> reservationEvents =
+        events.stream().filter(e -> e.eventType().startsWith("Reservation")).toList();
+    assertEquals(2, reservationEvents.size());
+    assertTrue(
+        events.stream().anyMatch(e -> "OfferAvailabilityChanged".equals(e.eventType())),
+        "ACTIVATE_POLICY must also emit OfferAvailabilityChanged outbox record");
+    OutboxEventRecord accepted = reservationEvents.get(0);
+    OutboxEventRecord committed = reservationEvents.get(1);
     assertEquals("ReservationAccepted", accepted.eventType());
     assertEquals("ReservationCommitted", committed.eventType());
 

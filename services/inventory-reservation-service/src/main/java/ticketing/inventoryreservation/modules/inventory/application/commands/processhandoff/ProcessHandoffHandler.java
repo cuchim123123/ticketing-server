@@ -18,6 +18,7 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryMetricsPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneGroupParallelRunnerPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
@@ -61,6 +62,7 @@ public final class ProcessHandoffHandler {
   private final int snapshotInterval;
   private final DurableMutationPublisherPort lagObserver;
   private final LaneGroupParallelRunnerPort laneGroupRunner;
+  private final InventoryMetricsPort metrics;
 
   public ProcessHandoffHandler(
       FifoHandoffQueuePort fifoQueue,
@@ -106,6 +108,28 @@ public final class ProcessHandoffHandler {
       int snapshotInterval,
       DurableMutationPublisherPort lagObserver,
       LaneGroupParallelRunnerPort laneGroupRunner) {
+    this(
+        fifoQueue,
+        journalStore,
+        reconstructor,
+        idGenerator,
+        clock,
+        snapshotInterval,
+        lagObserver,
+        laneGroupRunner,
+        InventoryMetricsPort.NOOP);
+  }
+
+  public ProcessHandoffHandler(
+      FifoHandoffQueuePort fifoQueue,
+      InventoryJournalStorePort journalStore,
+      LaneStateReconstructorPort reconstructor,
+      InventoryIdGenerator idGenerator,
+      Clock clock,
+      int snapshotInterval,
+      DurableMutationPublisherPort lagObserver,
+      LaneGroupParallelRunnerPort laneGroupRunner,
+      InventoryMetricsPort metrics) {
     this.fifoQueue = Objects.requireNonNull(fifoQueue, "fifoQueue required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.reconstructor = Objects.requireNonNull(reconstructor, "reconstructor required");
@@ -114,6 +138,7 @@ public final class ProcessHandoffHandler {
     this.snapshotInterval = Math.max(1, snapshotInterval);
     this.lagObserver = lagObserver;
     this.laneGroupRunner = laneGroupRunner == null ? SEQUENTIAL_RUNNER : laneGroupRunner;
+    this.metrics = metrics == null ? InventoryMetricsPort.NOOP : metrics;
   }
 
   private record GroupOutcome(
@@ -233,6 +258,7 @@ public final class ProcessHandoffHandler {
             poison++;
           }
           case GAP_DETECTED, HASH_MISMATCH, CONFLICTING_DUPLICATE, CORRUPT_BATCH -> {
+            metrics.incrementConservationViolation();
             JournalCheckpoint cp =
                 journalStore.getOrInitCheckpoint(batch.laneKey(), batch.epoch(), now);
             journalStore.stagePoisonMessage(

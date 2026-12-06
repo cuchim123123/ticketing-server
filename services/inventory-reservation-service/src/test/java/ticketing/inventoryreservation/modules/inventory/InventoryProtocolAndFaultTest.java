@@ -44,6 +44,7 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.res
 import ticketing.inventoryreservation.modules.inventory.application.commands.reserveinventory.ReserveInventoryResult;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireCommand;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
+import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.RequestedItem;
 import ticketing.inventoryreservation.modules.inventory.application.models.ReserveOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
@@ -383,8 +384,12 @@ final class InventoryProtocolAndFaultTest {
 
     // Drain persistence worker so DynamoDB journal & certified snapshot capture the reservation
     h.drainAll();
-    assertEquals(1, h.journal.listOutboxEvents().size());
-    assertEquals("ReservationAccepted", h.journal.listOutboxEvents().getFirst().eventType());
+    List<OutboxEventRecord> resEvents =
+        h.journal.listOutboxEvents().stream()
+            .filter(e -> e.eventType().startsWith("Reservation"))
+            .toList();
+    assertEquals(1, resEvents.size());
+    assertEquals("ReservationAccepted", resEvents.getFirst().eventType());
 
     // 4. ADR-01 Failover & SEAL: simulate total Redis wipe
     LaneKey lane0 = new LaneKey(perfId, 0);

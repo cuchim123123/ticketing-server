@@ -3,16 +3,20 @@ package ticketing.projection.configuration;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Timer;
 import java.net.URI;
 import java.time.Clock;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
@@ -24,6 +28,7 @@ import ticketing.projection.modules.readmodel.application.commands.applybookinge
 import ticketing.projection.modules.readmodel.application.commands.applycampaignevent.ApplyCampaignEventHandler;
 import ticketing.projection.modules.readmodel.application.commands.applycatalogevent.ApplyCatalogEventHandler;
 import ticketing.projection.modules.readmodel.application.commands.executeshadowrebuild.ExecuteShadowRebuildHandler;
+import ticketing.projection.modules.readmodel.application.ports.outbound.ProjectionMetricsPort;
 import ticketing.projection.modules.readmodel.application.ports.outbound.ProjectionStorePort;
 import ticketing.projection.modules.readmodel.application.ports.outbound.PublicSnapshotStorePort;
 import ticketing.projection.modules.readmodel.application.ports.outbound.RealtimeBrokerPort;
@@ -32,15 +37,22 @@ import ticketing.projection.modules.readmodel.application.queries.getofferavaila
 import ticketing.projection.modules.readmodel.application.queries.getpubliccatalogsnapshot.GetPublicCatalogSnapshotHandler;
 import ticketing.projection.modules.readmodel.domain.policies.OfferAvailabilityPolicy;
 import ticketing.projection.modules.readmodel.infrastructure.kafka.ProjectionKafkaConsumerWorker;
+import ticketing.projection.modules.readmodel.infrastructure.metrics.MicrometerProjectionMetricsAdapter;
 import ticketing.projection.modules.readmodel.infrastructure.mongo.MongoGenerationProjectionStore;
 import ticketing.projection.modules.readmodel.infrastructure.realtime.RedisPubSubRealtimeBroker;
 import ticketing.projection.modules.readmodel.infrastructure.storage.S3AndRedisPublicSnapshotStore;
+import ticketing.projection.modules.readmodel.infrastructure.workers.ProjectionPublicationRelayWorker;
 
 @Configuration
 public class ReadProjectionModuleConfiguration {
   @Bean
   Clock systemClock() {
     return Clock.systemUTC();
+  }
+
+  @Bean
+  ProjectionMetricsPort projectionMetricsPort(MeterRegistry meterRegistry) {
+    return new MicrometerProjectionMetricsAdapter(meterRegistry);
   }
 
   @Bean
@@ -113,12 +125,45 @@ public class ReadProjectionModuleConfiguration {
 
   @Bean
   @Profile("!test")
+  KafkaTemplate<String, String> projectionDltKafkaTemplate(
+      ProjectionInfrastructureProperties props) {
+    Map<String, Object> config = new LinkedHashMap<>();
+    config.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, props.kafkaBootstrapServers());
+    config.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+    config.put(ProducerConfig.ACKS_CONFIG, "all");
+    config.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+    config.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, 5_000);
+    config.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 10_000);
+    return new KafkaTemplate<>(new DefaultKafkaProducerFactory<>(config));
+  }
+
+  @Bean
+  @Profile("!test")
+  ProjectionPublicationRelayWorker projectionPublicationRelayWorker(
+      ProjectionInfrastructureProperties props,
+      ProjectionStorePort store,
+      PublicSnapshotStorePort snapshotStore,
+      RealtimeBrokerPort realtimeBroker,
+      ProjectionMetricsPort metrics,
+      Clock clock) {
+    return new ProjectionPublicationRelayWorker(
+        props.workersEnabled(), store, snapshotStore, realtimeBroker, metrics, clock);
+  }
+
+  @Bean
+  @Profile("!test")
   ProjectionKafkaConsumerWorker projectionKafkaConsumerWorker(
       ProjectionInfrastructureProperties props,
       ApplyCatalogEventHandler catalogHandler,
       ApplyCampaignEventHandler campaignHandler,
       ApplyAvailabilitySnapshotHandler availabilityHandler,
       ApplyBookingEventHandler bookingHandler,
+      ProjectionStorePort store,
+      ProjectionMetricsPort metrics,
+      Clock clock,
+      KafkaTemplate<String, String> projectionDltKafkaTemplate,
       ObjectMapper objectMapper) {
     return new ProjectionKafkaConsumerWorker(
         props.workersEnabled(),
@@ -128,6 +173,10 @@ public class ReadProjectionModuleConfiguration {
         campaignHandler,
         availabilityHandler,
         bookingHandler,
+        store,
+        metrics,
+        clock,
+        projectionDltKafkaTemplate,
         objectMapper);
   }
 
@@ -145,8 +194,11 @@ public class ReadProjectionModuleConfiguration {
 
   @Bean
   ApplyCampaignEventHandler applyCampaignEventHandler(
-      ProjectionStorePort store, PublicSnapshotStorePort snapshotStore, Clock clock) {
-    return new ApplyCampaignEventHandler(store, snapshotStore, clock);
+      ProjectionStorePort store,
+      PublicSnapshotStorePort snapshotStore,
+      ProjectionMetricsPort metrics,
+      Clock clock) {
+    return new ApplyCampaignEventHandler(store, snapshotStore, metrics, clock);
   }
 
   @Bean
@@ -211,8 +263,6 @@ public class ReadProjectionModuleConfiguration {
             filter,
             ProjectionAuthAndSseFilter::activeConnectionCount)
         .register(meterRegistry);
-    Counter.builder("ticketing_projection_privacy_purge_failures").register(meterRegistry);
-    Timer.builder("ticketing_projection_lag").publishPercentileHistogram().register(meterRegistry);
     return filter;
   }
 

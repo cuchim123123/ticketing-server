@@ -2,57 +2,53 @@ package ticketing.identity.modules.account.infrastructure.persistence.postgres;
 
 import java.time.Instant;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import ticketing.identity.modules.account.application.ports.outbound.IdentityOutboxPort;
 import ticketing.identity.modules.account.domain.aggregates.User;
 import ticketing.identity.modules.account.domain.valueobjects.RoleCode;
 
 public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
-  private final SpringDataIdentityOutboxRepository repository;
+  private static final String CANONICAL_IDENTITY_TOPIC = "ticketing.identity.events.v1";
 
-  public JpaIdentityOutboxAdapter(SpringDataIdentityOutboxRepository repository) {
-    this.repository = Objects.requireNonNull(repository, "repository must not be null");
+  private final SpringDataIdentityKafkaOutboxRepository kafkaOutboxRepository;
+  private final SpringDataIdentityKafkaOutboxCursorRepository kafkaCursorRepository;
+
+  public JpaIdentityOutboxAdapter(
+      SpringDataIdentityKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataIdentityKafkaOutboxCursorRepository kafkaCursorRepository) {
+    this.kafkaOutboxRepository =
+        Objects.requireNonNull(kafkaOutboxRepository, "kafkaOutboxRepository must not be null");
+    this.kafkaCursorRepository =
+        Objects.requireNonNull(kafkaCursorRepository, "kafkaCursorRepository must not be null");
   }
 
   @Override
   public void recordUserRegistered(User user, Instant occurredAt) {
-    String rolesJson =
-        user.roles().stream()
-            .map(RoleCode::name)
-            .sorted()
-            .map(code -> "\"" + code + "\"")
-            .collect(Collectors.joining(",", "[", "]"));
-    String payload =
-        "{\"userId\":\""
-            + user.id().value()
-            + "\",\"status\":\""
-            + user.status().name()
-            + "\",\"roles\":"
-            + rolesJson
-            + ",\"eligibilityVersion\":"
-            + user.eligibilityVersion()
-            + "}";
-    repository.saveAndFlush(
-        new IdentityOutboxJpaEntity(
-            UuidGenerator.nextUuidV7(),
-            user.id().value(),
-            user.eligibilityVersion(),
-            "UserRegistered",
-            1,
-            payload,
-            occurredAt));
+    enqueueUserEvent(user, "UserRegistered", occurredAt);
   }
 
   @Override
   public void recordUserAccessChanged(User user, Instant occurredAt) {
+    enqueueUserEvent(user, "UserAccessChanged", occurredAt);
+  }
+
+  private void enqueueUserEvent(User user, String eventType, Instant occurredAt) {
     String rolesJson =
         user.roles().stream()
             .map(RoleCode::name)
             .sorted()
             .map(code -> "\"" + code + "\"")
             .collect(Collectors.joining(",", "[", "]"));
+    String partitionKey = user.id().value().toString();
+    long seq = kafkaCursorRepository.allocateNextSequence(partitionKey, occurredAt);
+    UUID outboxId = UuidGenerator.nextUuidV7();
     String payload =
-        "{\"userId\":\""
+        "{\"eventType\":\""
+            + eventType
+            + "\",\"outboxEventId\":\""
+            + outboxId
+            + "\",\"userId\":\""
             + user.id().value()
             + "\",\"status\":\""
             + user.status().name()
@@ -60,14 +56,21 @@ public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
             + rolesJson
             + ",\"eligibilityVersion\":"
             + user.eligibilityVersion()
-            + "}";
-    repository.saveAndFlush(
-        new IdentityOutboxJpaEntity(
-            UuidGenerator.nextUuidV7(),
+            + ",\"occurredAt\":\""
+            + occurredAt
+            + "\"}";
+    kafkaOutboxRepository.saveAndFlush(
+        new IdentityKafkaOutboxJpaEntity(
+            outboxId,
+            "User",
             user.id().value(),
             user.eligibilityVersion(),
-            "UserAccessChanged",
-            1,
+            eventType,
+            CANONICAL_IDENTITY_TOPIC,
+            partitionKey,
+            seq,
+            outboxId,
+            outboxId,
             payload,
             occurredAt));
   }

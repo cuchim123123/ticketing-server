@@ -2,6 +2,7 @@ package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -12,14 +13,18 @@ import java.util.Optional;
 import java.util.UUID;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.EscrowTransfer;
@@ -236,6 +241,80 @@ public final class DynamoDbRecoveryStore {
       return Optional.empty();
     }
     return Optional.of(fromJson(resp.item().get("payload_json").s(), EscrowTransfer.class));
+  }
+
+  public boolean isCommandGroupQuarantined(String groupKey) {
+    GetItemResponse resp =
+        dynamoDb.getItem(
+            GetItemRequest.builder()
+                .tableName(TBL_CONTROL)
+                .key(Map.of("lane_key", s("CMD_BARRIER#" + groupKey)))
+                .consistentRead(true)
+                .build());
+    return resp.hasItem() && !resp.item().isEmpty();
+  }
+
+  public int incrementCommandRetryCount(
+      String messageId, String groupKey, String errorMessage, Instant now) {
+    String err = errorMessage == null ? "command error" : errorMessage;
+    if (err.length() > 512) {
+      err = err.substring(0, 512);
+    }
+    UpdateItemResponse resp =
+        dynamoDb.updateItem(
+            UpdateItemRequest.builder()
+                .tableName(TBL_CONTROL)
+                .key(Map.of("lane_key", s("CMD_RETRY#" + messageId)))
+                .updateExpression(
+                    "SET attempt_count = if_not_exists(attempt_count, :zero) + :one,"
+                        + " group_key = :gk, last_error = :err, updated_at = :ts")
+                .expressionAttributeValues(
+                    Map.of(
+                        ":zero", n(0L),
+                        ":one", n(1L),
+                        ":gk", s(groupKey),
+                        ":err", s(err),
+                        ":ts", s(now.toString())))
+                .returnValues(ReturnValue.UPDATED_NEW)
+                .build());
+    if (resp.hasAttributes() && resp.attributes().containsKey("attempt_count")) {
+      return Integer.parseInt(resp.attributes().get("attempt_count").n());
+    }
+    return 1;
+  }
+
+  public void clearCommandRetryCount(String messageId) {
+    dynamoDb.deleteItem(
+        DeleteItemRequest.builder()
+            .tableName(TBL_CONTROL)
+            .key(Map.of("lane_key", s("CMD_RETRY#" + messageId)))
+            .build());
+  }
+
+  public void quarantineCommandGroup(
+      String groupKey,
+      String messageId,
+      String commandType,
+      String rawPayload,
+      String reason,
+      Instant now) {
+    Map<String, AttributeValue> barrier = new LinkedHashMap<>();
+    barrier.put("lane_key", s("CMD_BARRIER#" + groupKey));
+    barrier.put("group_key", s(groupKey));
+    barrier.put("message_id", s(messageId));
+    barrier.put("command_type", s(commandType == null ? "" : commandType));
+    barrier.put("reason", s(reason == null ? "" : reason));
+    barrier.put("quarantined_at", s(now.toString()));
+    dynamoDb.putItem(PutItemRequest.builder().tableName(TBL_CONTROL).item(barrier).build());
+
+    Map<String, AttributeValue> poison = new LinkedHashMap<>();
+    poison.put("lane_key", s("CMD_POISON#" + groupKey));
+    poison.put("staged_key", s(now.toString() + "#" + messageId));
+    poison.put("epoch", n(0L));
+    poison.put("reason", s(reason == null ? "COMMAND_POISON" : reason));
+    poison.put("command_type", s(commandType == null ? "" : commandType));
+    poison.put("raw_payload", s(rawPayload == null ? "" : rawPayload));
+    dynamoDb.putItem(PutItemRequest.builder().tableName(TBL_POISON).item(poison).build());
   }
 
   static String snapshotControlKey(LaneKey key) {

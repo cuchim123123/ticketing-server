@@ -24,6 +24,9 @@ public final class JpaTicketingRepository implements TicketingRepository {
   private final SpringDataTicketCheckInRepository checkInRepo;
   private final SpringDataTicketingOutboxRepository outboxRepo;
   private final SpringDataTicketingInboxRepository inboxRepo;
+  private final SpringDataTicketingOutboxGroupCursorRepository sqsCursorRepo;
+  private final SpringDataTicketingKafkaOutboxRepository kafkaOutboxRepo;
+  private final SpringDataTicketingKafkaOutboxCursorRepository kafkaCursorRepo;
 
   public JpaTicketingRepository(
       SpringDataPerformanceGateRepository gateRepo,
@@ -31,13 +34,19 @@ public final class JpaTicketingRepository implements TicketingRepository {
       SpringDataTicketRepository ticketRepo,
       SpringDataTicketCheckInRepository checkInRepo,
       SpringDataTicketingOutboxRepository outboxRepo,
-      SpringDataTicketingInboxRepository inboxRepo) {
+      SpringDataTicketingInboxRepository inboxRepo,
+      SpringDataTicketingOutboxGroupCursorRepository sqsCursorRepo,
+      SpringDataTicketingKafkaOutboxRepository kafkaOutboxRepo,
+      SpringDataTicketingKafkaOutboxCursorRepository kafkaCursorRepo) {
     this.gateRepo = Objects.requireNonNull(gateRepo, "gateRepo required");
     this.entitlementRepo = Objects.requireNonNull(entitlementRepo, "entitlementRepo required");
     this.ticketRepo = Objects.requireNonNull(ticketRepo, "ticketRepo required");
     this.checkInRepo = Objects.requireNonNull(checkInRepo, "checkInRepo required");
     this.outboxRepo = Objects.requireNonNull(outboxRepo, "outboxRepo required");
     this.inboxRepo = Objects.requireNonNull(inboxRepo, "inboxRepo required");
+    this.sqsCursorRepo = Objects.requireNonNull(sqsCursorRepo, "sqsCursorRepo required");
+    this.kafkaOutboxRepo = Objects.requireNonNull(kafkaOutboxRepo, "kafkaOutboxRepo required");
+    this.kafkaCursorRepo = Objects.requireNonNull(kafkaCursorRepo, "kafkaCursorRepo required");
   }
 
   @Override
@@ -221,12 +230,7 @@ public final class JpaTicketingRepository implements TicketingRepository {
   @Override
   public boolean recordInboxOnce(
       UUID messageId, String producer, UUID operationId, String messageType, Instant now) {
-    if (inboxRepo.existsById(messageId)) {
-      return false;
-    }
-    inboxRepo.saveAndFlush(
-        new TicketingInboxJpaEntity(messageId, producer, operationId, messageType, now));
-    return true;
+    return inboxRepo.insertIgnore(messageId, producer, operationId, messageType, now) > 0;
   }
 
   @Override
@@ -242,6 +246,29 @@ public final class JpaTicketingRepository implements TicketingRepository {
       UUID operationId,
       String payloadJson,
       Instant now) {
+    if ("KAFKA".equalsIgnoreCase(destinationType)) {
+      long seq = kafkaCursorRepo.allocateNextSequence(partitionOrGroupKey, now);
+      String topic =
+          (topicOrQueue == null || topicOrQueue.isBlank())
+              ? "ticketing.entitlement.events.v1"
+              : topicOrQueue;
+      kafkaOutboxRepo.saveAndFlush(
+          new TicketingKafkaOutboxJpaEntity(
+              id,
+              aggregateType,
+              aggregateId,
+              aggregateVersion,
+              eventType,
+              topic,
+              partitionOrGroupKey,
+              seq,
+              operationId,
+              operationId,
+              payloadJson,
+              now));
+      return;
+    }
+    long seq = sqsCursorRepo.allocateNextSequence(partitionOrGroupKey, now);
     outboxRepo.saveAndFlush(
         new TicketingOutboxJpaEntity(
             id,
@@ -252,6 +279,7 @@ public final class JpaTicketingRepository implements TicketingRepository {
             destinationType,
             topicOrQueue,
             partitionOrGroupKey,
+            seq,
             operationId,
             payloadJson,
             now));

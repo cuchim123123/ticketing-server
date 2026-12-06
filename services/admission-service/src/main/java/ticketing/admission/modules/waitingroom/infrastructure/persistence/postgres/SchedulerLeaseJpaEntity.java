@@ -19,12 +19,21 @@ public class SchedulerLeaseJpaEntity {
   @Column(name = "lease_until", nullable = false)
   private Instant leaseUntil;
 
+  @Column(name = "fence_epoch", nullable = false)
+  private long fenceEpoch;
+
   protected SchedulerLeaseJpaEntity() {}
 
   public SchedulerLeaseJpaEntity(String leaseKey, String holderId, Instant leaseUntil) {
+    this(leaseKey, holderId, leaseUntil, 1L);
+  }
+
+  public SchedulerLeaseJpaEntity(
+      String leaseKey, String holderId, Instant leaseUntil, long fenceEpoch) {
     this.leaseKey = leaseKey;
     this.holderId = holderId;
     this.leaseUntil = leaseUntil;
+    this.fenceEpoch = fenceEpoch;
   }
 
   public String getLeaseKey() {
@@ -45,5 +54,16 @@ public class SchedulerLeaseJpaEntity {
 
   public void setLeaseUntil(Instant leaseUntil) {
     this.leaseUntil = leaseUntil;
+  }
+
+  public long getFenceEpoch() {
+    return fenceEpoch;
+  }
+
+  public long renew(String holderId, Instant leaseUntil) {
+    this.holderId = holderId;
+    this.leaseUntil = leaseUntil;
+    this.fenceEpoch = this.fenceEpoch + 1L;
+    return this.fenceEpoch;
   }
 }

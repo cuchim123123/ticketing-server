@@ -4,11 +4,13 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import ticketing.projection.modules.readmodel.application.models.BookingProjectionView;
 import ticketing.projection.modules.readmodel.application.models.BookingStreamEvent;
 import ticketing.projection.modules.readmodel.application.models.CampaignProjectionView;
 import ticketing.projection.modules.readmodel.application.models.EventListingView;
 import ticketing.projection.modules.readmodel.application.models.OfferAvailabilityView;
+import ticketing.projection.modules.readmodel.application.models.ProjectionOutboxTask;
 
 /**
  * Generation-aware document projection store (MongoDB production adapter target; concurrent
@@ -17,6 +19,26 @@ import ticketing.projection.modules.readmodel.application.models.OfferAvailabili
  */
 public interface ProjectionStorePort {
   long activeGeneration();
+
+  /**
+   * Executes inbox deduplication, projection mutations, tombstones, and outbox-task staging inside
+   * a single atomic store transaction (MongoDB replica-set multi-document transaction; AUD-03).
+   */
+  default <T> T executeAtomically(Supplier<T> work) {
+    return work.get();
+  }
+
+  default void enqueueOutboxTask(ProjectionOutboxTask task) {}
+
+  default List<ProjectionOutboxTask> claimPendingOutboxTasks(
+      String ownerId, Instant now, int leaseSeconds, int limit) {
+    return List.of();
+  }
+
+  default void markOutboxTaskCompleted(String taskId) {}
+
+  default void recordOutboxTaskFailure(
+      String taskId, String errorMessage, Instant now, int maxAttempts) {}
 
   boolean markEventProcessedOnce(UUID eventId);
 

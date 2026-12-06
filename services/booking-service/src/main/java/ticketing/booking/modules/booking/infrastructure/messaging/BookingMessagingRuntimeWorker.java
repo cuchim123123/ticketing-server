@@ -20,12 +20,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
@@ -33,9 +34,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
+import software.amazon.awssdk.services.sqs.model.MessageSystemAttributeName;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeCommand;
@@ -53,30 +56,64 @@ import ticketing.booking.modules.booking.application.commands.sweepcheckinclosee
 import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsCommand;
 import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsHandler;
 import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingInboxDeadLetterJpaEntity;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingKafkaOutboxCursorJpaEntity;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingKafkaOutboxJpaEntity;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingOutboxGroupCursorJpaEntity;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingOutboxJpaEntity;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingSchedulerLeaseJpaEntity;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxDeadLetterRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxGroupBarrierRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxRetryStateRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingKafkaOutboxCursorRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingKafkaOutboxRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxGroupCursorRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingSchedulerLeaseRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.UuidBookingIdGenerator;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
 
 /**
- * Reliable Booking Saga worker: SKIP-LOCKED transactional outbox relay (awaited Kafka/SQS ACKs +
- * backoff + Debezium toggle), non-deleting SQS FIFO consumers with deterministic inbox IDs and
- * authoritative multi-line commercial parsing, plus DB-leased checkout-deadline and cutoff-K
- * sweepers.
+ * Production Booking Saga messaging worker (AUD-01, AUD-02, AUD-03, AUD-04, AUD-05, AUD-06,
+ * AUD-14):
+ *
+ * <ul>
+ *   <li>3-phase per-group cursor outbox relay (Short Tx #1 claim -> Outside-Tx SQS/Kafka send ->
+ *       Short Tx #2 fence-token cursor advancement) preserving strict commit order per group
+ *       without holding DB locks across broker I/O.
+ *   <li>SQS FIFO batch consumer requesting {@code MESSAGE_GROUP_ID}, short-circuiting same-group
+ *       tail messages on failure with visibility reset, and enforcing durable {@code
+ *       inbox_group_barriers} prerequisite quarantine so dependent tail commands never execute
+ *       after a poisoned prerequisite.
+ *   <li>Fail-closed handling on unknown command types (never silently deleting unrecognized
+ *       contracts) and explicit CV-21 {@code BookingTicketsUnavailableAfterClose} support.
+ *   <li>Fenced, deadline-bounded scheduler leases for checkout expiry and cutoff-K sweepers.
+ * </ul>
  */
 public final class BookingMessagingRuntimeWorker {
   private static final Logger LOGGER = LoggerFactory.getLogger(BookingMessagingRuntimeWorker.class);
   private static final long KAFKA_ACK_TIMEOUT_SECONDS = 5L;
   private static final Duration LEASE_DURATION = Duration.ofSeconds(15);
+  private static final Duration OUTBOX_GROUP_LEASE = Duration.ofSeconds(20);
+  private static final Duration KAFKA_RETENTION = Duration.ofDays(7);
+  private static final int MAX_GROUPS_PER_POLL = 16;
+  private static final int MAX_ROWS_PER_GROUP = 25;
+  private static final int MAX_OUTBOX_ATTEMPTS = 20;
+  private static final int MAX_INBOX_TRANSIENT_ATTEMPTS = 15;
   private static final String LEASE_CHECKOUT_EXPIRY = "booking-checkout-expiry";
   private static final String LEASE_CHECKIN_CLOSE_K = "booking-checkin-close-k";
+  private static final String LEASE_KAFKA_PRUNE = "booking-kafka-outbox-prune";
 
   private final boolean enabled;
   private final boolean kafkaRelayEnabled;
   private final String holderId;
   private final SpringDataBookingOutboxRepository outboxRepository;
+  private final SpringDataBookingOutboxGroupCursorRepository sqsCursorRepository;
+  private final SpringDataBookingKafkaOutboxRepository kafkaOutboxRepository;
+  private final SpringDataBookingKafkaOutboxCursorRepository kafkaCursorRepository;
+  private final SpringDataBookingInboxGroupBarrierRepository groupBarrierRepository;
+  private final SpringDataBookingInboxRetryStateRepository retryStateRepository;
+  private final SpringDataBookingInboxDeadLetterRepository deadLetterRepository;
   private final SpringDataBookingSchedulerLeaseRepository leaseRepository;
   private final TransactionRunner transactions;
   private final MaterializeBookingHandler materializeHandler;
@@ -99,7 +136,7 @@ public final class BookingMessagingRuntimeWorker {
   private final ConcurrentHashMap<UUID, CachedCatalogTerms> catalogTermsCache =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, String> queueUrlCache = new ConcurrentHashMap<>();
-  private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(5);
+  private final ScheduledExecutorService executor = new ScheduledThreadPoolExecutor(6);
 
   private record CachedCatalogTerms(
       UUID eventId,
@@ -108,11 +145,40 @@ public final class BookingMessagingRuntimeWorker {
       Instant checkInClosesAt,
       Instant expiresAt) {}
 
+  private record ClaimedSqsGroup(
+      String groupKey,
+      long lastPublishedSeq,
+      long fenceToken,
+      int attemptCount,
+      List<BookingOutboxJpaEntity> rows) {}
+
+  private record ClaimedKafkaGroup(
+      String groupKey,
+      long lastPublishedSeq,
+      long fenceToken,
+      int attemptCount,
+      List<BookingKafkaOutboxJpaEntity> rows) {}
+
+  private enum InboundDisposition {
+    SUCCEEDED,
+    TRANSIENT_FAILURE,
+    PERMANENT_POISON
+  }
+
+  private record InboundOutcome(
+      InboundDisposition disposition, UUID messageId, String commandType, String reason) {}
+
   public BookingMessagingRuntimeWorker(
       boolean enabled,
       boolean kafkaRelayEnabled,
       String holderId,
       SpringDataBookingOutboxRepository outboxRepository,
+      SpringDataBookingOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataBookingKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataBookingKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataBookingInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataBookingInboxRetryStateRepository retryStateRepository,
+      SpringDataBookingInboxDeadLetterRepository deadLetterRepository,
       SpringDataBookingSchedulerLeaseRepository leaseRepository,
       TransactionRunner transactions,
       MaterializeBookingHandler materializeHandler,
@@ -137,6 +203,18 @@ public final class BookingMessagingRuntimeWorker {
             ? "booking-" + UuidBookingIdGenerator.nextUuidV7()
             : holderId.trim();
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
+    this.sqsCursorRepository =
+        Objects.requireNonNull(sqsCursorRepository, "sqsCursorRepository required");
+    this.kafkaOutboxRepository =
+        Objects.requireNonNull(kafkaOutboxRepository, "kafkaOutboxRepository required");
+    this.kafkaCursorRepository =
+        Objects.requireNonNull(kafkaCursorRepository, "kafkaCursorRepository required");
+    this.groupBarrierRepository =
+        Objects.requireNonNull(groupBarrierRepository, "groupBarrierRepository required");
+    this.retryStateRepository =
+        Objects.requireNonNull(retryStateRepository, "retryStateRepository required");
+    this.deadLetterRepository =
+        Objects.requireNonNull(deadLetterRepository, "deadLetterRepository required");
     this.leaseRepository = Objects.requireNonNull(leaseRepository, "leaseRepository required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.materializeHandler =
@@ -184,8 +262,10 @@ public final class BookingMessagingRuntimeWorker {
         this::sweepExpiredCheckoutsSafe, 2_000, 5_000, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(
         this::sweepCheckInCloseSafe, 3_000, 10_000, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(
+        this::pruneKafkaOutboxSafe, 60_000, 300_000, TimeUnit.MILLISECONDS);
     LOGGER.info(
-        "BookingMessagingRuntimeWorker started holder={} (outbox + {} + {} + sweepers)",
+        "BookingMessagingRuntimeWorker started holder={} (3-phase outbox + {} + {} + sweepers)",
         holderId,
         commandsQueueName,
         repliesQueueName);
@@ -214,7 +294,7 @@ public final class BookingMessagingRuntimeWorker {
 
   private void sweepExpiredCheckoutsSafe() {
     try {
-      if (tryAcquireOrRenewLease(LEASE_CHECKOUT_EXPIRY)) {
+      if (tryAcquireOrRenewLease(LEASE_CHECKOUT_EXPIRY).isPresent()) {
         var res = sweepExpiredCheckoutsHandler.handle(new SweepExpiredCheckoutsCommand(200));
         if (res.sweptCount() > 0) {
           LOGGER.info("Swept {} expired unpaid bookings to payment gate closure", res.sweptCount());
@@ -227,7 +307,7 @@ public final class BookingMessagingRuntimeWorker {
 
   private void sweepCheckInCloseSafe() {
     try {
-      if (tryAcquireOrRenewLease(LEASE_CHECKIN_CLOSE_K)) {
+      if (tryAcquireOrRenewLease(LEASE_CHECKIN_CLOSE_K).isPresent()) {
         var res =
             sweepCheckInCloseExceptionsHandler.handle(new SweepCheckInCloseExceptionsCommand(200));
         if (res.refundedCount() > 0) {
@@ -240,84 +320,226 @@ public final class BookingMessagingRuntimeWorker {
     }
   }
 
-  public void relayOutbox() {
-    transactions.execute(
-        () -> {
-          Instant now = clock.instant();
-          List<BookingOutboxJpaEntity> pending =
-              kafkaRelayEnabled
-                  ? outboxRepository.findClaimableBatch(now)
-                  : outboxRepository.findClaimableSqsBatch(now);
-          Set<String> failedSqsGroups = new HashSet<>();
-          for (BookingOutboxJpaEntity row : pending) {
-            boolean isSqs = "SQS".equalsIgnoreCase(row.getDestinationType());
-            if (!isSqs && !kafkaRelayEnabled) {
-              continue;
-            }
-            String sqsGroupKey =
-                isSqs
-                    ? normalizeFifoQueue(row.getTopicOrQueue()) + "|" + row.getPartitionOrGroupKey()
-                    : null;
-            if (sqsGroupKey != null && failedSqsGroups.contains(sqsGroupKey)) {
-              // Preserve strict FIFO ordering within the same (queue, messageGroupId) when an
-              // earlier command failed transiently in this relay batch.
-              continue;
-            }
-            try {
-              Map<String, Object> env = new LinkedHashMap<>();
-              env.put("eventId", row.getId().toString());
-              env.put("commandType", row.getEventType());
-              env.put("eventType", row.getEventType());
-              env.put("aggregateId", row.getAggregateId().toString());
-              env.put(
-                  "operationId",
-                  row.getOperationId() != null
-                      ? row.getOperationId().toString()
-                      : row.getId().toString());
-              env.put("payload", objectMapper.readTree(row.getPayloadJson()));
-              String body = objectMapper.writeValueAsString(env);
-
-              if (isSqs) {
-                String queue = normalizeFifoQueue(row.getTopicOrQueue());
-                sqsClient.sendMessage(
-                    SendMessageRequest.builder()
-                        .queueUrl(queueUrl(queue))
-                        .messageGroupId(row.getPartitionOrGroupKey())
-                        .messageDeduplicationId(row.getId().toString())
-                        .messageBody(body)
-                        .build());
-              } else {
-                kafkaTemplate
-                    .send(eventsTopic, row.getPartitionOrGroupKey(), body)
-                    .get(KAFKA_ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-              }
-              row.markPublished(clock.instant());
-              outboxRepository.save(row);
-            } catch (InterruptedException ex) {
-              Thread.currentThread().interrupt();
-              if (sqsGroupKey != null) {
-                failedSqsGroups.add(sqsGroupKey);
-              }
-              row.recordFailure(clock.instant());
-              outboxRepository.save(row);
-              return null;
-            } catch (JsonProcessingException
-                | ExecutionException
-                | TimeoutException
-                | RuntimeException ex) {
-              LOGGER.warn("Booking outbox relay error id={}: {}", row.getId(), ex.getMessage());
-              if (sqsGroupKey != null) {
-                failedSqsGroups.add(sqsGroupKey);
-              }
-              row.recordFailure(clock.instant());
-              outboxRepository.save(row);
-            }
-          }
-          return null;
-        });
+  private void pruneKafkaOutboxSafe() {
+    try {
+      if (tryAcquireOrRenewLease(LEASE_KAFKA_PRUNE).isPresent()) {
+        Instant cutoff = clock.instant().minus(KAFKA_RETENTION);
+        int deleted =
+            transactions.execute(
+                () ->
+                    kafkaRelayEnabled
+                        ? kafkaOutboxRepository.pruneRelayedBefore(cutoff)
+                        : kafkaOutboxRepository.pruneCdcBefore(cutoff));
+        if (deleted > 0) {
+          LOGGER.info("Pruned {} expired booking kafka_outbox_events rows", deleted);
+        }
+      }
+    } catch (Throwable ex) {
+      LOGGER.warn("Booking kafka_outbox_events retention prune error: {}", ex.getMessage());
+    }
   }
 
-  private void pollQueue(String queueName) {
+  /**
+   * 3-phase multi-replica-safe outbox relay (AUD-01):
+   *
+   * <ol>
+   *   <li>Short Tx #1 claims ready per-group cursors and reads their contiguous pending rows, then
+   *       commits immediately (releasing DB locks before any broker RPC).
+   *   <li>Outside Tx dispatches messages per group in strict {@code group_sequence} order, stopping
+   *       immediately on the first failure in a group.
+   *   <li>Short Tx #2 advances {@code last_published_seq} guarded by {@code fence_token}.
+   * </ol>
+   */
+  public void relayOutbox() {
+    relaySqsGroups();
+    if (kafkaRelayEnabled) {
+      relayKafkaGroups();
+    }
+  }
+
+  private void relaySqsGroups() {
+    Instant claimNow = clock.instant();
+    List<ClaimedSqsGroup> claimed =
+        transactions.execute(
+            () -> {
+              List<BookingOutboxGroupCursorJpaEntity> cursors =
+                  sqsCursorRepository.claimReadyGroups(
+                      holderId, claimNow, claimNow.plus(OUTBOX_GROUP_LEASE), MAX_GROUPS_PER_POLL);
+              List<ClaimedSqsGroup> groups = new ArrayList<>(cursors.size());
+              for (BookingOutboxGroupCursorJpaEntity cursor : cursors) {
+                List<BookingOutboxJpaEntity> rows =
+                    outboxRepository.findContiguousPendingForGroup(
+                        cursor.getGroupKey(),
+                        cursor.getLastPublishedSeq(),
+                        cursor.getLastIssuedSeq(),
+                        MAX_ROWS_PER_GROUP);
+                groups.add(
+                    new ClaimedSqsGroup(
+                        cursor.getGroupKey(),
+                        cursor.getLastPublishedSeq(),
+                        cursor.getFenceToken(),
+                        cursor.getAttemptCount(),
+                        rows));
+              }
+              return groups;
+            });
+
+    for (ClaimedSqsGroup group : claimed) {
+      long expectedSeq = group.lastPublishedSeq() + 1L;
+      long ackedSeq = group.lastPublishedSeq();
+      String failureMessage = null;
+      for (BookingOutboxJpaEntity row : group.rows()) {
+        if (row.getGroupSequence() != expectedSeq) {
+          failureMessage =
+              "Outbox group_sequence gap detected expected="
+                  + expectedSeq
+                  + " actual="
+                  + row.getGroupSequence();
+          break;
+        }
+        try {
+          String body = buildEnvelopeJson(row);
+          String queue = normalizeFifoQueue(row.getTopicOrQueue());
+          sqsClient.sendMessage(
+              SendMessageRequest.builder()
+                  .queueUrl(queueUrl(queue))
+                  .messageGroupId(row.getPartitionOrGroupKey())
+                  .messageDeduplicationId(row.getId().toString())
+                  .messageBody(body)
+                  .build());
+          ackedSeq = row.getGroupSequence();
+          expectedSeq++;
+        } catch (JsonProcessingException | RuntimeException ex) {
+          LOGGER.warn(
+              "Booking SQS outbox relay error group={} id={} seq={}: {}",
+              group.groupKey(),
+              row.getId(),
+              row.getGroupSequence(),
+              ex.getMessage());
+          failureMessage = ex.getMessage();
+          break;
+        }
+      }
+      final long finalAcked = ackedSeq;
+      final String finalError = failureMessage;
+      Instant finishNow = clock.instant();
+      transactions.execute(
+          () -> {
+            if (finalAcked > group.lastPublishedSeq()) {
+              outboxRepository.markPublishedUpTo(group.groupKey(), finalAcked, finishNow);
+            }
+            if (finalError == null) {
+              sqsCursorRepository.completeGroupBatch(
+                  group.groupKey(), group.fenceToken(), finalAcked, finishNow);
+            } else {
+              long backoffSec = Math.min(60L, 1L << Math.min(6, group.attemptCount() + 1));
+              sqsCursorRepository.recordGroupFailure(
+                  group.groupKey(),
+                  group.fenceToken(),
+                  finalAcked,
+                  finishNow.plusSeconds(backoffSec),
+                  finalError,
+                  MAX_OUTBOX_ATTEMPTS);
+            }
+            return null;
+          });
+    }
+  }
+
+  private void relayKafkaGroups() {
+    Instant claimNow = clock.instant();
+    List<ClaimedKafkaGroup> claimed =
+        transactions.execute(
+            () -> {
+              List<BookingKafkaOutboxCursorJpaEntity> cursors =
+                  kafkaCursorRepository.claimReadyGroups(
+                      holderId, claimNow, claimNow.plus(OUTBOX_GROUP_LEASE), MAX_GROUPS_PER_POLL);
+              List<ClaimedKafkaGroup> groups = new ArrayList<>(cursors.size());
+              for (BookingKafkaOutboxCursorJpaEntity cursor : cursors) {
+                List<BookingKafkaOutboxJpaEntity> rows =
+                    kafkaOutboxRepository.findContiguousRange(
+                        cursor.getGroupKey(),
+                        cursor.getLastPublishedSeq(),
+                        cursor.getLastIssuedSeq(),
+                        MAX_ROWS_PER_GROUP);
+                groups.add(
+                    new ClaimedKafkaGroup(
+                        cursor.getGroupKey(),
+                        cursor.getLastPublishedSeq(),
+                        cursor.getFenceToken(),
+                        cursor.getAttemptCount(),
+                        rows));
+              }
+              return groups;
+            });
+
+    for (ClaimedKafkaGroup group : claimed) {
+      long expectedSeq = group.lastPublishedSeq() + 1L;
+      long ackedSeq = group.lastPublishedSeq();
+      String failureMessage = null;
+      for (BookingKafkaOutboxJpaEntity row : group.rows()) {
+        if (row.getGroupSequence() != expectedSeq) {
+          failureMessage =
+              "Kafka outbox group_sequence gap expected="
+                  + expectedSeq
+                  + " actual="
+                  + row.getGroupSequence();
+          break;
+        }
+        try {
+          String body = buildKafkaEnvelopeJson(row);
+          String targetTopic =
+              (row.getTopic() == null || row.getTopic().isBlank()) ? eventsTopic : row.getTopic();
+          kafkaTemplate
+              .send(targetTopic, row.getPartitionKey(), body)
+              .get(KAFKA_ACK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+          ackedSeq = row.getGroupSequence();
+          expectedSeq++;
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          failureMessage = "Interrupted sending Kafka outbox";
+          break;
+        } catch (JsonProcessingException
+            | ExecutionException
+            | TimeoutException
+            | RuntimeException ex) {
+          LOGGER.warn(
+              "Booking Kafka outbox relay error group={} id={} seq={}: {}",
+              group.groupKey(),
+              row.getId(),
+              row.getGroupSequence(),
+              ex.getMessage());
+          failureMessage = ex.getMessage();
+          break;
+        }
+      }
+      final long finalAcked = ackedSeq;
+      final String finalError = failureMessage;
+      Instant finishNow = clock.instant();
+      transactions.execute(
+          () -> {
+            if (finalAcked > group.lastPublishedSeq()) {
+              kafkaOutboxRepository.markPublishedUpTo(group.groupKey(), finalAcked, finishNow);
+            }
+            if (finalError == null) {
+              kafkaCursorRepository.completeGroupBatch(
+                  group.groupKey(), group.fenceToken(), finalAcked, finishNow);
+            } else {
+              long backoffSec = Math.min(60L, 1L << Math.min(6, group.attemptCount() + 1));
+              kafkaCursorRepository.recordGroupFailure(
+                  group.groupKey(),
+                  group.fenceToken(),
+                  finalAcked,
+                  finishNow.plusSeconds(backoffSec),
+                  finalError,
+                  MAX_OUTBOX_ATTEMPTS);
+            }
+            return null;
+          });
+    }
+  }
+
+  public void pollQueue(String queueName) {
     try {
       String qUrl = queueUrl(queueName);
       List<Message> messages =
@@ -325,17 +547,55 @@ public final class BookingMessagingRuntimeWorker {
               .receiveMessage(
                   ReceiveMessageRequest.builder()
                       .queueUrl(qUrl)
+                      .messageSystemAttributeNames(
+                          MessageSystemAttributeName.MESSAGE_GROUP_ID,
+                          MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT)
                       .maxNumberOfMessages(10)
                       .waitTimeSeconds(1)
                       .build())
               .messages();
+      Set<String> failedGroups = new HashSet<>();
       for (Message msg : messages) {
-        if (handleInbound(msg.messageId(), msg.body())) {
-          sqsClient.deleteMessage(
-              DeleteMessageRequest.builder()
-                  .queueUrl(qUrl)
-                  .receiptHandle(msg.receiptHandle())
-                  .build());
+        String groupId = resolveGroupId(msg);
+        if (failedGroups.contains(groupId)) {
+          resetMessageVisibilitySafe(qUrl, msg.receiptHandle(), 0);
+          continue;
+        }
+        if (isGroupQuarantined(groupId)) {
+          stageDependentDeadLetter(queueName, groupId, msg);
+          deleteMessage(qUrl, msg.receiptHandle());
+          continue;
+        }
+
+        InboundOutcome outcome = handleInbound(msg.messageId(), msg.body());
+        if (outcome.disposition() == InboundDisposition.SUCCEEDED) {
+          deleteMessage(qUrl, msg.receiptHandle());
+        } else if (outcome.disposition() == InboundDisposition.PERMANENT_POISON) {
+          quarantineGroupAndDeadLetter(
+              queueName,
+              groupId,
+              outcome.messageId(),
+              outcome.commandType(),
+              msg.body(),
+              outcome.reason());
+          deleteMessage(qUrl, msg.receiptHandle());
+        } else {
+          int attempts =
+              recordTransientRetryAttempt(outcome.messageId(), groupId, outcome.reason());
+          if (attempts >= MAX_INBOX_TRANSIENT_ATTEMPTS) {
+            quarantineGroupAndDeadLetter(
+                queueName,
+                groupId,
+                outcome.messageId(),
+                outcome.commandType(),
+                msg.body(),
+                "EXCEEDED_MAX_ATTEMPTS(" + attempts + "): " + outcome.reason());
+            deleteMessage(qUrl, msg.receiptHandle());
+          } else {
+            failedGroups.add(groupId);
+            int backoffSeconds = (int) Math.min(60L, 1L << Math.min(6, attempts));
+            resetMessageVisibilitySafe(qUrl, msg.receiptHandle(), backoffSeconds);
+          }
         }
       }
     } catch (SdkException ex) {
@@ -343,15 +603,20 @@ public final class BookingMessagingRuntimeWorker {
     }
   }
 
-  private boolean handleInbound(String sqsMessageId, String body) {
+  private InboundOutcome handleInbound(String sqsMessageId, String body) {
+    UUID msgId =
+        UUID.nameUUIDFromBytes(
+            ((sqsMessageId != null && !sqsMessageId.isBlank()) ? sqsMessageId : body)
+                .getBytes(StandardCharsets.UTF_8));
+    String type = "UNKNOWN";
     try {
       JsonNode root = objectMapper.readTree(body);
-      String type =
+      type =
           root.path("commandType")
               .asText(root.path("eventType").asText(root.path("replyType").asText("")));
       JsonNode payload =
           root.has("payload") && root.get("payload").isObject() ? root.get("payload") : root;
-      UUID msgId =
+      msgId =
           parseUuidOrDerived(
               root.path("eventId").asText(root.path("messageId").asText("")),
               (sqsMessageId != null && !sqsMessageId.isBlank()) ? sqsMessageId : body);
@@ -363,7 +628,7 @@ public final class BookingMessagingRuntimeWorker {
       switch (type) {
         case "MaterializeBooking", "ReservationHeld" -> {
           materializeHandler.handle(parseMaterializeCommand(msgId, opId, payload));
-          return true;
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
         }
         case "PaymentOutcomeReported" -> {
           UUID bookingId = UUID.fromString(payload.path("bookingId").asText());
@@ -377,49 +642,243 @@ public final class BookingMessagingRuntimeWorker {
           paymentOutcomeHandler.handle(
               new ApplyPaymentOutcomeCommand(
                   bookingId, msgId, opId, outcomeType, releaseAuthId, detail));
-          return true;
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
         }
-        case "BookingTicketsAvailable", "BookingEntitlementBlocked", "EntitlementResult" -> {
+        case "BookingTicketsAvailable",
+            "BookingEntitlementBlocked",
+            "BookingTicketsUnavailableAfterClose",
+            "EntitlementResult" -> {
           UUID bookingId = UUID.fromString(payload.path("bookingId").asText());
-          String resultType =
-              payload
-                  .path("resultType")
-                  .asText("BookingTicketsAvailable".equals(type) ? "AVAILABLE" : "BLOCKED");
+          String defaultResultType =
+              switch (type) {
+                case "BookingTicketsAvailable" -> "AVAILABLE";
+                case "BookingTicketsUnavailableAfterClose" -> "UNAVAILABLE_AFTER_CLOSE";
+                default -> "BLOCKED";
+              };
+          String resultType = payload.path("resultType").asText(defaultResultType);
+          if (resultType.isBlank()) {
+            resultType = defaultResultType;
+          }
           Instant verifiedAt =
               payload.hasNonNull("availableVerifiedAt")
+                      && !payload.get("availableVerifiedAt").asText().isBlank()
                   ? Instant.parse(payload.get("availableVerifiedAt").asText())
                   : null;
           String reason = payload.path("reason").asText("");
           entitlementResultHandler.handle(
               new HandleEntitlementResultCommand(
                   bookingId, msgId, opId, resultType, verifiedAt, reason));
-          return true;
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
         }
         case "RefundSettled" -> {
           UUID bookingId = UUID.fromString(payload.path("bookingId").asText());
           String ref = payload.path("providerRefundReference").asText("refund-confirmed");
           refundSettledHandler.handle(new HandleRefundSettledCommand(bookingId, msgId, opId, ref));
-          return true;
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
         }
         case "StartOrganizerCancellationRefunds", "HandleOrganizerCancellation" -> {
           UUID perfId = UUID.fromString(payload.path("performanceId").asText());
           String reason = payload.path("reason").asText("ORGANIZER_CANCELLED_PERFORMANCE");
           organizerCancellationHandler.handle(
               new HandleOrganizerCancellationCommand(perfId, msgId, opId, reason));
-          return true;
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
         }
         default -> {
-          LOGGER.debug("Ignoring unrecognized booking message type={}", type);
-          return true;
+          String reason = "Unrecognized booking command/event type: " + type;
+          LOGGER.error("{} (failing closed -> quarantining group)", reason);
+          return new InboundOutcome(InboundDisposition.PERMANENT_POISON, msgId, type, reason);
         }
       }
     } catch (JsonProcessingException | IllegalArgumentException ex) {
-      LOGGER.warn("Malformed booking inbound message left for DLQ redrive: {}", ex.getMessage());
-      return false;
+      LOGGER.error("Malformed booking inbound message type={}: {}", type, ex.getMessage());
+      return new InboundOutcome(
+          InboundDisposition.PERMANENT_POISON,
+          msgId,
+          type,
+          "Malformed payload: " + ex.getMessage());
     } catch (RuntimeException ex) {
-      LOGGER.warn("Transient booking inbound error (will retry): {}", ex.getMessage());
-      return false;
+      LOGGER.warn(
+          "Transient booking inbound error type={} (will retry): {}", type, ex.getMessage());
+      return new InboundOutcome(
+          InboundDisposition.TRANSIENT_FAILURE, msgId, type, String.valueOf(ex.getMessage()));
     }
+  }
+
+  private boolean isGroupQuarantined(String groupId) {
+    Boolean quarantined =
+        transactions.execute(() -> groupBarrierRepository.isGroupQuarantined(groupId));
+    return Boolean.TRUE.equals(quarantined);
+  }
+
+  private int recordTransientRetryAttempt(UUID messageId, String groupId, String reason) {
+    Integer count =
+        transactions.execute(
+            () ->
+                retryStateRepository.incrementAttempt(
+                    messageId, groupId, reason == null ? "" : reason, clock.instant()));
+    return count == null ? 1 : count;
+  }
+
+  private void quarantineGroupAndDeadLetter(
+      String queueName,
+      String groupId,
+      UUID messageId,
+      String commandType,
+      String payloadJson,
+      String reason) {
+    Instant now = clock.instant();
+    UUID deadLetterId = UuidBookingIdGenerator.nextUuidV7();
+    transactions.execute(
+        () -> {
+          groupBarrierRepository.quarantineGroup(groupId, messageId, commandType, reason, now);
+          deadLetterRepository.saveAndFlush(
+              new BookingInboxDeadLetterJpaEntity(
+                  deadLetterId, messageId, groupId, commandType, payloadJson, reason, now));
+          return null;
+        });
+    forwardToDlqBestEffort(queueName, groupId, messageId, payloadJson);
+  }
+
+  private void stageDependentDeadLetter(String queueName, String groupId, Message msg) {
+    Instant now = clock.instant();
+    String commandType = "DEPENDENT_ON_QUARANTINED_GROUP";
+    UUID msgId =
+        UUID.nameUUIDFromBytes(
+            (msg.messageId() != null ? msg.messageId() : msg.body())
+                .getBytes(StandardCharsets.UTF_8));
+    try {
+      JsonNode root = objectMapper.readTree(msg.body());
+      commandType =
+          root.path("commandType")
+              .asText(root.path("eventType").asText("DEPENDENT_ON_QUARANTINED_GROUP"));
+      msgId =
+          parseUuidOrDerived(
+              root.path("eventId").asText(root.path("messageId").asText("")),
+              msg.messageId() != null ? msg.messageId() : msg.body());
+    } catch (JsonProcessingException ignored) {
+      LOGGER.debug(
+          "Could not parse dependent dead-letter payload for group={}: {}",
+          groupId,
+          ignored.getMessage());
+    }
+    final UUID finalMsgId = msgId;
+    final String finalCommandType = commandType;
+    UUID deadLetterId = UuidBookingIdGenerator.nextUuidV7();
+    transactions.execute(
+        () -> {
+          deadLetterRepository.saveAndFlush(
+              new BookingInboxDeadLetterJpaEntity(
+                  deadLetterId,
+                  finalMsgId,
+                  groupId,
+                  finalCommandType,
+                  msg.body(),
+                  "PREREQUISITE_GROUP_QUARANTINED",
+                  now));
+          return null;
+        });
+    forwardToDlqBestEffort(queueName, groupId, finalMsgId, msg.body());
+  }
+
+  private void forwardToDlqBestEffort(
+      String mainQueueName, String groupId, UUID messageId, String body) {
+    if (mainQueueName == null || !mainQueueName.endsWith(".fifo")) {
+      return;
+    }
+    String dlqName = mainQueueName.substring(0, mainQueueName.length() - 5) + "-dlq.fifo";
+    try {
+      sqsClient.sendMessage(
+          SendMessageRequest.builder()
+              .queueUrl(queueUrl(dlqName))
+              .messageGroupId(groupId)
+              .messageDeduplicationId("dlq-" + messageId)
+              .messageBody(body)
+              .build());
+    } catch (RuntimeException ex) {
+      LOGGER.warn(
+          "Could not forward dead-letter copy to {} group={} msg={}: {}",
+          dlqName,
+          groupId,
+          messageId,
+          ex.getMessage());
+    }
+  }
+
+  private void deleteMessage(String qUrl, String receiptHandle) {
+    sqsClient.deleteMessage(
+        DeleteMessageRequest.builder().queueUrl(qUrl).receiptHandle(receiptHandle).build());
+  }
+
+  private void resetMessageVisibilitySafe(String qUrl, String receiptHandle, int seconds) {
+    try {
+      sqsClient.changeMessageVisibility(
+          ChangeMessageVisibilityRequest.builder()
+              .queueUrl(qUrl)
+              .receiptHandle(receiptHandle)
+              .visibilityTimeout(seconds)
+              .build());
+    } catch (RuntimeException ex) {
+      LOGGER.debug("Visibility reset skipped: {}", ex.getMessage());
+    }
+  }
+
+  private static String resolveGroupId(Message msg) {
+    if (msg.attributes() != null) {
+      String attr = msg.attributes().get(MessageSystemAttributeName.MESSAGE_GROUP_ID);
+      if (attr != null && !attr.isBlank()) {
+        return attr;
+      }
+    }
+    if (msg.attributesAsStrings() != null) {
+      String attr = msg.attributesAsStrings().get("MessageGroupId");
+      if (attr != null && !attr.isBlank()) {
+        return attr;
+      }
+    }
+    return "default-group";
+  }
+
+  private String buildEnvelopeJson(BookingOutboxJpaEntity row) throws JsonProcessingException {
+    Map<String, Object> env = new LinkedHashMap<>();
+    env.put("eventId", row.getId().toString());
+    env.put("messageId", row.getId().toString());
+    env.put("commandType", row.getEventType());
+    env.put("eventType", row.getEventType());
+    env.put("aggregateId", row.getAggregateId().toString());
+    env.put("aggregateVersion", row.getAggregateVersion());
+    env.put("sequence", row.getGroupSequence());
+    env.put("producer", "booking-service");
+    env.put("occurredAt", row.getOccurredAt().toString());
+    env.put(
+        "operationId",
+        row.getOperationId() != null ? row.getOperationId().toString() : row.getId().toString());
+    env.put(
+        "correlationId",
+        row.getCorrelationId() != null
+            ? row.getCorrelationId().toString()
+            : (row.getOperationId() != null
+                ? row.getOperationId().toString()
+                : row.getId().toString()));
+    env.put("payload", objectMapper.readTree(row.getPayloadJson()));
+    return objectMapper.writeValueAsString(env);
+  }
+
+  private String buildKafkaEnvelopeJson(BookingKafkaOutboxJpaEntity row)
+      throws JsonProcessingException {
+    Map<String, Object> env = new LinkedHashMap<>();
+    env.put("eventId", row.getId().toString());
+    env.put("messageId", row.getId().toString());
+    env.put("eventType", row.getEventType());
+    env.put("aggregateId", row.getAggregateId().toString());
+    env.put("aggregateVersion", row.getAggregateVersion());
+    env.put("sequence", row.getGroupSequence());
+    env.put("producer", "booking-service");
+    env.put("occurredAt", row.getOccurredAt().toString());
+    env.put(
+        "operationId",
+        row.getOperationId() != null ? row.getOperationId().toString() : row.getId().toString());
+    env.put("payload", objectMapper.readTree(row.getPayloadJson()));
+    return objectMapper.writeValueAsString(env);
   }
 
   private MaterializeBookingCommand parseMaterializeCommand(
@@ -580,25 +1039,27 @@ public final class BookingMessagingRuntimeWorker {
     }
   }
 
-  private boolean tryAcquireOrRenewLease(String leaseKey) {
+  private OptionalLong tryAcquireOrRenewLease(String leaseKey) {
     return transactions.execute(
         () -> {
           Instant now = clock.instant();
           Instant until = now.plus(LEASE_DURATION);
           var existing = leaseRepository.findByLeaseKeyForUpdate(leaseKey);
           if (existing.isEmpty()) {
-            leaseRepository.saveAndFlush(
-                new BookingSchedulerLeaseJpaEntity(leaseKey, holderId, until));
-            return true;
+            BookingSchedulerLeaseJpaEntity created =
+                new BookingSchedulerLeaseJpaEntity(leaseKey, holderId, until, 1L);
+            leaseRepository.saveAndFlush(created);
+            return OptionalLong.of(created.getFenceEpoch());
           }
           BookingSchedulerLeaseJpaEntity lease = existing.get();
           if (holderId.equals(lease.getHolderId()) || !lease.getLeaseUntil().isAfter(now)) {
             lease.setHolderId(holderId);
             lease.setLeaseUntil(until);
+            long epoch = lease.advanceFenceEpoch();
             leaseRepository.saveAndFlush(lease);
-            return true;
+            return OptionalLong.of(epoch);
           }
-          return false;
+          return OptionalLong.empty();
         });
   }
 

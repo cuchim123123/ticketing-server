@@ -17,15 +17,26 @@ public interface SpringDataEventRepository extends JpaRepository<EventJpaEntity,
 
   List<EventJpaEntity> findAllByOrderByCreatedAtDesc();
 
+  @Query(
+      value =
+          "INSERT INTO kafka_outbox_cursors "
+              + "(group_key, last_issued_seq, last_published_seq, next_attempt_at, attempt_count, quarantined, fence_token) "
+              + "VALUES (:groupKey, 1, 0, :now, 0, FALSE, 0) "
+              + "ON CONFLICT (group_key) DO UPDATE "
+              + "SET last_issued_seq = kafka_outbox_cursors.last_issued_seq + 1, "
+              + "    next_attempt_at = LEAST(kafka_outbox_cursors.next_attempt_at, EXCLUDED.next_attempt_at) "
+              + "RETURNING last_issued_seq",
+      nativeQuery = true)
+  long allocateKafkaOutboxSequence(@Param("groupKey") String groupKey, @Param("now") Instant now);
+
   @Modifying
   @Query(
       value =
-          "INSERT INTO outbox_events (id, aggregate_type, aggregate_id, aggregate_version, "
-              + "event_type, schema_version, destination_type, topic_or_queue, "
-              + "partition_or_group_key, payload_json, occurred_at, status, attempt_count, "
-              + "next_attempt_at) "
-              + "VALUES (:id, 'Event', :aggregateId, :aggregateVersion, :eventType, 1, 'KAFKA', "
-              + "'catalog.events', :partitionKey, :payloadJson, :occurredAt, 'PENDING', 0, "
+          "INSERT INTO kafka_outbox_events (id, aggregate_type, aggregate_id, aggregate_version, "
+              + "event_type, schema_version, topic, partition_key, group_sequence, payload_json, "
+              + "occurred_at) "
+              + "VALUES (:id, 'Event', :aggregateId, :aggregateVersion, :eventType, 1, "
+              + "'ticketing.catalog.events.v1', :partitionKey, :groupSequence, :payloadJson, "
               + ":occurredAt)",
       nativeQuery = true)
   void insertEventOutbox(
@@ -34,6 +45,7 @@ public interface SpringDataEventRepository extends JpaRepository<EventJpaEntity,
       @Param("aggregateVersion") long aggregateVersion,
       @Param("eventType") String eventType,
       @Param("partitionKey") String partitionKey,
+      @Param("groupSequence") long groupSequence,
       @Param("payloadJson") String payloadJson,
       @Param("occurredAt") Instant occurredAt);
 }

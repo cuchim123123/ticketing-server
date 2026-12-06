@@ -253,7 +253,7 @@ final class IdentityFlowIT {
     assertNotNull(eligibilityVersion);
     assertTrue(eligibilityVersion >= 3L);
     Integer outboxCount =
-        jdbcTemplate.queryForObject("SELECT COUNT(*) FROM outbox_events", Integer.class);
+        jdbcTemplate.queryForObject("SELECT COUNT(*) FROM kafka_outbox_events", Integer.class);
     assertNotNull(outboxCount);
     assertTrue(outboxCount >= 2);
 

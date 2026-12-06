@@ -16,6 +16,7 @@ final class LanePublisherState {
   final AtomicLong knownEpoch = new AtomicLong(0L);
   final AtomicLong knownAckedSeq = new AtomicLong(-1L);
   final AtomicLong highestTargetSeq = new AtomicLong(0L);
+  final AtomicLong oldestPendingSinceEpochMillis = new AtomicLong(0L);
   final AtomicLong observedJournalEpoch = new AtomicLong(0L);
   final AtomicLong observedJournalAppliedSeq = new AtomicLong(0L);
   volatile MutationBatch inflightBatch;
@@ -43,6 +44,24 @@ final class LanePublisherState {
   long estimatedPendingOutbox() {
     long acked = knownAckedSeq.get();
     return acked < 0L ? -1L : Math.max(0L, highestTargetSeq.get() - acked);
+  }
+
+  void recordPendingObserved(long nowEpochMillis) {
+    oldestPendingSinceEpochMillis.compareAndSet(0L, nowEpochMillis);
+  }
+
+  void clearPendingIfCaughtUp() {
+    if (estimatedPendingOutbox() <= 0L) {
+      oldestPendingSinceEpochMillis.set(0L);
+    }
+  }
+
+  double oldestPendingAgeSeconds(long nowEpochMillis) {
+    if (estimatedPendingOutbox() <= 0L) {
+      return 0.0;
+    }
+    long since = oldestPendingSinceEpochMillis.get();
+    return since <= 0L ? 0.0 : Math.max(0.0, (nowEpochMillis - since) / 1000.0);
   }
 
   void completeCoveredWaiters(long epoch, long ackedSeq) {

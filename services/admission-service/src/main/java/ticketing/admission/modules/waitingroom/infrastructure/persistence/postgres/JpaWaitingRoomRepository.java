@@ -33,17 +33,49 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
   private final SpringDataQueueEntryRepository entryRepository;
   private final SpringDataAdmissionGrantRepository grantRepository;
   private final SpringDataGrantBindingRepository bindingRepository;
+  private final SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository;
+  private final SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository;
 
   public JpaWaitingRoomRepository(
       SpringDataWaitingRoomRepository roomRepository,
       SpringDataQueueEntryRepository entryRepository,
       SpringDataAdmissionGrantRepository grantRepository,
-      SpringDataGrantBindingRepository bindingRepository) {
+      SpringDataGrantBindingRepository bindingRepository,
+      SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository) {
     this.roomRepository = Objects.requireNonNull(roomRepository, "roomRepository required");
     this.entryRepository = Objects.requireNonNull(entryRepository, "entryRepository required");
     this.grantRepository = Objects.requireNonNull(grantRepository, "grantRepository required");
     this.bindingRepository =
         Objects.requireNonNull(bindingRepository, "bindingRepository required");
+    this.kafkaOutboxRepository =
+        Objects.requireNonNull(kafkaOutboxRepository, "kafkaOutboxRepository required");
+    this.kafkaCursorRepository =
+        Objects.requireNonNull(kafkaCursorRepository, "kafkaCursorRepository required");
+  }
+
+  @Override
+  public void enqueueKafkaEvent(
+      UUID aggregateId, long aggregateVersion, String eventType, String payloadJson, Instant now) {
+    String partitionKey = aggregateId.toString();
+    long seq = kafkaCursorRepository.allocateNextSequence(partitionKey, now);
+    UUID outboxId =
+        ticketing.admission.modules.waitingroom.infrastructure.crypto.UuidAdmissionIdGenerator
+            .nextUuidV7();
+    kafkaOutboxRepository.saveAndFlush(
+        new AdmissionKafkaOutboxJpaEntity(
+            outboxId,
+            "WaitingRoom",
+            aggregateId,
+            aggregateVersion,
+            eventType,
+            "ticketing.admission.events.v1",
+            partitionKey,
+            seq,
+            outboxId,
+            outboxId,
+            payloadJson,
+            now));
   }
 
   @Override

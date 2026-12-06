@@ -74,7 +74,9 @@ public final class CloseCampaignHandler {
                     + saved.id().value()
                     + "\",\"eventId\":\""
                     + saved.eventId()
-                    + "\",\"visibility\":\""
+                    + "\",\"name\":\""
+                    + escapeJson(saved.name())
+                    + "\",\"status\":\"CLOSED\",\"visibility\":\""
                     + saved.eligibilityPolicy().visibility().name()
                     + "\",\"revision\":"
                     + saved.revision()

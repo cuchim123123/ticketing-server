@@ -23,13 +23,7 @@ import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.Lane
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.crypto.MutationChainVerifier;
 
-/**
- * Ownership-aware, bounded group-commit ordered outbox publisher (ADR-01).
- *
- * <p>Coalesces concurrent mutations on a lane into immutable SQS FIFO batches without blocking
- * independent lanes or holding a request-wide lock across Lua execution; advances {@code ackedSeq}
- * strictly over positively acknowledged contiguous prefixes after fresh ownership verification.
- */
+/** Ownership-aware, bounded group-commit ordered outbox publisher (ADR-01). */
 public final class OrderedLaneMutationPublisher implements DurableMutationPublisherPort {
   public static final int DEFAULT_MAX_BATCH_SIZE = 24;
   public static final int DEFAULT_MAX_BATCH_BYTES = 180_000;
@@ -155,22 +149,21 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
   }
 
   public long maxObservedJournalLag() {
-    long maxLag = 0L;
-    for (LanePublisherState s : laneStates.values()) {
-      maxLag = Math.max(maxLag, s.journalLag());
-    }
-    return maxLag;
+    return laneStates.values().stream().mapToLong(LanePublisherState::journalLag).max().orElse(0L);
   }
 
   public long totalEstimatedPendingOutbox() {
-    long sum = 0L;
-    for (LanePublisherState s : laneStates.values()) {
-      long p = s.estimatedPendingOutbox();
-      if (p > 0L) {
-        sum += p;
-      }
-    }
-    return sum;
+    return laneStates.values().stream()
+        .mapToLong(s -> Math.max(0L, s.estimatedPendingOutbox()))
+        .sum();
+  }
+
+  public double oldestPendingAgeSeconds() {
+    long nowMs = clock.instant().toEpochMilli();
+    return laneStates.values().stream()
+        .mapToDouble(s -> s.oldestPendingAgeSeconds(nowMs))
+        .max()
+        .orElse(0.0);
   }
 
   @Override
@@ -184,6 +177,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
       return DurablePublishOutcome.acked(epoch, state.knownAckedSeq.get());
     }
     state.highestTargetSeq.accumulateAndGet(targetSequence, Math::max);
+    state.recordPendingObserved(now.toEpochMilli());
 
     CompletableFuture<DurablePublishOutcome> future = new CompletableFuture<>();
     LanePublisherState.PendingWaiter waiter =
@@ -399,6 +393,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     state.inflightBatch = null;
     state.knownEpoch.set(epoch);
     state.knownAckedSeq.set(batch.toSeq());
+    state.clearPendingIfCaughtUp();
     metrics.recordSuccess(batch.records().size(), sendNanos, verifyNanos, ackNanos);
     return batch.records().size();
   }

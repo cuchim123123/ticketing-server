@@ -114,7 +114,21 @@ public final class FreezeCohortHandler {
           Instant freezeTime = clock.instant();
           room.syncNextRankAtLeast(highestRank, freezeTime);
           room.markCohortFrozen(freezeTime);
-          repository.saveRoom(room);
+          WaitingRoom saved = repository.saveRoom(room);
+          repository.enqueueKafkaEvent(
+              saved.campaignId(),
+              saved.version(),
+              "WaitingRoomCohortFrozen",
+              "{\"eventType\":\"WaitingRoomCohortFrozen\",\"campaignId\":\""
+                  + saved.campaignId()
+                  + "\",\"rankedPrequeueCount\":"
+                  + ordered.size()
+                  + ",\"sourceVersion\":"
+                  + (saved.version() + 1L)
+                  + ",\"occurredAt\":\""
+                  + freezeTime
+                  + "\"}",
+              freezeTime);
         });
     return new FreezeCohortResult(command.campaignId(), seedState.seedHex(), ordered.size(), true);
   }

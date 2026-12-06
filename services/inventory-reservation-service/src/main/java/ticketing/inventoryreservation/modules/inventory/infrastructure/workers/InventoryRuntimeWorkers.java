@@ -102,9 +102,12 @@ public final class InventoryRuntimeWorkers {
     this.outboxRelayWorker =
         new InventoryOutboxRelayWorker(
             journalStore,
+            laneEngine,
+            ownership,
             kafkaTemplate,
             sqsSupport,
             objectMapper,
+            clock,
             bookingCommandsQueueName,
             eventsTopic);
     this.commandDispatcherWorker =

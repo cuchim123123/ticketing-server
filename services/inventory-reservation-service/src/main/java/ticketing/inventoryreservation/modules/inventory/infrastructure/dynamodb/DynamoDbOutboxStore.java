@@ -2,6 +2,7 @@ package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -15,8 +16,11 @@ import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
 
 /**
@@ -130,8 +134,82 @@ public final class DynamoDbOutboxStore {
     }
   }
 
+  public boolean tryClaimItem(
+      OutboxEventRecord record, String ownerInstanceId, Instant now, int leaseSeconds) {
+    long nowMs = now.toEpochMilli();
+    long untilMs = now.plusSeconds(Math.max(5, leaseSeconds)).toEpochMilli();
+    try {
+      dynamoDb.updateItem(
+          UpdateItemRequest.builder()
+              .tableName(TBL_OUTBOX)
+              .key(Map.of("outbox_id", s(record.eventId().toString())))
+              .updateExpression("SET lease_owner = :owner, lease_until_ms = :until")
+              .conditionExpression(
+                  "published_flag = :no AND (attribute_not_exists(lease_until_ms)"
+                      + " OR lease_until_ms < :nowMs OR lease_owner = :owner)")
+              .expressionAttributeValues(
+                  Map.of(
+                      ":owner", s(ownerInstanceId),
+                      ":until", n(untilMs),
+                      ":no", s("NO"),
+                      ":nowMs", n(nowMs)))
+              .build());
+      return true;
+    } catch (ConditionalCheckFailedException ex) {
+      return false;
+    }
+  }
+
+  public int recordFailure(
+      OutboxEventRecord record, String errorMessage, Instant now, int maxAttempts) {
+    String err = errorMessage == null ? "outbox relay error" : errorMessage;
+    if (err.length() > 512) {
+      err = err.substring(0, 512);
+    }
+    UpdateItemResponse resp =
+        dynamoDb.updateItem(
+            UpdateItemRequest.builder()
+                .tableName(TBL_OUTBOX)
+                .key(Map.of("outbox_id", s(record.eventId().toString())))
+                .updateExpression(
+                    "SET attempt_count = if_not_exists(attempt_count, :zero) + :one,"
+                        + " last_error = :err, last_failed_at = :ts, lease_until_ms = :zero")
+                .expressionAttributeValues(
+                    Map.of(
+                        ":zero", n(0L),
+                        ":one", n(1L),
+                        ":err", s(err),
+                        ":ts", s(now.toString())))
+                .returnValues(ReturnValue.UPDATED_NEW)
+                .build());
+    int attempts = 1;
+    if (resp.hasAttributes() && resp.attributes().containsKey("attempt_count")) {
+      attempts = Integer.parseInt(resp.attributes().get("attempt_count").n());
+    }
+    if (attempts >= Math.max(1, maxAttempts)) {
+      try {
+        dynamoDb.updateItem(
+            UpdateItemRequest.builder()
+                .tableName(TBL_OUTBOX)
+                .key(Map.of("outbox_id", s(record.eventId().toString())))
+                .updateExpression("SET published_flag = :poison, poisoned_at = :ts")
+                .conditionExpression("published_flag = :no")
+                .expressionAttributeValues(
+                    Map.of(":poison", s("POISON"), ":no", s("NO"), ":ts", s(now.toString())))
+                .build());
+      } catch (ConditionalCheckFailedException ex) {
+        return attempts;
+      }
+    }
+    return attempts;
+  }
+
   private static AttributeValue s(String val) {
     return AttributeValue.builder().s(val).build();
+  }
+
+  private static AttributeValue n(long val) {
+    return AttributeValue.builder().n(Long.toString(val)).build();
   }
 
   private String toJson(Object value) {

@@ -94,8 +94,8 @@ public final class SweepCheckInCloseExceptionsHandler {
                     "BlockBookingEntitlement",
                     "SQS",
                     "ticketing.commands.fifo",
-                    "performance:" + saved.performanceId(),
-                    opId,
+                    "booking:" + saved.id(),
+                    idGenerator.nextId(),
                     opId,
                     blockPayload,
                     now);
@@ -107,6 +107,8 @@ public final class SweepCheckInCloseExceptionsHandler {
                         + "\",\"performanceId\":\""
                         + saved.performanceId()
                         + "\",\"amountMinor\":"
+                        + saved.totalAmountMinor()
+                        + ",\"amountMinorUnits\":"
                         + saved.totalAmountMinor()
                         + ",\"currency\":\""
                         + saved.currency()
@@ -120,7 +122,7 @@ public final class SweepCheckInCloseExceptionsHandler {
                     "SQS",
                     "payment.commands.fifo",
                     "booking:" + saved.id(),
-                    opId,
+                    idGenerator.nextId(),
                     opId,
                     refundPayload,
                     now);
@@ -132,8 +134,8 @@ public final class SweepCheckInCloseExceptionsHandler {
                     "RestoreOrRetireInventory",
                     "SQS",
                     "inventory.commands.fifo",
-                    "performance:" + saved.performanceId(),
-                    opId,
+                    "reservation:" + saved.reservationId(),
+                    idGenerator.nextId(),
                     opId,
                     refundPayload,
                     now);

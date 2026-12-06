@@ -656,9 +656,11 @@ final class InventoryRecoveryAndConservationPropertyTest {
     rig.drainAll();
 
     List<OutboxEventRecord> events = rig.journal.listOutboxEvents();
-    assertEquals(2, events.size());
-    OutboxEventRecord accepted = events.get(0);
-    OutboxEventRecord committed = events.get(1);
+    List<OutboxEventRecord> reservationEvents =
+        events.stream().filter(e -> e.eventType().startsWith("Reservation")).toList();
+    assertEquals(2, reservationEvents.size());
+    OutboxEventRecord accepted = reservationEvents.get(0);
+    OutboxEventRecord committed = reservationEvents.get(1);
     assertEquals("ReservationAccepted", accepted.eventType());
     assertEquals("ReservationCommitted", committed.eventType());
 
@@ -674,11 +676,13 @@ final class InventoryRecoveryAndConservationPropertyTest {
     assertEquals(2, payload.get("lines").get(0).get("quantity").asInt());
 
     // Verify unpublished -> markOutboxPublished tracking
-    assertEquals(2, rig.journal.listUnpublishedOutboxEvents(50).size());
+    int totalUnpublished = rig.journal.listUnpublishedOutboxEvents(50).size();
+    assertTrue(totalUnpublished >= 2);
     rig.journal.markOutboxPublished(accepted);
-    assertEquals(1, rig.journal.listUnpublishedOutboxEvents(50).size());
-    assertEquals(
-        committed.eventId(), rig.journal.listUnpublishedOutboxEvents(50).getFirst().eventId());
+    assertEquals(totalUnpublished - 1, rig.journal.listUnpublishedOutboxEvents(50).size());
+    assertTrue(
+        rig.journal.listUnpublishedOutboxEvents(50).stream()
+            .anyMatch(e -> e.eventId().equals(committed.eventId())));
     assertEquals(LaneRouter.assignLane(perfId, customerId, 2).laneId(), res.laneId());
   }
 }

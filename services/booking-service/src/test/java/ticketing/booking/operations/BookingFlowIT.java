@@ -10,13 +10,22 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
+import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -27,17 +36,25 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.GetQueueUrlRequest;
+import software.amazon.awssdk.services.sqs.model.GetQueueUrlResponse;
+import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 import ticketing.booking.bootstrap.BookingApplication;
 import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeCommand;
 import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeHandler;
+import ticketing.booking.modules.booking.application.commands.handleentitlementresult.HandleEntitlementResultHandler;
 import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationCommand;
 import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationHandler;
+import ticketing.booking.modules.booking.application.commands.handlerefundsettled.HandleRefundSettledHandler;
 import ticketing.booking.modules.booking.application.commands.materializebooking.MaterializeBookingCommand;
 import ticketing.booking.modules.booking.application.commands.materializebooking.MaterializeBookingHandler;
 import ticketing.booking.modules.booking.application.commands.sweepcheckincloseexceptions.SweepCheckInCloseExceptionsCommand;
@@ -47,8 +64,17 @@ import ticketing.booking.modules.booking.application.commands.sweepexpiredchecko
 import ticketing.booking.modules.booking.application.models.BookingOutboxSummary;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
 import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
+import ticketing.booking.modules.booking.infrastructure.messaging.BookingMessagingRuntimeWorker;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingOutboxJpaEntity;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxDeadLetterRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxGroupBarrierRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxRetryStateRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingKafkaOutboxCursorRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingKafkaOutboxRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxGroupCursorRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingSchedulerLeaseRepository;
+import ticketing.booking.sharedkernel.transaction.TransactionRunner;
 
 @Testcontainers
 @ActiveProfiles("test")
@@ -89,9 +115,20 @@ final class BookingFlowIT {
   @Autowired private ObjectMapper objectMapper;
   @Autowired private BookingMessagingPort messagingPort;
   @Autowired private SpringDataBookingOutboxRepository outboxRepository;
+  @Autowired private SpringDataBookingOutboxGroupCursorRepository sqsCursorRepository;
+  @Autowired private SpringDataBookingKafkaOutboxRepository kafkaOutboxRepository;
+  @Autowired private SpringDataBookingKafkaOutboxCursorRepository kafkaCursorRepository;
+  @Autowired private SpringDataBookingInboxGroupBarrierRepository groupBarrierRepository;
+  @Autowired private SpringDataBookingInboxRetryStateRepository retryStateRepository;
+  @Autowired private SpringDataBookingInboxDeadLetterRepository deadLetterRepository;
+  @Autowired private SpringDataBookingSchedulerLeaseRepository leaseRepository;
+  @Autowired private TransactionRunner transactionRunner;
+  @Autowired private Clock clock;
   @Autowired private MaterializeBookingHandler materializeBookingHandler;
   @Autowired private ApplyPaymentOutcomeHandler applyPaymentOutcomeHandler;
+  @Autowired private HandleEntitlementResultHandler entitlementResultHandler;
   @Autowired private HandleOrganizerCancellationHandler organizerCancellationHandler;
+  @Autowired private HandleRefundSettledHandler refundSettledHandler;
   @Autowired private SweepExpiredCheckoutsHandler sweepExpiredCheckoutsHandler;
   @Autowired private SweepCheckInCloseExceptionsHandler sweepCheckInCloseExceptionsHandler;
 
@@ -542,6 +579,156 @@ final class BookingFlowIT {
                     targetBookingId.equals(e.getAggregateId())
                         && "RequestFullRefund".equals(e.getEventType())),
         "findClaimableSqsBatch must not be starved by >25 PENDING KAFKA rows");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void preservesPerGroupCommitOrderAcrossTwoConcurrentWorkersUnderClockSkew() throws Exception {
+    UUID bookingId = UUID.randomUUID();
+    String groupKey = "reservation:" + UUID.randomUUID();
+    Instant now = Instant.now();
+    // Simulate clock skew: second committed row carries an EARLIER occurred_at than the first!
+    transactionRunner.execute(
+        () -> {
+          messagingPort.enqueueOutbox(
+              UUID.randomUUID(),
+              "Booking",
+              bookingId,
+              1L,
+              "CommitReservation",
+              "SQS",
+              "inventory.commands.fifo",
+              groupKey,
+              UUID.randomUUID(),
+              bookingId,
+              "{\"bookingId\":\"" + bookingId + "\"}",
+              now.plusSeconds(30));
+          messagingPort.enqueueOutbox(
+              UUID.randomUUID(),
+              "Booking",
+              bookingId,
+              1L,
+              "FinalizeReservationGuard",
+              "SQS",
+              "inventory.commands.fifo",
+              groupKey,
+              UUID.randomUUID(),
+              bookingId,
+              "{\"bookingId\":\"" + bookingId + "\"}",
+              now.minusSeconds(30));
+          return null;
+        });
+
+    SqsClient sqs = Mockito.mock(SqsClient.class);
+    Mockito.when(sqs.getQueueUrl(Mockito.any(GetQueueUrlRequest.class)))
+        .thenAnswer(
+            inv ->
+                GetQueueUrlResponse.builder()
+                    .queueUrl(
+                        "http://sqs/" + inv.getArgument(0, GetQueueUrlRequest.class).queueName())
+                    .build());
+    List<String> sentOrder = Collections.synchronizedList(new ArrayList<>());
+    Mockito.when(sqs.sendMessage(Mockito.any(SendMessageRequest.class)))
+        .thenAnswer(
+            inv -> {
+              SendMessageRequest req = inv.getArgument(0, SendMessageRequest.class);
+              if (groupKey.equals(req.messageGroupId())) {
+                JsonNode node = objectMapper.readTree(req.messageBody());
+                sentOrder.add(node.path("commandType").asText());
+              }
+              return SendMessageResponse.builder().messageId(UUID.randomUUID().toString()).build();
+            });
+    KafkaTemplate<String, String> kafka = Mockito.mock(KafkaTemplate.class);
+
+    BookingMessagingRuntimeWorker workerA =
+        new BookingMessagingRuntimeWorker(
+            false,
+            false,
+            "worker-a",
+            outboxRepository,
+            sqsCursorRepository,
+            kafkaOutboxRepository,
+            kafkaCursorRepository,
+            groupBarrierRepository,
+            retryStateRepository,
+            deadLetterRepository,
+            leaseRepository,
+            transactionRunner,
+            materializeBookingHandler,
+            applyPaymentOutcomeHandler,
+            entitlementResultHandler,
+            organizerCancellationHandler,
+            refundSettledHandler,
+            sweepExpiredCheckoutsHandler,
+            sweepCheckInCloseExceptionsHandler,
+            sqs,
+            kafka,
+            objectMapper,
+            clock,
+            "booking-commands.fifo",
+            "booking-replies.fifo",
+            "ticketing.booking.events.v1",
+            "");
+    BookingMessagingRuntimeWorker workerB =
+        new BookingMessagingRuntimeWorker(
+            false,
+            false,
+            "worker-b",
+            outboxRepository,
+            sqsCursorRepository,
+            kafkaOutboxRepository,
+            kafkaCursorRepository,
+            groupBarrierRepository,
+            retryStateRepository,
+            deadLetterRepository,
+            leaseRepository,
+            transactionRunner,
+            materializeBookingHandler,
+            applyPaymentOutcomeHandler,
+            entitlementResultHandler,
+            organizerCancellationHandler,
+            refundSettledHandler,
+            sweepExpiredCheckoutsHandler,
+            sweepCheckInCloseExceptionsHandler,
+            sqs,
+            kafka,
+            objectMapper,
+            clock,
+            "booking-commands.fifo",
+            "booking-replies.fifo",
+            "ticketing.booking.events.v1",
+            "");
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      CountDownLatch start = new CountDownLatch(1);
+      Future<?> f1 =
+          pool.submit(
+              () -> {
+                start.await();
+                workerA.relayOutbox();
+                return null;
+              });
+      Future<?> f2 =
+          pool.submit(
+              () -> {
+                start.await();
+                workerB.relayOutbox();
+                return null;
+              });
+      start.countDown();
+      f1.get(10, TimeUnit.SECONDS);
+      f2.get(10, TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertEquals(
+        List.of("CommitReservation", "FinalizeReservationGuard"),
+        sentOrder,
+        "Multi-worker 3-phase cursor relay MUST strictly preserve commit order even under clock skew");
+    var cursor = sqsCursorRepository.findById(groupKey).orElseThrow();
+    assertEquals(2L, cursor.getLastPublishedSeq());
+    assertTrue(cursor.getFenceToken() >= 1L);
   }
 
   private UUID materializeBooking(UUID customerId, UUID perfId, String serviceToken) {

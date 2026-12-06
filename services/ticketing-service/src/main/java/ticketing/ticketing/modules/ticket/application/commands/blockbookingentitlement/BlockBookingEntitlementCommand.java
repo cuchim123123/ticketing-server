@@ -8,4 +8,15 @@ public record BlockBookingEntitlementCommand(
     UUID customerId,
     String cancellationType,
     String reason,
-    UUID operationId) {}
+    UUID operationId,
+    UUID messageId) {
+  public BlockBookingEntitlementCommand(
+      UUID bookingId,
+      UUID performanceId,
+      UUID customerId,
+      String cancellationType,
+      String reason,
+      UUID operationId) {
+    this(bookingId, performanceId, customerId, cancellationType, reason, operationId, null);
+  }
+}

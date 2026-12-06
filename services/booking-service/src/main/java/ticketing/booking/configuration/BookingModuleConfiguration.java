@@ -1,12 +1,12 @@
 package ticketing.booking.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -32,22 +32,31 @@ import ticketing.booking.modules.booking.application.commands.sweepexpiredchecko
 import ticketing.booking.modules.booking.application.commands.withdrawunpaidbooking.WithdrawUnpaidBookingHandler;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingReadPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.application.queries.getbookingdetail.GetBookingDetailHandler;
 import ticketing.booking.modules.booking.application.queries.listcustomerbookings.ListCustomerBookingsHandler;
 import ticketing.booking.modules.booking.infrastructure.grpc.BookingGrpcServer;
 import ticketing.booking.modules.booking.infrastructure.messaging.BookingMessagingRuntimeWorker;
+import ticketing.booking.modules.booking.infrastructure.observability.MicrometerBookingMetricsAdapter;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingMessagingAdapter;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingReadDao;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.JpaBookingRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxDeadLetterRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxGroupBarrierRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingInboxRetryStateRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingKafkaOutboxCursorRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingKafkaOutboxRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingLineRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxGroupCursorRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingOutboxRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingSchedulerLeaseRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataBookingTimelineRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataCancellationIntentRepository;
+import ticketing.booking.modules.booking.infrastructure.persistence.postgres.SpringDataOrganizerCancellationCursorRepository;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.UuidBookingIdGenerator;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
 
@@ -96,33 +105,40 @@ public class BookingModuleConfiguration {
   }
 
   @Bean
+  BookingMetricsPort bookingMetricsPort(MeterRegistry meterRegistry) {
+    return new MicrometerBookingMetricsAdapter(meterRegistry);
+  }
+
+  @Bean
   BookingMessagingPort bookingMessagingPort(
       SpringDataBookingInboxRepository inboxRepo,
       SpringDataBookingTimelineRepository timelineRepo,
       SpringDataBookingOutboxRepository outboxRepo,
+      SpringDataBookingOutboxGroupCursorRepository sqsCursorRepo,
+      SpringDataBookingKafkaOutboxRepository kafkaOutboxRepo,
+      SpringDataBookingKafkaOutboxCursorRepository kafkaCursorRepo,
+      SpringDataOrganizerCancellationCursorRepository cancellationCursorRepo,
       Clock clock,
       MeterRegistry meterRegistry) {
-    Counter.builder("ticketing_booking_transitions")
-        .tag("status", "CONFIRMED")
-        .register(meterRegistry);
-    Counter.builder("ticketing_booking_transitions")
-        .tag("status", "CANCELLED")
-        .register(meterRegistry);
     Gauge.builder(
             "ticketing_outbox_oldest_unpublished_seconds",
             outboxRepo,
             repo -> {
-              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
-              if (pending.isEmpty()) {
+              Instant oldest = repo.findOldestPendingOccurredAt();
+              if (oldest == null) {
                 return 0.0;
               }
-              return Math.max(
-                  0.0,
-                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
-                      .toSeconds());
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
             })
         .register(meterRegistry);
-    return new JpaBookingMessagingAdapter(inboxRepo, timelineRepo, outboxRepo);
+    return new JpaBookingMessagingAdapter(
+        inboxRepo,
+        timelineRepo,
+        outboxRepo,
+        sqsCursorRepo,
+        kafkaOutboxRepo,
+        kafkaCursorRepo,
+        cancellationCursorRepo);
   }
 
   @Bean
@@ -131,8 +147,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
-    return new MaterializeBookingHandler(repository, messaging, idGenerator, transactions, clock);
+      Clock clock,
+      BookingMetricsPort metrics) {
+    return new MaterializeBookingHandler(
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -141,8 +159,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
-    return new StartCheckoutHandler(repository, messaging, idGenerator, transactions, clock);
+      Clock clock,
+      BookingMetricsPort metrics) {
+    return new StartCheckoutHandler(
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -151,8 +171,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
-    return new ApplyPaymentOutcomeHandler(repository, messaging, idGenerator, transactions, clock);
+      Clock clock,
+      BookingMetricsPort metrics) {
+    return new ApplyPaymentOutcomeHandler(
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -172,9 +194,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
+      Clock clock,
+      BookingMetricsPort metrics) {
     return new RequestPaidCancellationHandler(
-        repository, messaging, idGenerator, transactions, clock);
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -183,9 +206,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
+      Clock clock,
+      BookingMetricsPort metrics) {
     return new HandleEntitlementResultHandler(
-        repository, messaging, idGenerator, transactions, clock);
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -194,9 +218,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
+      Clock clock,
+      BookingMetricsPort metrics) {
     return new HandleOrganizerCancellationHandler(
-        repository, messaging, idGenerator, transactions, clock);
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -205,8 +230,10 @@ public class BookingModuleConfiguration {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
-    return new HandleRefundSettledHandler(repository, messaging, idGenerator, transactions, clock);
+      Clock clock,
+      BookingMetricsPort metrics) {
+    return new HandleRefundSettledHandler(
+        repository, messaging, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -301,6 +328,12 @@ public class BookingModuleConfiguration {
   BookingMessagingRuntimeWorker bookingMessagingRuntimeWorker(
       BookingInfrastructureProperties props,
       SpringDataBookingOutboxRepository outboxRepository,
+      SpringDataBookingOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataBookingKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataBookingKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataBookingInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataBookingInboxRetryStateRepository retryStateRepository,
+      SpringDataBookingInboxDeadLetterRepository deadLetterRepository,
       SpringDataBookingSchedulerLeaseRepository leaseRepository,
       TransactionRunner transactions,
       MaterializeBookingHandler materializeHandler,
@@ -319,6 +352,12 @@ public class BookingModuleConfiguration {
         props.effectiveKafkaRelayEnabled(),
         props.instanceId(),
         outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
         leaseRepository,
         transactions,
         materializeHandler,

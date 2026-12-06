@@ -5,6 +5,7 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -44,7 +45,9 @@ import ticketing.identity.modules.account.infrastructure.persistence.postgres.Jp
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.JpaRefreshSessionStore;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.JpaUserRepository;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataAccountReadOperations;
-import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataIdentityOutboxRepository;
+import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataIdentityKafkaOutboxCursorRepository;
+import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataIdentityKafkaOutboxRepository;
+import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataIdentitySchedulerLeaseRepository;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataRefreshSessionRepository;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataRoleRepository;
 import ticketing.identity.modules.account.infrastructure.persistence.postgres.SpringDataUserCredentialRepository;
@@ -127,22 +130,26 @@ public class IdentityModuleConfiguration {
 
   @Bean
   IdentityOutboxPort identityOutboxPort(
-      SpringDataIdentityOutboxRepository repository, Clock clock, MeterRegistry meterRegistry) {
+      SpringDataIdentityKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataIdentityKafkaOutboxCursorRepository kafkaCursorRepository,
+      IdentityInfrastructureProperties props,
+      Clock clock,
+      MeterRegistry meterRegistry) {
     Gauge.builder(
             "ticketing_outbox_oldest_unpublished_seconds",
-            repository,
+            kafkaOutboxRepository,
             repo -> {
-              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
-              if (pending.isEmpty()) {
+              if (!props.effectiveKafkaRelayEnabled()) {
                 return 0.0;
               }
-              return Math.max(
-                  0.0,
-                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
-                      .toSeconds());
+              Instant oldest = repo.findOldestUnpublishedOccurredAt();
+              if (oldest == null) {
+                return 0.0;
+              }
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
             })
         .register(meterRegistry);
-    return new JpaIdentityOutboxAdapter(repository);
+    return new JpaIdentityOutboxAdapter(kafkaOutboxRepository, kafkaCursorRepository);
   }
 
   @Bean
@@ -344,7 +351,9 @@ public class IdentityModuleConfiguration {
   @Profile("!test")
   IdentityOutboxRelayWorker identityOutboxRelayWorker(
       IdentityInfrastructureProperties props,
-      SpringDataIdentityOutboxRepository outboxRepository,
+      SpringDataIdentityKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataIdentityKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataIdentitySchedulerLeaseRepository leaseRepository,
       TransactionRunner transactions,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
@@ -352,7 +361,9 @@ public class IdentityModuleConfiguration {
     return new IdentityOutboxRelayWorker(
         props.workersEnabled(),
         props.effectiveKafkaRelayEnabled(),
-        outboxRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        leaseRepository,
         transactions,
         kafkaTemplate,
         objectMapper,

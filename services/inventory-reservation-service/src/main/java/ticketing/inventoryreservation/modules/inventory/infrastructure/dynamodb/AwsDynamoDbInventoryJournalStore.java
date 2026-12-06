@@ -188,6 +188,45 @@ public final class AwsDynamoDbInventoryJournalStore implements InventoryJournalS
   }
 
   @Override
+  public boolean tryClaimOutboxItem(
+      OutboxEventRecord record, String ownerInstanceId, Instant now, int leaseSeconds) {
+    return outboxStore.tryClaimItem(record, ownerInstanceId, now, leaseSeconds);
+  }
+
+  @Override
+  public int recordOutboxFailure(
+      OutboxEventRecord record, String errorMessage, Instant now, int maxAttempts) {
+    return outboxStore.recordFailure(record, errorMessage, now, maxAttempts);
+  }
+
+  @Override
+  public boolean isCommandGroupQuarantined(String groupKey) {
+    return recoveryStore.isCommandGroupQuarantined(groupKey);
+  }
+
+  @Override
+  public int incrementCommandRetryCount(
+      String messageId, String groupKey, String errorMessage, Instant now) {
+    return recoveryStore.incrementCommandRetryCount(messageId, groupKey, errorMessage, now);
+  }
+
+  @Override
+  public void clearCommandRetryCount(String messageId) {
+    recoveryStore.clearCommandRetryCount(messageId);
+  }
+
+  @Override
+  public void quarantineCommandGroup(
+      String groupKey,
+      String messageId,
+      String commandType,
+      String rawPayload,
+      String reason,
+      Instant now) {
+    recoveryStore.quarantineCommandGroup(groupKey, messageId, commandType, rawPayload, reason, now);
+  }
+
+  @Override
   public void saveTransfer(EscrowTransfer transfer) {
     recoveryStore.saveTransfer(transfer);
   }

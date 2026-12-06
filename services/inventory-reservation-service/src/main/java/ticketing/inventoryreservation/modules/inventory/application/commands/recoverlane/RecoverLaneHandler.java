@@ -18,6 +18,7 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryMetricsPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
@@ -46,6 +47,7 @@ public final class RecoverLaneHandler {
   private final InventoryIdGenerator idGenerator;
   private final Duration clockSkewMargin;
   private final Clock clock;
+  private final InventoryMetricsPort metrics;
 
   public RecoverLaneHandler(
       InventoryLaneEnginePort laneEngine,
@@ -57,6 +59,30 @@ public final class RecoverLaneHandler {
       InventoryIdGenerator idGenerator,
       Duration clockSkewMargin,
       Clock clock) {
+    this(
+        laneEngine,
+        fifoQueue,
+        journalStore,
+        handoffWorker,
+        reconstructor,
+        publisher,
+        idGenerator,
+        clockSkewMargin,
+        clock,
+        InventoryMetricsPort.NOOP);
+  }
+
+  public RecoverLaneHandler(
+      InventoryLaneEnginePort laneEngine,
+      FifoHandoffQueuePort fifoQueue,
+      InventoryJournalStorePort journalStore,
+      ProcessHandoffHandler handoffWorker,
+      LaneStateReconstructorPort reconstructor,
+      DurableMutationPublisherPort publisher,
+      InventoryIdGenerator idGenerator,
+      Duration clockSkewMargin,
+      Clock clock,
+      InventoryMetricsPort metrics) {
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
     this.fifoQueue = Objects.requireNonNull(fifoQueue, "fifoQueue required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
@@ -66,6 +92,7 @@ public final class RecoverLaneHandler {
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.clockSkewMargin = Objects.requireNonNull(clockSkewMargin, "clockSkewMargin required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = metrics == null ? InventoryMetricsPort.NOOP : metrics;
   }
 
   public RecoverLaneResult execute(RecoverLaneCommand command) {
@@ -175,6 +202,7 @@ public final class RecoverLaneHandler {
           reconstructor.reconstructAndVerify(
               laneKey, oldEpoch, sealedCheckpoint, certifiedBase, journalBatches, clock.instant());
     } catch (InventoryDomainException | IllegalArgumentException ex) {
+      metrics.incrementConservationViolation();
       return quarantineAndReturn(
           command,
           laneKey,
@@ -199,6 +227,7 @@ public final class RecoverLaneHandler {
       laneEngine.rebuildShadowLane(
           reconstructed, newEpoch, command.newOwnerInstanceId(), clock.instant());
       if (!laneEngine.verifyRebuiltLane(reconstructed, newEpoch)) {
+        metrics.incrementConservationViolation();
         return quarantineAndReturn(
             command,
             laneKey,

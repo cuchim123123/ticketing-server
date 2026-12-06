@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -57,8 +58,15 @@ import ticketing.catalog.modules.performance.infrastructure.persistence.postgres
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceReadDao;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.JpaPerformanceRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.PerformanceUuidGenerator;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogInboxDeadLetterRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogInboxGroupBarrierRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogInboxRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogInboxRetryStateRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogKafkaOutboxCursorRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogKafkaOutboxRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogOutboxGroupCursorRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogOutboxRepository;
+import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataCatalogSchedulerLeaseRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataPerformanceBarrierRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataPerformanceRepository;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.SpringDataTicketCategoryRepository;
@@ -253,6 +261,9 @@ public class CatalogModuleConfiguration {
   @Bean
   PerformanceLifecyclePort performanceLifecyclePort(
       SpringDataCatalogOutboxRepository outboxRepository,
+      SpringDataCatalogOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCatalogKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCatalogKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataCatalogInboxRepository inboxRepository,
       SpringDataPerformanceBarrierRepository barrierRepository,
       Clock clock,
@@ -261,17 +272,20 @@ public class CatalogModuleConfiguration {
             "ticketing_outbox_oldest_unpublished_seconds",
             outboxRepository,
             repo -> {
-              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
-              if (pending.isEmpty()) {
+              Instant oldest = repo.findOldestPendingOccurredAt();
+              if (oldest == null) {
                 return 0.0;
               }
-              return Math.max(
-                  0.0,
-                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
-                      .toSeconds());
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
             })
         .register(meterRegistry);
-    return new JpaPerformanceLifecycleAdapter(outboxRepository, inboxRepository, barrierRepository);
+    return new JpaPerformanceLifecycleAdapter(
+        outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        inboxRepository,
+        barrierRepository);
   }
 
   @Bean
@@ -382,6 +396,13 @@ public class CatalogModuleConfiguration {
   CatalogMessagingRuntimeWorker catalogMessagingRuntimeWorker(
       CatalogInfrastructureProperties props,
       SpringDataCatalogOutboxRepository outboxRepository,
+      SpringDataCatalogOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCatalogKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCatalogKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataCatalogInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataCatalogInboxRetryStateRepository retryStateRepository,
+      SpringDataCatalogInboxDeadLetterRepository deadLetterRepository,
+      SpringDataCatalogSchedulerLeaseRepository leaseRepository,
       TransactionRunner transactions,
       CompletePerformancePublicationHandler completePublicationHandler,
       RecordCancellationBarrierAckHandler recordBarrierAckHandler,
@@ -393,6 +414,13 @@ public class CatalogModuleConfiguration {
         props.workersEnabled(),
         props.effectiveKafkaRelayEnabled(),
         outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
+        leaseRepository,
         transactions,
         completePublicationHandler,
         recordBarrierAckHandler,

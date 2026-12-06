@@ -5,8 +5,10 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import ticketing.booking.modules.booking.application.exceptions.BookingNotFoundException;
+import ticketing.booking.modules.booking.application.models.BookingEventPayloadFactory;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
@@ -17,6 +19,7 @@ public final class HandleRefundSettledHandler {
   private final BookingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final BookingMetricsPort metrics;
 
   public HandleRefundSettledHandler(
       BookingRepository repository,
@@ -24,11 +27,22 @@ public final class HandleRefundSettledHandler {
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, messaging, idGenerator, transactions, clock, BookingMetricsPort.noop());
+  }
+
+  public HandleRefundSettledHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      BookingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.messaging = Objects.requireNonNull(messaging, "messaging required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public HandleRefundSettledResult handle(HandleRefundSettledCommand command) {
@@ -58,6 +72,7 @@ public final class HandleRefundSettledHandler {
           }
           booking.markRefundSettled(now);
           Booking saved = repository.save(booking);
+          metrics.recordBookingTransition(saved.bookingStatus().name());
           messaging.appendTimeline(
               idGenerator.nextId(),
               saved.id(),
@@ -71,17 +86,20 @@ public final class HandleRefundSettledHandler {
               saved.version(),
               "BookingRefunded",
               "KAFKA",
-              "booking.events",
+              "ticketing.booking.events.v1",
               saved.id().toString(),
+              idGenerator.nextId(),
               opId,
-              opId,
-              "{\"bookingId\":\""
-                  + saved.id()
-                  + "\",\"status\":\"REFUNDED\",\"providerRefundReference\":\""
-                  + (command.providerRefundReference() == null
+              BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                  saved,
+                  now,
+                  false,
+                  null,
+                  null,
+                  command.providerRefundReference() == null
                       ? ""
-                      : command.providerRefundReference().replace("\"", ""))
-                  + "\"}",
+                      : command.providerRefundReference(),
+                  null),
               now);
           return new HandleRefundSettledResult(
               saved.id(),

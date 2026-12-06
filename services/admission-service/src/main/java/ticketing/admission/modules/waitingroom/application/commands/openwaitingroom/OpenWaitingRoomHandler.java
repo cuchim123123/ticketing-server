@@ -27,20 +27,39 @@ public final class OpenWaitingRoomHandler {
     int ttl = command.permitTtlSeconds() == null ? 120 : command.permitTtlSeconds();
     return transactions.execute(
         () -> {
-          WaitingRoom room =
-              repository
-                  .findRoom(command.campaignId())
-                  .orElseGet(
-                      () ->
-                          repository.saveRoom(
-                              WaitingRoom.createOpen(
-                                  command.campaignId(),
-                                  policy,
-                                  command.prequeueOpensAt(),
-                                  command.salesStartsAt(),
-                                  command.salesEndsAt(),
-                                  ttl,
-                                  clock.instant())));
+          var existing = repository.findRoom(command.campaignId());
+          WaitingRoom room;
+          if (existing.isPresent()) {
+            room = existing.get();
+          } else {
+            var now = clock.instant();
+            room =
+                repository.saveRoom(
+                    WaitingRoom.createOpen(
+                        command.campaignId(),
+                        policy,
+                        command.prequeueOpensAt(),
+                        command.salesStartsAt(),
+                        command.salesEndsAt(),
+                        ttl,
+                        now));
+            repository.enqueueKafkaEvent(
+                room.campaignId(),
+                room.version(),
+                "WaitingRoomOpened",
+                "{\"eventType\":\"WaitingRoomOpened\",\"campaignId\":\""
+                    + room.campaignId()
+                    + "\",\"status\":\""
+                    + room.status().name()
+                    + "\",\"queueOrderPolicy\":\""
+                    + room.queueOrderPolicy().name()
+                    + "\",\"sourceVersion\":"
+                    + (room.version() + 1L)
+                    + ",\"occurredAt\":\""
+                    + now
+                    + "\"}",
+                now);
+          }
           return new OpenWaitingRoomResult(
               room.campaignId(), room.status().name(), room.queueOrderPolicy().name());
         });

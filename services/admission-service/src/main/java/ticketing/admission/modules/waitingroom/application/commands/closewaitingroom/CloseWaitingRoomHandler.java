@@ -31,11 +31,29 @@ public final class CloseWaitingRoomHandler {
           }
           WaitingRoom room = optRoom.get();
           room.closeTerminally(now);
-          repository.saveRoom(room);
+          WaitingRoom saved = repository.saveRoom(room);
           int revokedEntries = repository.revokeActiveEntriesForCampaign(command.campaignId(), now);
           int revokedGrants = repository.revokeActiveGrantsForCampaign(command.campaignId(), now);
+          repository.enqueueKafkaEvent(
+              saved.campaignId(),
+              saved.version(),
+              "WaitingRoomClosed",
+              "{\"eventType\":\"WaitingRoomClosed\",\"campaignId\":\""
+                  + saved.campaignId()
+                  + "\",\"status\":\""
+                  + saved.status().name()
+                  + "\",\"revokedEntries\":"
+                  + revokedEntries
+                  + ",\"revokedGrants\":"
+                  + revokedGrants
+                  + ",\"sourceVersion\":"
+                  + (saved.version() + 1L)
+                  + ",\"occurredAt\":\""
+                  + now
+                  + "\"}",
+              now);
           return new CloseWaitingRoomResult(
-              room.campaignId(), room.status().name(), revokedEntries, revokedGrants);
+              saved.campaignId(), saved.status().name(), revokedEntries, revokedGrants);
         });
   }
 }

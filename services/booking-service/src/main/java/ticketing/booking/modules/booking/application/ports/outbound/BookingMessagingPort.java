@@ -2,8 +2,10 @@ package ticketing.booking.modules.booking.application.ports.outbound;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import ticketing.booking.modules.booking.application.models.BookingOutboxSummary;
+import ticketing.booking.modules.booking.application.models.OrganizerCancellationCursor;
 
 public interface BookingMessagingPort {
   boolean recordInboxOnce(
@@ -26,4 +28,12 @@ public interface BookingMessagingPort {
       Instant now);
 
   List<BookingOutboxSummary> listOutboxEventsForBooking(UUID bookingId);
+
+  default Optional<OrganizerCancellationCursor> findOrganizerCancellationCursorForUpdate(
+      UUID performanceId) {
+    return Optional.empty();
+  }
+
+  default void saveOrganizerCancellationCursor(
+      UUID performanceId, UUID operationId, UUID lastBookingId, boolean completed, Instant now) {}
 }

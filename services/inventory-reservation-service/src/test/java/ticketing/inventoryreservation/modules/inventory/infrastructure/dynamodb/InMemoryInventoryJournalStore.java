@@ -53,7 +53,15 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   private final Map<LaneKey, List<PoisonRecord>> poisonStaging = new ConcurrentHashMap<>();
   private final Map<UUID, OutboxEventRecord> outboxById = new ConcurrentHashMap<>();
   private final Set<UUID> publishedOutboxIds = ConcurrentHashMap.newKeySet();
+  private final Set<UUID> poisonedOutboxIds = ConcurrentHashMap.newKeySet();
+  private final Map<UUID, OutboxLease> outboxLeases = new ConcurrentHashMap<>();
+  private final Map<UUID, Integer> outboxFailures = new ConcurrentHashMap<>();
+  private final Set<String> quarantinedCommandGroups = ConcurrentHashMap.newKeySet();
+  private final Map<String, Integer> commandRetryCounts = new ConcurrentHashMap<>();
+  private final Map<String, List<String>> quarantinedCommandPayloads = new ConcurrentHashMap<>();
   private final Map<UUID, EscrowTransfer> transfers = new ConcurrentHashMap<>();
+
+  private record OutboxLease(String owner, Instant until) {}
 
   private final AtomicReference<String> failNextBeforeCommitReason = new AtomicReference<>();
   private final AtomicReference<String> failNextAfterCommitReason = new AtomicReference<>();
@@ -374,7 +382,10 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   @Override
   public List<OutboxEventRecord> listUnpublishedOutboxEvents(int limit) {
     return outboxById.values().stream()
-        .filter(ev -> !publishedOutboxIds.contains(ev.eventId()))
+        .filter(
+            ev ->
+                !publishedOutboxIds.contains(ev.eventId())
+                    && !poisonedOutboxIds.contains(ev.eventId()))
         .sorted(
             Comparator.comparing(OutboxEventRecord::occurredAt)
                 .thenComparingLong(OutboxEventRecord::sequence))
@@ -385,6 +396,77 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   @Override
   public void markOutboxPublished(OutboxEventRecord record) {
     publishedOutboxIds.add(record.eventId());
+    outboxLeases.remove(record.eventId());
+  }
+
+  @Override
+  public boolean tryClaimOutboxItem(
+      OutboxEventRecord record, String ownerInstanceId, Instant now, int leaseSeconds) {
+    if (publishedOutboxIds.contains(record.eventId())
+        || poisonedOutboxIds.contains(record.eventId())) {
+      return false;
+    }
+    OutboxLease updated =
+        outboxLeases.compute(
+            record.eventId(),
+            (id, existing) -> {
+              if (existing == null
+                  || existing.until().isBefore(now)
+                  || existing.owner().equals(ownerInstanceId)) {
+                return new OutboxLease(ownerInstanceId, now.plusSeconds(Math.max(5, leaseSeconds)));
+              }
+              return existing;
+            });
+    return updated != null && updated.owner().equals(ownerInstanceId);
+  }
+
+  @Override
+  public int recordOutboxFailure(
+      OutboxEventRecord record, String errorMessage, Instant now, int maxAttempts) {
+    outboxLeases.remove(record.eventId());
+    int attempts = outboxFailures.merge(record.eventId(), 1, Integer::sum);
+    if (attempts >= Math.max(1, maxAttempts)) {
+      poisonedOutboxIds.add(record.eventId());
+    }
+    return attempts;
+  }
+
+  public boolean isOutboxPoisoned(UUID eventId) {
+    return poisonedOutboxIds.contains(eventId);
+  }
+
+  @Override
+  public boolean isCommandGroupQuarantined(String groupKey) {
+    return quarantinedCommandGroups.contains(groupKey);
+  }
+
+  @Override
+  public int incrementCommandRetryCount(
+      String messageId, String groupKey, String errorMessage, Instant now) {
+    return commandRetryCounts.merge(messageId, 1, Integer::sum);
+  }
+
+  @Override
+  public void clearCommandRetryCount(String messageId) {
+    commandRetryCounts.remove(messageId);
+  }
+
+  @Override
+  public void quarantineCommandGroup(
+      String groupKey,
+      String messageId,
+      String commandType,
+      String rawPayload,
+      String reason,
+      Instant now) {
+    quarantinedCommandGroups.add(groupKey);
+    quarantinedCommandPayloads
+        .computeIfAbsent(groupKey, k -> new ArrayList<>())
+        .add(messageId + ":" + commandType + ":" + reason);
+  }
+
+  public List<String> quarantinedCommandEntries(String groupKey) {
+    return List.copyOf(quarantinedCommandPayloads.getOrDefault(groupKey, List.of()));
   }
 
   @Override

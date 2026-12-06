@@ -547,12 +547,13 @@ final class InventoryProtocolFaultMatrixTest {
                 null));
     assertEquals(ReserveOutcome.HELD, res1.outcome());
 
+    int baselineOutboxCount = r.journal.listOutboxEvents().size();
     r.journal.injectFailNextTransactionBeforeCommit("SIMULATED_TX_CONFLICT");
     assertThrows(
         IllegalStateException.class, () -> r.worker.execute(new ProcessHandoffCommand(10)));
     // Verify ZERO partial effects: no reservation, no outbox, checkpoint still at seq=2, SQS kept!
     assertTrue(r.journal.findJournaledReservation(res1.reservationId()).isEmpty());
-    assertTrue(r.journal.listOutboxEvents().isEmpty());
+    assertEquals(baselineOutboxCount, r.journal.listOutboxEvents().size());
     assertEquals(2L, r.journal.getOrInitCheckpoint(lane0, 1L, t0).lastAppliedSeq());
     assertEquals(1, r.queue.inFlightCount());
 
@@ -564,7 +565,7 @@ final class InventoryProtocolFaultMatrixTest {
     assertEquals(
         ReservationStatus.HELD,
         r.journal.findJournaledReservation(res1.reservationId()).orElseThrow().status());
-    assertEquals(1, r.journal.listOutboxEvents().size());
+    assertEquals(baselineOutboxCount + 1, r.journal.listOutboxEvents().size());
 
     // 2. Post-commit ambiguous timeout (tx committed, network failed before SQS delete!)
     UUID cust2 = customerForLane(perfId, 0, 2);
@@ -583,15 +584,15 @@ final class InventoryProtocolFaultMatrixTest {
     assertThrows(
         IllegalStateException.class, () -> r.worker.execute(new ProcessHandoffCommand(10)));
     assertEquals(1, r.queue.inFlightCount());
-    assertEquals(2, r.journal.listOutboxEvents().size());
+    assertEquals(baselineOutboxCount + 2, r.journal.listOutboxEvents().size());
 
-    // Redelivery after dedupe window expiry -> DUPLICATE, SQS deleted, STILL exactly 2 outbox!
+    // Redelivery after dedupe window expiry -> DUPLICATE, SQS deleted, STILL zero extra outbox!
     r.queue.clearDedupeWindow();
     r.queue.requeueUnacknowledged();
     var dupRes = r.worker.execute(new ProcessHandoffCommand(10));
     assertEquals(1, dupRes.duplicateBatches());
     assertEquals(0, r.queue.inFlightCount());
-    assertEquals(2, r.journal.listOutboxEvents().size());
+    assertEquals(baselineOutboxCount + 2, r.journal.listOutboxEvents().size());
 
     // 3. Malformed SQS message -> staged in poison with rawPayload & metadata + lane quarantined!
     LaneKey lane1 = new LaneKey(perfId, 1);

@@ -1,12 +1,12 @@
 package ticketing.payment.configuration;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +31,7 @@ import ticketing.payment.modules.payment.application.commands.receiveproviderweb
 import ticketing.payment.modules.payment.application.commands.reconcileattempt.ReconcileAttemptHandler;
 import ticketing.payment.modules.payment.application.commands.requestrefund.RequestRefundHandler;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentIdGenerator;
+import ticketing.payment.modules.payment.application.ports.outbound.PaymentMetricsPort;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderPort;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderRegistry;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentReadPort;
@@ -40,11 +41,18 @@ import ticketing.payment.modules.payment.application.queries.listpaymentprovider
 import ticketing.payment.modules.payment.application.queries.listquarantinedpayments.ListQuarantinedPaymentsHandler;
 import ticketing.payment.modules.payment.infrastructure.grpc.PaymentGrpcServer;
 import ticketing.payment.modules.payment.infrastructure.messaging.PaymentMessagingRuntimeWorker;
+import ticketing.payment.modules.payment.infrastructure.observability.MicrometerPaymentMetricsAdapter;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentReadDao;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.JpaPaymentSessionRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataClosureTombstoneRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentAttemptRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentInboxDeadLetterRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentInboxGroupBarrierRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentInboxRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentInboxRetryStateRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentKafkaOutboxCursorRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentKafkaOutboxRepository;
+import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentOutboxGroupCursorRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentOutboxRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentQuarantineRepository;
 import ticketing.payment.modules.payment.infrastructure.persistence.postgres.SpringDataPaymentSchedulerLeaseRepository;
@@ -107,6 +115,11 @@ public class PaymentModuleConfiguration {
   }
 
   @Bean
+  PaymentMetricsPort paymentMetricsPort(MeterRegistry meterRegistry) {
+    return new MicrometerPaymentMetricsAdapter(meterRegistry);
+  }
+
+  @Bean
   PaymentSessionRepository paymentSessionRepository(
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
@@ -117,42 +130,32 @@ public class PaymentModuleConfiguration {
       SpringDataRefundOperationRepository refundRepository,
       SpringDataReleaseAuthorizationRepository releaseAuthorizationRepository,
       SpringDataPaymentOutboxRepository outboxRepository,
+      SpringDataPaymentOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataPaymentKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataPaymentKafkaOutboxCursorRepository kafkaCursorRepository,
+      PaymentMetricsPort metrics,
       Clock clock,
       MeterRegistry meterRegistry) {
-    Counter.builder("ticketing_payment_quarantined").register(meterRegistry);
-    Counter.builder("ticketing_payment_attempts")
-        .tags("provider", "stripe", "outcome", "initiated")
-        .register(meterRegistry);
-    Counter.builder("ticketing_payment_safe_release_authorized").register(meterRegistry);
-    Counter.builder("ticketing_payment_refunds_succeeded")
-        .tag("provider", "stripe")
-        .register(meterRegistry);
     Gauge.builder(
             "ticketing_payment_unknown_attempts_past_deadline_seconds",
             attemptRepository,
-            repo ->
-                repo.findAll().stream()
-                    .filter(a -> "UNKNOWN".equals(a.getStatus()))
-                    .mapToDouble(
-                        a ->
-                            Math.max(
-                                0.0,
-                                Duration.between(a.getUpdatedAt(), clock.instant()).toSeconds()))
-                    .max()
-                    .orElse(0.0))
+            repo -> {
+              Instant oldestUnknown = repo.findOldestUnknownAttemptUpdatedAt();
+              if (oldestUnknown == null) {
+                return 0.0;
+              }
+              return Math.max(0.0, Duration.between(oldestUnknown, clock.instant()).toSeconds());
+            })
         .register(meterRegistry);
     Gauge.builder(
             "ticketing_outbox_oldest_unpublished_seconds",
             outboxRepository,
             repo -> {
-              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
-              if (pending.isEmpty()) {
+              Instant oldest = repo.findOldestPendingOccurredAt();
+              if (oldest == null) {
                 return 0.0;
               }
-              return Math.max(
-                  0.0,
-                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
-                      .toSeconds());
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
             })
         .register(meterRegistry);
     return new JpaPaymentSessionRepository(
@@ -165,6 +168,10 @@ public class PaymentModuleConfiguration {
         refundRepository,
         releaseAuthorizationRepository,
         outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        metrics,
         clock);
   }
 
@@ -225,9 +232,10 @@ public class PaymentModuleConfiguration {
       PaymentProviderRegistry providerRegistry,
       PaymentIdGenerator idGenerator,
       TransactionRunner transactions,
-      Clock clock) {
+      Clock clock,
+      PaymentMetricsPort metrics) {
     return new InitiateAttemptHandler(
-        repository, providerRegistry, idGenerator, transactions, clock);
+        repository, providerRegistry, idGenerator, transactions, clock, metrics);
   }
 
   @Bean
@@ -310,7 +318,13 @@ public class PaymentModuleConfiguration {
   PaymentMessagingRuntimeWorker paymentMessagingRuntimeWorker(
       PaymentInfrastructureProperties props,
       SpringDataPaymentOutboxRepository outboxRepository,
+      SpringDataPaymentOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataPaymentKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataPaymentKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataPaymentInboxRepository inboxRepository,
+      SpringDataPaymentInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataPaymentInboxRetryStateRepository retryStateRepository,
+      SpringDataPaymentInboxDeadLetterRepository deadLetterRepository,
       SpringDataPaymentSessionRepository sessionRepository,
       SpringDataPaymentAttemptRepository attemptRepository,
       SpringDataRefundOperationRepository refundRepository,
@@ -330,7 +344,13 @@ public class PaymentModuleConfiguration {
         props.workersEnabled(),
         props.effectiveKafkaRelayEnabled(),
         outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
         inboxRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
         sessionRepository,
         attemptRepository,
         refundRepository,

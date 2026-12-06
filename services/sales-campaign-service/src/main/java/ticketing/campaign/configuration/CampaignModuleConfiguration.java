@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -42,10 +43,17 @@ import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.J
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaCampaignReadDao;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.JpaSalesCampaignRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignBarrierRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignInboxDeadLetterRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignInboxGroupBarrierRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignInboxRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignInboxRetryStateRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignKafkaOutboxCursorRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignKafkaOutboxRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignOfferRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignOutboxGroupCursorRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignOutboxRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignRevisionRepository;
+import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataCampaignSchedulerLeaseRepository;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.SpringDataSalesCampaignRepository;
 import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
@@ -142,6 +150,9 @@ public class CampaignModuleConfiguration {
   @Bean
   CampaignLifecyclePort campaignLifecyclePort(
       SpringDataCampaignOutboxRepository outboxRepository,
+      SpringDataCampaignOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCampaignKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCampaignKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataCampaignInboxRepository inboxRepository,
       SpringDataCampaignBarrierRepository barrierRepository,
       Clock clock,
@@ -150,17 +161,20 @@ public class CampaignModuleConfiguration {
             "ticketing_outbox_oldest_unpublished_seconds",
             outboxRepository,
             repo -> {
-              var pending = repo.findTop25ByStatusOrderByOccurredAtAsc("PENDING");
-              if (pending.isEmpty()) {
+              Instant oldest = repo.findOldestPendingOccurredAt();
+              if (oldest == null) {
                 return 0.0;
               }
-              return Math.max(
-                  0.0,
-                  Duration.between(pending.getFirst().getOccurredAt(), clock.instant())
-                      .toSeconds());
+              return Math.max(0.0, Duration.between(oldest, clock.instant()).toSeconds());
             })
         .register(meterRegistry);
-    return new JpaCampaignLifecycleAdapter(outboxRepository, inboxRepository, barrierRepository);
+    return new JpaCampaignLifecycleAdapter(
+        outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        inboxRepository,
+        barrierRepository);
   }
 
   @Bean
@@ -274,6 +288,14 @@ public class CampaignModuleConfiguration {
   CampaignMessagingRuntimeWorker campaignMessagingRuntimeWorker(
       CampaignInfrastructureProperties props,
       SpringDataCampaignOutboxRepository outboxRepository,
+      SpringDataCampaignOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCampaignKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCampaignKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataCampaignInboxRepository inboxRepository,
+      SpringDataCampaignInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataCampaignInboxRetryStateRepository retryStateRepository,
+      SpringDataCampaignInboxDeadLetterRepository deadLetterRepository,
+      SpringDataCampaignSchedulerLeaseRepository leaseRepository,
       SpringDataSalesCampaignRepository campaignRepository,
       SpringDataCampaignOfferRepository offerRepository,
       TransactionRunner transactions,
@@ -287,6 +309,14 @@ public class CampaignModuleConfiguration {
         props.workersEnabled(),
         props.effectiveKafkaRelayEnabled(),
         outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        inboxRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
+        leaseRepository,
         campaignRepository,
         offerRepository,
         transactions,

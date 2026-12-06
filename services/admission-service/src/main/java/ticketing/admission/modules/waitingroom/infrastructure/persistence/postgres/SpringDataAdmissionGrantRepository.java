@@ -20,6 +20,8 @@ public interface SpringDataAdmissionGrantRepository
 
   long countByCampaignIdAndStatusAndExpiresAtAfter(UUID campaignId, String status, Instant now);
 
+  long countByStatusAndExpiresAtAfter(String status, Instant now);
+
   Optional<AdmissionGrantJpaEntity> findFirstByQueueEntryIdOrderByIssuedAtDesc(UUID queueEntryId);
 
   @Modifying

@@ -5,8 +5,10 @@ import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import ticketing.booking.modules.booking.application.models.BookingEventPayloadFactory;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
@@ -17,6 +19,7 @@ public final class MaterializeBookingHandler {
   private final BookingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final BookingMetricsPort metrics;
 
   public MaterializeBookingHandler(
       BookingRepository repository,
@@ -24,11 +27,22 @@ public final class MaterializeBookingHandler {
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, messaging, idGenerator, transactions, clock, BookingMetricsPort.noop());
+  }
+
+  public MaterializeBookingHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      BookingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.messaging = Objects.requireNonNull(messaging, "messaging required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public MaterializeBookingResult handle(MaterializeBookingCommand command) {
@@ -69,57 +83,16 @@ public final class MaterializeBookingHandler {
                   command.checkInClosesAt(),
                   now);
           Booking saved = repository.save(created);
+          metrics.recordBookingTransition(saved.bookingStatus().name());
           messaging.appendTimeline(
               idGenerator.nextId(),
               saved.id(),
               "BOOKING_MATERIALIZED",
               "Frozen terms locked for reservation " + saved.reservationId(),
               now);
-          StringBuilder linesJson = new StringBuilder("[");
-          boolean firstLine = true;
-          for (var line : saved.lines()) {
-            if (!firstLine) {
-              linesJson.append(',');
-            }
-            firstLine = false;
-            linesJson
-                .append("{\"lineIndex\":")
-                .append(line.lineIndex())
-                .append(",\"offerId\":\"")
-                .append(line.offerId())
-                .append("\",\"categoryId\":\"")
-                .append(line.categoryId())
-                .append("\",\"quantity\":")
-                .append(line.quantity())
-                .append(",\"unitPriceMinor\":")
-                .append(line.unitPriceMinor())
-                .append(",\"lineTotalMinor\":")
-                .append(line.lineTotalMinor())
-                .append(",\"currency\":\"")
-                .append(line.currency())
-                .append("\"}");
-          }
-          linesJson.append(']');
-          String payload =
-              "{\"bookingId\":\""
-                  + saved.id()
-                  + "\",\"reservationId\":\""
-                  + saved.reservationId()
-                  + "\",\"performanceId\":\""
-                  + saved.performanceId()
-                  + "\",\"customerId\":\""
-                  + saved.customerId()
-                  + "\",\"amountMinor\":"
-                  + saved.totalAmountMinor()
-                  + ",\"amountMinorUnits\":"
-                  + saved.totalAmountMinor()
-                  + ",\"currency\":\""
-                  + saved.currency()
-                  + "\",\"checkoutDeadline\":\""
-                  + saved.checkoutDeadline()
-                  + "\",\"lines\":"
-                  + linesJson
-                  + "}";
+          String canonicalPayload =
+              BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                  saved, now, true, null, null, null, null);
           messaging.enqueueOutbox(
               idGenerator.nextId(),
               "Booking",
@@ -129,9 +102,9 @@ public final class MaterializeBookingHandler {
               "SQS",
               "payment.commands.fifo",
               "booking:" + saved.id(),
+              idGenerator.nextId(),
               opId,
-              opId,
-              payload,
+              canonicalPayload,
               now);
           messaging.enqueueOutbox(
               idGenerator.nextId(),
@@ -140,11 +113,11 @@ public final class MaterializeBookingHandler {
               saved.version(),
               "BookingMaterialized",
               "KAFKA",
-              "booking.events",
+              "ticketing.booking.events.v1",
               saved.id().toString(),
+              idGenerator.nextId(),
               opId,
-              opId,
-              payload,
+              canonicalPayload,
               now);
           return new MaterializeBookingResult(
               saved.id(),

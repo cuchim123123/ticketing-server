@@ -61,6 +61,7 @@ final class InventoryCommandDispatcherWorker {
   private final ObjectMapper objectMapper;
   private final InventoryCommandPayloadMapper payloadMapper;
   private final InventoryBarrierCoordinator barrierCoordinator;
+  private final InventoryCommandBatchGuard batchGuard;
   private final String commandsQueueName;
   private final String catalogRepliesQueueName;
   private final String campaignRepliesQueueName;
@@ -113,6 +114,7 @@ final class InventoryCommandDispatcherWorker {
             bookingCommandsQueueName,
             catalogRepliesQueueName,
             drainPersistenceAction);
+    this.batchGuard = new InventoryCommandBatchGuard(journalStore, sqsSupport, clock);
     this.commandsQueueName = Objects.requireNonNull(commandsQueueName);
     this.catalogRepliesQueueName = Objects.requireNonNull(catalogRepliesQueueName);
     this.campaignRepliesQueueName = Objects.requireNonNull(campaignRepliesQueueName);
@@ -125,37 +127,50 @@ final class InventoryCommandDispatcherWorker {
 
   void runQueueStep(String queueName) {
     try {
-      for (Message msg : sqsSupport.receiveMessages(queueName, 10, 1)) {
-        if (handleCommandMessage(msg.body())) {
-          sqsSupport.deleteMessage(queueName, msg.receiptHandle());
-        }
+      List<Message> messages = sqsSupport.receiveMessages(queueName, 10, 1);
+      if (messages.isEmpty()) {
+        return;
       }
+      batchGuard.processBatch(queueName, messages, this::dispatchWithDisposition);
     } catch (Throwable ex) {
       LOGGER.warn("Inventory SQS consumer cycle error queue={}: {}", queueName, ex.getMessage());
     }
   }
 
   boolean handleCommandMessage(String body) {
+    return dispatchWithDisposition(body).disposition()
+        == InventoryCommandBatchGuard.CommandDisposition.SUCCEEDED;
+  }
+
+  InventoryCommandBatchGuard.DispatchOutcome dispatchWithDisposition(String body) {
     JsonNode root;
     try {
       root = objectMapper.readTree(body);
     } catch (JsonProcessingException ex) {
-      LOGGER.error("Unparseable inventory command JSON (leaving for DLQ): {}", ex.getMessage());
-      return false;
+      LOGGER.error("Unparseable inventory command JSON: {}", ex.getMessage());
+      return InventoryCommandBatchGuard.DispatchOutcome.permanentPoison(
+          "MALFORMED", ex.getMessage());
     }
 
+    String type = root.path("commandType").asText(root.path("eventType").asText(""));
     try {
-      String type = root.path("commandType").asText(root.path("eventType").asText(""));
       JsonNode payload =
           root.has("payload") && root.get("payload").isObject() ? root.get("payload") : root;
       String opId = root.path("operationId").asText("");
       if (opId.isBlank()) {
         opId = "cmd-" + UUID.nameUUIDFromBytes(body.getBytes(StandardCharsets.UTF_8));
       }
-      return dispatchCommand(type, opId, payload);
-    } catch (JsonProcessingException | RuntimeException ex) {
-      LOGGER.error("Inventory SQS command failed (will NOT delete): {}", ex.getMessage());
-      return false;
+      if (!dispatchCommand(type, opId, payload)) {
+        return InventoryCommandBatchGuard.DispatchOutcome.permanentPoison(
+            type, "Unknown inventory commandType=" + type);
+      }
+      return InventoryCommandBatchGuard.DispatchOutcome.succeeded(type);
+    } catch (JsonProcessingException | IllegalArgumentException ex) {
+      LOGGER.error("Permanent invalid inventory SQS command type={}: {}", type, ex.getMessage());
+      return InventoryCommandBatchGuard.DispatchOutcome.permanentPoison(type, ex.getMessage());
+    } catch (RuntimeException ex) {
+      LOGGER.error("Transient inventory SQS command failure type={}: {}", type, ex.getMessage());
+      return InventoryCommandBatchGuard.DispatchOutcome.transientFailure(type, ex.getMessage());
     }
   }
 

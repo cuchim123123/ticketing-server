@@ -22,14 +22,23 @@ public class PaymentSchedulerLeaseJpaEntity {
   @Column(name = "updated_at", nullable = false)
   private Instant updatedAt;
 
+  @Column(name = "fence_epoch", nullable = false)
+  private long fenceEpoch;
+
   protected PaymentSchedulerLeaseJpaEntity() {}
 
   public PaymentSchedulerLeaseJpaEntity(
       String leaseName, String ownerId, Instant expiresAt, Instant updatedAt) {
+    this(leaseName, ownerId, expiresAt, updatedAt, 1L);
+  }
+
+  public PaymentSchedulerLeaseJpaEntity(
+      String leaseName, String ownerId, Instant expiresAt, Instant updatedAt, long fenceEpoch) {
     this.leaseName = leaseName;
     this.ownerId = ownerId;
     this.expiresAt = expiresAt;
     this.updatedAt = updatedAt;
+    this.fenceEpoch = fenceEpoch;
   }
 
   public String getLeaseName() {
@@ -44,9 +53,15 @@ public class PaymentSchedulerLeaseJpaEntity {
     return expiresAt;
   }
 
-  public void renew(String ownerId, Instant expiresAt, Instant updatedAt) {
+  public long getFenceEpoch() {
+    return fenceEpoch;
+  }
+
+  public long renew(String ownerId, Instant expiresAt, Instant updatedAt) {
     this.ownerId = ownerId;
     this.expiresAt = expiresAt;
     this.updatedAt = updatedAt;
+    this.fenceEpoch = this.fenceEpoch + 1L;
+    return this.fenceEpoch;
   }
 }

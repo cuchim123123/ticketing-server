@@ -1,6 +1,5 @@
 package ticketing.inventoryreservation.configuration;
 
-import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
@@ -25,12 +24,14 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryMetricsPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneGroupParallelRunnerPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getreservationoperation.GetReservationOperationHandler;
-import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.metrics.InventoryGaugeRefresher;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.metrics.MicrometerInventoryMetricsAdapter;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.ownership.LeaseOwnershipCoordinator;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.publisher.OrderedLaneMutationPublisher;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.BoundedLaneGroupParallelRunner;
@@ -52,6 +53,33 @@ public class InventoryModuleConfiguration {
   @Bean(destroyMethod = "close")
   BoundedLaneGroupParallelRunner laneGroupParallelRunner() {
     return new BoundedLaneGroupParallelRunner(4);
+  }
+
+  @Bean
+  InventoryMetricsPort inventoryMetricsPort(MeterRegistry meterRegistry) {
+    return new MicrometerInventoryMetricsAdapter(meterRegistry);
+  }
+
+  @Bean
+  InventoryGaugeRefresher inventoryGaugeRefresher(
+      InventoryJournalStorePort journalStore, MeterRegistry meterRegistry) {
+    InventoryGaugeRefresher refresher = new InventoryGaugeRefresher(journalStore);
+    Gauge.builder(
+            "ticketing_inventory_lanes_quarantined",
+            refresher,
+            InventoryGaugeRefresher::lanesQuarantined)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_poison_staging_records",
+            refresher,
+            InventoryGaugeRefresher::poisonStagingRecords)
+        .register(meterRegistry);
+    Gauge.builder(
+            "ticketing_inventory_sequence_gap_count",
+            refresher,
+            InventoryGaugeRefresher::sequenceGapCount)
+        .register(meterRegistry);
+    return refresher;
   }
 
   @Bean
@@ -103,9 +131,8 @@ public class InventoryModuleConfiguration {
     Gauge.builder(
             "ticketing_inventory_pending_handoff_oldest_seconds",
             publisher,
-            p -> p.totalEstimatedPendingOutbox() > 0 ? p.averageSqsAckMillis() / 1000.0 : 0.0)
+            OrderedLaneMutationPublisher::oldestPendingAgeSeconds)
         .register(meterRegistry);
-    Counter.builder("ticketing_inventory_conservation_violations").register(meterRegistry);
     return publisher;
   }
 
@@ -213,44 +240,18 @@ public class InventoryModuleConfiguration {
       InventoryIdGenerator idGenerator,
       DurableMutationPublisherPort publisher,
       LaneGroupParallelRunnerPort laneGroupParallelRunner,
-      Clock clock,
-      MeterRegistry meterRegistry) {
-    ProcessHandoffHandler handler =
-        new ProcessHandoffHandler(
-            fifoQueue,
-            journalStore,
-            reconstructor,
-            idGenerator,
-            clock,
-            ProcessHandoffHandler.DEFAULT_SNAPSHOT_INTERVAL,
-            publisher,
-            laneGroupParallelRunner);
-    Gauge.builder(
-            "ticketing_inventory_lanes_quarantined",
-            journalStore,
-            store ->
-                store.listAllLeases().stream()
-                    .filter(l -> l.state() == LaneLifecycleState.QUARANTINED)
-                    .count())
-        .register(meterRegistry);
-    Gauge.builder(
-            "ticketing_inventory_poison_staging_records",
-            journalStore,
-            store ->
-                store.listAllLeases().stream()
-                    .mapToLong(l -> store.listPoisonMessages(l.laneKey()).size())
-                    .sum())
-        .register(meterRegistry);
-    Gauge.builder(
-            "ticketing_inventory_sequence_gap_count",
-            journalStore,
-            store ->
-                store.listAllLeases().stream()
-                    .flatMap(l -> store.listPoisonMessages(l.laneKey()).stream())
-                    .filter(p -> p.reason() != null && p.reason().contains("GAP"))
-                    .count())
-        .register(meterRegistry);
-    return handler;
+      InventoryMetricsPort inventoryMetrics,
+      Clock clock) {
+    return new ProcessHandoffHandler(
+        fifoQueue,
+        journalStore,
+        reconstructor,
+        idGenerator,
+        clock,
+        ProcessHandoffHandler.DEFAULT_SNAPSHOT_INTERVAL,
+        publisher,
+        laneGroupParallelRunner,
+        inventoryMetrics);
   }
 
   @Bean
@@ -263,6 +264,7 @@ public class InventoryModuleConfiguration {
       DurableMutationPublisherPort publisher,
       InventoryIdGenerator idGenerator,
       LaneOwnershipPort ownership,
+      InventoryMetricsPort inventoryMetrics,
       Clock clock) {
     return new RecoverLaneHandler(
         laneEngine,
@@ -273,7 +275,8 @@ public class InventoryModuleConfiguration {
         publisher,
         idGenerator,
         ownership.clockSkewMargin(),
-        clock);
+        clock,
+        inventoryMetrics);
   }
 
   @Bean

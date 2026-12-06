@@ -62,6 +62,9 @@ public class CatalogOutboxJpaEntity {
   @Column(name = "published_at")
   private Instant publishedAt;
 
+  @Column(name = "group_sequence", nullable = false)
+  private long groupSequence;
+
   protected CatalogOutboxJpaEntity() {}
 
   public CatalogOutboxJpaEntity(
@@ -77,6 +80,36 @@ public class CatalogOutboxJpaEntity {
       UUID correlationId,
       String payloadJson,
       Instant occurredAt) {
+    this(
+        id,
+        aggregateType,
+        aggregateId,
+        aggregateVersion,
+        eventType,
+        destinationType,
+        topicOrQueue,
+        partitionOrGroupKey,
+        0L,
+        operationId,
+        correlationId,
+        payloadJson,
+        occurredAt);
+  }
+
+  public CatalogOutboxJpaEntity(
+      UUID id,
+      String aggregateType,
+      UUID aggregateId,
+      long aggregateVersion,
+      String eventType,
+      String destinationType,
+      String topicOrQueue,
+      String partitionOrGroupKey,
+      long groupSequence,
+      UUID operationId,
+      UUID correlationId,
+      String payloadJson,
+      Instant occurredAt) {
     this.id = id;
     this.aggregateType = aggregateType;
     this.aggregateId = aggregateId;
@@ -86,6 +119,7 @@ public class CatalogOutboxJpaEntity {
     this.destinationType = destinationType;
     this.topicOrQueue = topicOrQueue;
     this.partitionOrGroupKey = partitionOrGroupKey;
+    this.groupSequence = groupSequence;
     this.operationId = operationId;
     this.correlationId = correlationId;
     this.payloadJson = payloadJson;
@@ -93,6 +127,10 @@ public class CatalogOutboxJpaEntity {
     this.status = "PENDING";
     this.attemptCount = 0;
     this.nextAttemptAt = occurredAt;
+  }
+
+  public long getGroupSequence() {
+    return groupSequence;
   }
 
   public UUID getId() {

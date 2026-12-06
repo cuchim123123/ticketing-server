@@ -62,6 +62,9 @@ public class PaymentOutboxJpaEntity {
   @Column(name = "next_attempt_at", nullable = false)
   private Instant nextAttemptAt;
 
+  @Column(name = "group_sequence", nullable = false)
+  private long groupSequence;
+
   protected PaymentOutboxJpaEntity() {}
 
   public PaymentOutboxJpaEntity(
@@ -76,6 +79,34 @@ public class PaymentOutboxJpaEntity {
       UUID operationId,
       String payloadJson,
       Instant occurredAt) {
+    this(
+        id,
+        aggregateType,
+        aggregateId,
+        aggregateVersion,
+        eventType,
+        destinationType,
+        topicOrQueue,
+        partitionOrGroupKey,
+        0L,
+        operationId,
+        payloadJson,
+        occurredAt);
+  }
+
+  public PaymentOutboxJpaEntity(
+      UUID id,
+      String aggregateType,
+      UUID aggregateId,
+      long aggregateVersion,
+      String eventType,
+      String destinationType,
+      String topicOrQueue,
+      String partitionOrGroupKey,
+      long groupSequence,
+      UUID operationId,
+      String payloadJson,
+      Instant occurredAt) {
     this.id = id;
     this.aggregateType = aggregateType;
     this.aggregateId = aggregateId;
@@ -85,6 +116,7 @@ public class PaymentOutboxJpaEntity {
     this.destinationType = destinationType;
     this.topicOrQueue = topicOrQueue;
     this.partitionOrGroupKey = partitionOrGroupKey;
+    this.groupSequence = groupSequence;
     this.operationId = operationId;
     this.correlationId = operationId;
     this.payloadJson = payloadJson;
@@ -92,6 +124,10 @@ public class PaymentOutboxJpaEntity {
     this.status = "PENDING";
     this.attemptCount = 0;
     this.nextAttemptAt = occurredAt;
+  }
+
+  public long getGroupSequence() {
+    return groupSequence;
   }
 
   public UUID getId() {

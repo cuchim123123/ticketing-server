@@ -9,6 +9,7 @@ import ticketing.payment.modules.payment.application.exceptions.PaymentAccessDen
 import ticketing.payment.modules.payment.application.exceptions.PaymentProviderUnavailableException;
 import ticketing.payment.modules.payment.application.exceptions.PaymentSessionNotFoundException;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentIdGenerator;
+import ticketing.payment.modules.payment.application.ports.outbound.PaymentMetricsPort;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderPort;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentProviderRegistry;
 import ticketing.payment.modules.payment.application.ports.outbound.PaymentSessionRepository;
@@ -34,6 +35,7 @@ public final class InitiateAttemptHandler {
   private final PaymentIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final PaymentMetricsPort metrics;
 
   public InitiateAttemptHandler(
       PaymentSessionRepository repository,
@@ -41,11 +43,22 @@ public final class InitiateAttemptHandler {
       PaymentIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, providerRegistry, idGenerator, transactions, clock, PaymentMetricsPort.noop());
+  }
+
+  public InitiateAttemptHandler(
+      PaymentSessionRepository repository,
+      PaymentProviderRegistry providerRegistry,
+      PaymentIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      PaymentMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.providerRegistry = Objects.requireNonNull(providerRegistry, "providerRegistry required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public InitiateAttemptResult handle(InitiateAttemptCommand command) {
@@ -142,6 +155,7 @@ public final class InitiateAttemptHandler {
                       now);
               attempt.markDispatching(now);
               repository.save(session);
+              metrics.recordAttempt(adapter.capabilities().providerCode().value(), "initiated");
               return new RegisteredContext(
                   session.id().value(), attempt.id(), session.amount(), adapter, null);
             });

@@ -1,6 +1,8 @@
 package ticketing.campaign.modules.campaign.infrastructure.persistence.postgres;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -10,15 +12,29 @@ import ticketing.campaign.modules.campaign.application.models.CampaignOutboxSumm
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignLifecyclePort;
 
 public final class JpaCampaignLifecycleAdapter implements CampaignLifecyclePort {
+  private static final String CANONICAL_CAMPAIGN_TOPIC = "ticketing.campaign.events.v1";
+
   private final SpringDataCampaignOutboxRepository outboxRepository;
+  private final SpringDataCampaignOutboxGroupCursorRepository sqsCursorRepository;
+  private final SpringDataCampaignKafkaOutboxRepository kafkaOutboxRepository;
+  private final SpringDataCampaignKafkaOutboxCursorRepository kafkaCursorRepository;
   private final SpringDataCampaignInboxRepository inboxRepository;
   private final SpringDataCampaignBarrierRepository barrierRepository;
 
   public JpaCampaignLifecycleAdapter(
       SpringDataCampaignOutboxRepository outboxRepository,
+      SpringDataCampaignOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCampaignKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCampaignKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataCampaignInboxRepository inboxRepository,
       SpringDataCampaignBarrierRepository barrierRepository) {
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
+    this.sqsCursorRepository =
+        Objects.requireNonNull(sqsCursorRepository, "sqsCursorRepository required");
+    this.kafkaOutboxRepository =
+        Objects.requireNonNull(kafkaOutboxRepository, "kafkaOutboxRepository required");
+    this.kafkaCursorRepository =
+        Objects.requireNonNull(kafkaCursorRepository, "kafkaCursorRepository required");
     this.inboxRepository = Objects.requireNonNull(inboxRepository, "inboxRepository required");
     this.barrierRepository =
         Objects.requireNonNull(barrierRepository, "barrierRepository required");
@@ -27,12 +43,7 @@ public final class JpaCampaignLifecycleAdapter implements CampaignLifecyclePort 
   @Override
   public boolean recordInboxOnce(
       UUID messageId, String producer, UUID operationId, String messageType, Instant now) {
-    if (inboxRepository.existsById(messageId)) {
-      return false;
-    }
-    inboxRepository.saveAndFlush(
-        new CampaignInboxJpaEntity(messageId, producer, operationId, messageType, now));
-    return true;
+    return inboxRepository.insertIgnore(messageId, producer, operationId, messageType, now) > 0;
   }
 
   @Override
@@ -49,6 +60,30 @@ public final class JpaCampaignLifecycleAdapter implements CampaignLifecyclePort 
       UUID correlationId,
       String payloadJson,
       Instant now) {
+    if ("KAFKA".equalsIgnoreCase(destinationType)) {
+      long seq = kafkaCursorRepository.allocateNextSequence(partitionOrGroupKey, now);
+      String topic =
+          (topicOrQueue == null || topicOrQueue.isBlank() || "campaign.events".equals(topicOrQueue))
+              ? CANONICAL_CAMPAIGN_TOPIC
+              : topicOrQueue;
+      String enriched = enrichKafkaPayload(payloadJson, eventType, id, seq, now);
+      kafkaOutboxRepository.saveAndFlush(
+          new CampaignKafkaOutboxJpaEntity(
+              id,
+              aggregateType,
+              aggregateId,
+              aggregateVersion,
+              eventType,
+              topic,
+              partitionOrGroupKey,
+              seq,
+              operationId,
+              correlationId,
+              enriched,
+              now));
+      return;
+    }
+    long seq = sqsCursorRepository.allocateNextSequence(partitionOrGroupKey, now);
     outboxRepository.saveAndFlush(
         new CampaignOutboxJpaEntity(
             id,
@@ -59,6 +94,7 @@ public final class JpaCampaignLifecycleAdapter implements CampaignLifecyclePort 
             destinationType,
             topicOrQueue,
             partitionOrGroupKey,
+            seq,
             operationId,
             correlationId,
             payloadJson,
@@ -86,19 +122,73 @@ public final class JpaCampaignLifecycleAdapter implements CampaignLifecyclePort 
 
   @Override
   public List<CampaignOutboxSummary> listOutboxEventsForAggregate(UUID aggregateId) {
-    return outboxRepository.findByAggregateIdOrderByOccurredAtAsc(aggregateId).stream()
-        .map(
-            row ->
-                new CampaignOutboxSummary(
-                    row.getId(),
-                    row.getEventType(),
-                    row.getDestinationType(),
-                    row.getTopicOrQueue(),
-                    row.getPartitionOrGroupKey(),
-                    row.getOperationId(),
-                    row.getPayloadJson(),
-                    row.getStatus(),
-                    row.getOccurredAt()))
-        .toList();
+    List<CampaignOutboxSummary> merged = new ArrayList<>();
+    for (CampaignOutboxJpaEntity row :
+        outboxRepository.findByAggregateIdOrderByOccurredAtAsc(aggregateId)) {
+      merged.add(
+          new CampaignOutboxSummary(
+              row.getId(),
+              row.getEventType(),
+              row.getDestinationType(),
+              row.getTopicOrQueue(),
+              row.getPartitionOrGroupKey(),
+              row.getOperationId(),
+              row.getPayloadJson(),
+              row.getStatus(),
+              row.getOccurredAt()));
+    }
+    for (CampaignKafkaOutboxJpaEntity row :
+        kafkaOutboxRepository.findByAggregateIdOrderByOccurredAtAscGroupSequenceAsc(aggregateId)) {
+      merged.add(
+          new CampaignOutboxSummary(
+              row.getId(),
+              row.getEventType(),
+              "KAFKA",
+              row.getTopic(),
+              row.getPartitionKey(),
+              row.getOperationId(),
+              row.getPayloadJson(),
+              row.getPublishedAt() != null ? "PUBLISHED" : "PENDING",
+              row.getOccurredAt()));
+    }
+    merged.sort(Comparator.comparing(CampaignOutboxSummary::occurredAt));
+    return List.copyOf(merged);
+  }
+
+  private static String enrichKafkaPayload(
+      String payloadJson, String eventType, UUID outboxId, long seq, Instant occurredAt) {
+    String trimmed = payloadJson == null ? "{}" : payloadJson.trim();
+    if (!trimmed.startsWith("{") || trimmed.length() < 2) {
+      return payloadJson;
+    }
+    StringBuilder prefix = new StringBuilder("{");
+    if (!trimmed.contains("\"eventType\"")) {
+      prefix.append("\"eventType\":\"").append(eventType).append('"');
+    }
+    if (!trimmed.contains("\"outboxEventId\"")) {
+      if (prefix.length() > 1) {
+        prefix.append(',');
+      }
+      prefix.append("\"outboxEventId\":\"").append(outboxId).append('"');
+    }
+    if (!trimmed.contains("\"sourceVersion\"")) {
+      if (prefix.length() > 1) {
+        prefix.append(',');
+      }
+      prefix.append("\"sourceVersion\":").append(seq);
+    }
+    if (!trimmed.contains("\"occurredAt\"")) {
+      if (prefix.length() > 1) {
+        prefix.append(',');
+      }
+      prefix.append("\"occurredAt\":\"").append(occurredAt).append('"');
+    }
+    if (trimmed.equals("{}")) {
+      return prefix.append('}').toString();
+    }
+    if (prefix.length() > 1) {
+      prefix.append(',');
+    }
+    return prefix.append(trimmed.substring(1)).toString();
   }
 }

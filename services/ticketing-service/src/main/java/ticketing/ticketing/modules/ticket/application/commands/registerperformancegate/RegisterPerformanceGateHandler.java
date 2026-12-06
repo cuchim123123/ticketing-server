@@ -25,6 +25,26 @@ public final class RegisterPerformanceGateHandler {
     Instant now = clock.instant();
     return transactions.execute(
         () -> {
+          if (command.messageId() != null) {
+            boolean fresh =
+                repository.recordInboxOnce(
+                    command.messageId(),
+                    "event-catalog-service",
+                    command.operationId() != null ? command.operationId() : command.messageId(),
+                    "RegisterPerformanceGate",
+                    now);
+            if (!fresh) {
+              PerformanceGate existing = repository.findGate(command.performanceId()).orElse(null);
+              if (existing != null) {
+                return new RegisterPerformanceGateResult(
+                    existing.performanceId(),
+                    existing.gateStatus().name(),
+                    existing.checkInOpensAt(),
+                    existing.checkInClosesAt(),
+                    existing.updatedAt());
+              }
+            }
+          }
           PerformanceGate gate =
               repository
                   .findGateForUpdate(command.performanceId())

@@ -27,7 +27,7 @@ create_fifo_queue_with_dlq() {
     --query QueueUrl --output text)"
   dlq_arn="$(aws --endpoint-url="$AWS_ENDPOINT" sqs get-queue-attributes \
     --queue-url "$dlq_url" --attribute-names QueueArn --query Attributes.QueueArn --output text)"
-  attrs="{\"FifoQueue\":\"true\",\"ContentBasedDeduplication\":\"false\",\"VisibilityTimeout\":\"60\",\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"5\\\"}\"}"
+  attrs="{\"FifoQueue\":\"true\",\"ContentBasedDeduplication\":\"false\",\"VisibilityTimeout\":\"60\",\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"$dlq_arn\\\",\\\"maxReceiveCount\\\":\\\"1000\\\"}\"}"
   aws --endpoint-url="$AWS_ENDPOINT" sqs create-queue \
     --queue-name "$name" \
     --attributes "$attrs" >/dev/null

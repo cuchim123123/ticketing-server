@@ -64,12 +64,17 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
     membershipOps.incrementEligibilityVersion(customerId, joinedAt);
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
+    String partitionKey = customerId.toString();
+    long seq = membershipOps.allocateKafkaOutboxSequence(partitionKey, joinedAt);
     membershipOps.insertOutbox(
         GroupUuidGenerator.nextUuidV7(),
+        "CustomerGroupMembership",
         customerId,
         nextVersion,
         "CustomerGroupMembershipChanged",
-        buildPayload(groupId.value(), customerId, "ADDED", nextVersion),
+        partitionKey,
+        seq,
+        buildPayload(groupId.value(), customerId, "ADDED", nextVersion, joinedAt),
         joinedAt);
     return true;
   }
@@ -82,12 +87,17 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
     membershipOps.incrementEligibilityVersion(customerId, removedAt);
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
+    String partitionKey = customerId.toString();
+    long seq = membershipOps.allocateKafkaOutboxSequence(partitionKey, removedAt);
     membershipOps.insertOutbox(
         GroupUuidGenerator.nextUuidV7(),
+        "CustomerGroupMembership",
         customerId,
         nextVersion,
         "CustomerGroupMembershipChanged",
-        buildPayload(groupId.value(), customerId, "REMOVED", nextVersion),
+        partitionKey,
+        seq,
+        buildPayload(groupId.value(), customerId, "REMOVED", nextVersion, removedAt),
         removedAt);
     return true;
   }
@@ -100,30 +110,42 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
       membershipOps.incrementEligibilityVersion(customerId, archivedAt);
       Long version = membershipOps.findEligibilityVersion(customerId);
       long nextVersion = version == null ? 1L : version;
+      String partitionKey = customerId.toString();
+      long seq = membershipOps.allocateKafkaOutboxSequence(partitionKey, archivedAt);
       membershipOps.insertOutbox(
           GroupUuidGenerator.nextUuidV7(),
+          "CustomerGroupMembership",
           customerId,
           nextVersion,
           "CustomerGroupMembershipChanged",
-          buildPayload(groupId.value(), customerId, "GROUP_ARCHIVED", nextVersion),
+          partitionKey,
+          seq,
+          buildPayload(groupId.value(), customerId, "GROUP_ARCHIVED", nextVersion, archivedAt),
           archivedAt);
     }
+    String groupKey = groupId.value().toString();
+    long seq = membershipOps.allocateKafkaOutboxSequence(groupKey, archivedAt);
     membershipOps.insertOutbox(
         GroupUuidGenerator.nextUuidV7(),
+        "CustomerGroup",
         groupId.value(),
         1L,
         "CustomerGroupArchived",
-        "{\"groupId\":\""
+        groupKey,
+        seq,
+        "{\"eventType\":\"CustomerGroupArchived\",\"groupId\":\""
             + groupId.value()
             + "\",\"affectedMemberCount\":"
             + memberIds.size()
-            + "}",
+            + ",\"occurredAt\":\""
+            + archivedAt
+            + "\"}",
         archivedAt);
   }
 
   private static String buildPayload(
-      UUID groupId, UUID customerId, String action, long eligibilityVersion) {
-    return "{\"groupId\":\""
+      UUID groupId, UUID customerId, String action, long eligibilityVersion, Instant occurredAt) {
+    return "{\"eventType\":\"CustomerGroupMembershipChanged\",\"groupId\":\""
         + groupId
         + "\",\"customerId\":\""
         + customerId
@@ -131,6 +153,8 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
         + action
         + "\",\"eligibilityVersion\":"
         + eligibilityVersion
-        + "}";
+        + ",\"occurredAt\":\""
+        + occurredAt
+        + "\"}";
   }
 }

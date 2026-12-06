@@ -15,6 +15,7 @@ import ticketing.projection.modules.readmodel.application.models.BookingStreamEv
 import ticketing.projection.modules.readmodel.application.models.CampaignProjectionView;
 import ticketing.projection.modules.readmodel.application.models.EventListingView;
 import ticketing.projection.modules.readmodel.application.models.OfferAvailabilityView;
+import ticketing.projection.modules.readmodel.application.models.ProjectionOutboxTask;
 import ticketing.projection.modules.readmodel.application.ports.outbound.ProjectionStorePort;
 
 public final class InMemoryGenerationProjectionStore implements ProjectionStorePort {
@@ -25,6 +26,10 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
   private final Map<UUID, Long> privacyTombstones = new ConcurrentHashMap<>();
   private final Map<UUID, AtomicLong> bookingSequences = new ConcurrentHashMap<>();
   private final Map<UUID, List<BookingStreamEvent>> bookingEventLogs = new ConcurrentHashMap<>();
+  private final Map<String, StoredOutboxTask> outboxTasks = new ConcurrentHashMap<>();
+
+  private record StoredOutboxTask(
+      ProjectionOutboxTask task, String status, String leaseOwner, Instant leaseUntil) {}
 
   public InMemoryGenerationProjectionStore() {
     buckets.put(1L, new GenerationBucket());
@@ -38,6 +43,88 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
   @Override
   public boolean markEventProcessedOnce(UUID eventId) {
     return processedEvents.add(eventId);
+  }
+
+  @Override
+  public void enqueueOutboxTask(ProjectionOutboxTask task) {
+    outboxTasks.putIfAbsent(
+        task.taskId(), new StoredOutboxTask(task, "PENDING", "", Instant.EPOCH));
+  }
+
+  @Override
+  public List<ProjectionOutboxTask> claimPendingOutboxTasks(
+      String ownerId, Instant now, int leaseSeconds, int limit) {
+    List<ProjectionOutboxTask> claimed = new ArrayList<>();
+    List<StoredOutboxTask> candidates =
+        outboxTasks.values().stream()
+            .filter(t -> "PENDING".equals(t.status()))
+            .filter(t -> !t.leaseUntil().isAfter(now) || ownerId.equals(t.leaseOwner()))
+            .sorted(Comparator.comparing(t -> t.task().occurredAt()))
+            .toList();
+    for (StoredOutboxTask cand : candidates) {
+      if (claimed.size() >= Math.max(1, limit)) {
+        break;
+      }
+      StoredOutboxTask updated =
+          outboxTasks.computeIfPresent(
+              cand.task().taskId(),
+              (id, cur) -> {
+                if (!"PENDING".equals(cur.status())) {
+                  return cur;
+                }
+                if (cur.leaseUntil().isAfter(now) && !ownerId.equals(cur.leaseOwner())) {
+                  return cur;
+                }
+                return new StoredOutboxTask(
+                    cur.task(), "PENDING", ownerId, now.plusSeconds(Math.max(5, leaseSeconds)));
+              });
+      if (updated != null
+          && ownerId.equals(updated.leaseOwner())
+          && "PENDING".equals(updated.status())) {
+        claimed.add(updated.task());
+      }
+    }
+    return List.copyOf(claimed);
+  }
+
+  @Override
+  public void markOutboxTaskCompleted(String taskId) {
+    outboxTasks.computeIfPresent(
+        taskId, (id, cur) -> new StoredOutboxTask(cur.task(), "COMPLETED", "", Instant.EPOCH));
+  }
+
+  @Override
+  public void recordOutboxTaskFailure(
+      String taskId, String errorMessage, Instant now, int maxAttempts) {
+    outboxTasks.computeIfPresent(
+        taskId,
+        (id, cur) -> {
+          if (!"PENDING".equals(cur.status())) {
+            return cur;
+          }
+          int nextAttempts = cur.task().attempts() + 1;
+          ProjectionOutboxTask nextTask =
+              new ProjectionOutboxTask(
+                  cur.task().taskId(),
+                  cur.task().taskType(),
+                  cur.task().targetKey(),
+                  cur.task().version(),
+                  cur.task().payloadJson(),
+                  cur.task().bookingId(),
+                  cur.task().streamSequence(),
+                  cur.task().eventType(),
+                  cur.task().occurredAt(),
+                  nextAttempts);
+          String nextStatus = nextAttempts >= Math.max(1, maxAttempts) ? "POISON" : "PENDING";
+          return new StoredOutboxTask(nextTask, nextStatus, "", Instant.EPOCH);
+        });
+  }
+
+  public List<ProjectionOutboxTask> listPendingOutboxTasks() {
+    return outboxTasks.values().stream()
+        .filter(t -> "PENDING".equals(t.status()))
+        .map(StoredOutboxTask::task)
+        .toList();
   }
 
   @Override

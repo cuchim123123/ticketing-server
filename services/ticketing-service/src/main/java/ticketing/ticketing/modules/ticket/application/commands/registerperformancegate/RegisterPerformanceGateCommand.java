@@ -8,4 +8,22 @@ public record RegisterPerformanceGateCommand(
     Instant checkInOpensAt,
     Instant checkInClosesAt,
     boolean cancellationEnabled,
-    Instant cancellationDeadline) {}
+    Instant cancellationDeadline,
+    UUID messageId,
+    UUID operationId) {
+  public RegisterPerformanceGateCommand(
+      UUID performanceId,
+      Instant checkInOpensAt,
+      Instant checkInClosesAt,
+      boolean cancellationEnabled,
+      Instant cancellationDeadline) {
+    this(
+        performanceId,
+        checkInOpensAt,
+        checkInClosesAt,
+        cancellationEnabled,
+        cancellationDeadline,
+        null,
+        null);
+  }
+}

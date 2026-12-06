@@ -6,8 +6,10 @@ import java.util.Objects;
 import java.util.UUID;
 import ticketing.booking.modules.booking.application.exceptions.BookingAccessDeniedException;
 import ticketing.booking.modules.booking.application.exceptions.BookingNotFoundException;
+import ticketing.booking.modules.booking.application.models.BookingEventPayloadFactory;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.modules.booking.domain.entities.CancellationIntent;
@@ -21,6 +23,7 @@ public final class RequestPaidCancellationHandler {
   private final BookingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final BookingMetricsPort metrics;
 
   public RequestPaidCancellationHandler(
       BookingRepository repository,
@@ -28,11 +31,22 @@ public final class RequestPaidCancellationHandler {
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, messaging, idGenerator, transactions, clock, BookingMetricsPort.noop());
+  }
+
+  public RequestPaidCancellationHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      BookingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.messaging = Objects.requireNonNull(messaging, "messaging required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public RequestPaidCancellationResult handle(RequestPaidCancellationCommand command) {
@@ -41,7 +55,7 @@ public final class RequestPaidCancellationHandler {
     String reason =
         command.reason() == null || command.reason().isBlank()
             ? "CUSTOMER_CANCELLED"
-            : command.reason().trim().replace("\"", "");
+            : BookingEventPayloadFactory.escapeJson(command.reason().trim());
     return transactions.execute(
         () -> {
           Booking booking =
@@ -58,6 +72,7 @@ public final class RequestPaidCancellationHandler {
           booking.requestPaidCancellation(now);
           Booking saved = repository.save(booking);
           if (firstRequest) {
+            metrics.recordBookingTransition(saved.bookingStatus().name());
             if (repository.findCancellationIntent(saved.id()).isEmpty()) {
               repository.saveCancellationIntent(
                   new CancellationIntent(
@@ -68,7 +83,7 @@ public final class RequestPaidCancellationHandler {
                       reason,
                       false));
             }
-            UUID opId = idGenerator.nextId();
+            UUID corrId = idGenerator.nextId();
             messaging.appendTimeline(
                 idGenerator.nextId(),
                 saved.id(),
@@ -83,9 +98,9 @@ public final class RequestPaidCancellationHandler {
                 "BlockBookingEntitlement",
                 "SQS",
                 "ticketing.commands.fifo",
-                "performance:" + saved.performanceId(),
-                opId,
-                opId,
+                "booking:" + saved.id(),
+                idGenerator.nextId(),
+                corrId,
                 "{\"bookingId\":\""
                     + saved.id()
                     + "\",\"performanceId\":\""
@@ -95,6 +110,20 @@ public final class RequestPaidCancellationHandler {
                     + "\",\"cancellationType\":\"ORDINARY\",\"reason\":\""
                     + reason
                     + "\"}",
+                now);
+            messaging.enqueueOutbox(
+                idGenerator.nextId(),
+                "Booking",
+                saved.id(),
+                saved.version(),
+                "BookingCancellationPending",
+                "KAFKA",
+                "ticketing.booking.events.v1",
+                saved.id().toString(),
+                idGenerator.nextId(),
+                corrId,
+                BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                    saved, now, false, null, null, null, reason),
                 now);
           }
           return new RequestPaidCancellationResult(

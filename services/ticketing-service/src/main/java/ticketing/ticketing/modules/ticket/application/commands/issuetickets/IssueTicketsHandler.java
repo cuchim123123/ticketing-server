@@ -12,6 +12,7 @@ import ticketing.ticketing.modules.ticket.application.models.SignedQrCredential;
 import ticketing.ticketing.modules.ticket.application.models.VerifiedQrCredential;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.QrCredentialSignerPort;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingIdGenerator;
+import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingMetricsPort;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingRepository;
 import ticketing.ticketing.modules.ticket.domain.aggregates.BookingEntitlement;
 import ticketing.ticketing.modules.ticket.domain.aggregates.PerformanceGate;
@@ -25,8 +26,9 @@ import ticketing.ticketing.sharedkernel.transaction.TransactionRunner;
 
 /**
  * ADR-07 Ticket Issuance with multi-line basket support, ES256 signing outside DB transactions,
- * row-level lock ordering (performance_gates -> booking_entitlements), and post-commit
- * retrievability verification strictly before check-in close K (O-09, CV-10, CV-21, CV-22, CV-26).
+ * row-level lock ordering (performance_gates -> booking_entitlements), atomic inbox recording
+ * inside terminal commit transactions, and post-commit retrievability verification strictly before
+ * check-in close K (O-09, CV-10, CV-21, CV-22, CV-26, AUD-03, AUD-13).
  */
 public final class IssueTicketsHandler {
   private final TicketingRepository repository;
@@ -34,6 +36,7 @@ public final class IssueTicketsHandler {
   private final TicketingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final TicketingMetricsPort metrics;
 
   public IssueTicketsHandler(
       TicketingRepository repository,
@@ -41,11 +44,22 @@ public final class IssueTicketsHandler {
       TicketingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, signer, idGenerator, transactions, clock, TicketingMetricsPort.noop());
+  }
+
+  public IssueTicketsHandler(
+      TicketingRepository repository,
+      QrCredentialSignerPort signer,
+      TicketingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      TicketingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.signer = Objects.requireNonNull(signer, "signer required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public IssueTicketsResult handle(IssueTicketsCommand command) {
@@ -86,6 +100,7 @@ public final class IssueTicketsHandler {
                     "PERFORMANCE_GATE_CLOSED", "Cannot issue tickets for closed performance gate");
               }
               if (!now.isBefore(gate.checkInClosesAt())) {
+                metrics.recordIssuancePastCutoff();
                 throw new TicketingDomainException(
                     "ISSUANCE_PAST_CHECKIN_CLOSE",
                     "Ticket issuance rejected at/after check-in close K " + gate.checkInClosesAt());
@@ -95,6 +110,10 @@ public final class IssueTicketsHandler {
               if (existing.isPresent()) {
                 BookingEntitlement ent = existing.get();
                 if (ent.entitlementStatus() == EntitlementStatus.BLOCKED) {
+                  if (command.messageId() != null) {
+                    repository.recordInboxOnce(
+                        command.messageId(), "booking-service", opId, "IssueTickets", now);
+                  }
                   return new PreCheck(
                       new IssueTicketsResult(
                           ent.bookingId(),
@@ -106,6 +125,10 @@ public final class IssueTicketsHandler {
                       gate.checkInClosesAt());
                 }
                 if (ent.availabilityStatus() == AvailabilityStatus.AVAILABLE) {
+                  if (command.messageId() != null) {
+                    repository.recordInboxOnce(
+                        command.messageId(), "booking-service", opId, "IssueTickets", now);
+                  }
                   List<UUID> ids =
                       repository.findTicketsByBooking(command.bookingId()).stream()
                           .map(Ticket::id)
@@ -165,6 +188,10 @@ public final class IssueTicketsHandler {
               if (existing.isPresent()
                   && existing.get().entitlementStatus() == EntitlementStatus.BLOCKED) {
                 BookingEntitlement blocked = existing.get();
+                if (command.messageId() != null) {
+                  repository.recordInboxOnce(
+                      command.messageId(), "booking-service", opId, "IssueTickets", now);
+                }
                 return new IssueTicketsResult(
                     blocked.bookingId(),
                     blocked.entitlementStatus().name(),
@@ -209,19 +236,32 @@ public final class IssueTicketsHandler {
         command.bookingId(),
         command.performanceId(),
         expectedQuantity,
+        command.messageId(),
         opId,
         pre.checkInClosesAt());
+  }
+
+  public IssueTicketsResult verifyAndPromoteCreatedEntitlement(
+      UUID bookingId,
+      UUID performanceId,
+      int expectedQuantity,
+      UUID opId,
+      Instant knownCheckInClosesAt) {
+    return verifyAndPromoteCreatedEntitlement(
+        bookingId, performanceId, expectedQuantity, null, opId, knownCheckInClosesAt);
   }
 
   /**
    * Re-runs post-commit QR verification for a CREATED entitlement and promotes to AVAILABLE before
    * check-in close K, or fails closed into BLOCKED + BookingTicketsUnavailableAfterClose if K has
-   * already passed (CV-21/CV-22).
+   * already passed (CV-21/CV-22). Records inbox atomically inside the terminal transaction
+   * (AUD-03).
    */
   public IssueTicketsResult verifyAndPromoteCreatedEntitlement(
       UUID bookingId,
       UUID performanceId,
       int expectedQuantity,
+      UUID messageId,
       UUID opId,
       Instant knownCheckInClosesAt) {
     List<Ticket> retrieved = transactions.execute(() -> repository.findTicketsByBooking(bookingId));
@@ -243,6 +283,10 @@ public final class IssueTicketsHandler {
           Instant closesAt = gate != null ? gate.checkInClosesAt() : knownCheckInClosesAt;
           BookingEntitlement ent = repository.findEntitlementForUpdate(bookingId).orElseThrow();
           if (ent.entitlementStatus() == EntitlementStatus.BLOCKED) {
+            if (messageId != null) {
+              repository.recordInboxOnce(
+                  messageId, "booking-service", opId, "IssueTickets", verifiedAt);
+            }
             return new IssueTicketsResult(
                 ent.bookingId(),
                 ent.entitlementStatus().name(),
@@ -252,6 +296,10 @@ public final class IssueTicketsHandler {
                 null);
           }
           if (ent.availabilityStatus() == AvailabilityStatus.AVAILABLE) {
+            if (messageId != null) {
+              repository.recordInboxOnce(
+                  messageId, "booking-service", opId, "IssueTickets", verifiedAt);
+            }
             return new IssueTicketsResult(
                 ent.bookingId(),
                 ent.entitlementStatus().name(),
@@ -264,6 +312,11 @@ public final class IssueTicketsHandler {
             repository.blockUnusedTicketsByBooking(bookingId, verifiedAt);
             ent.blockIrreversibly("ISSUANCE_MISSED_CHECKIN_CLOSE_K", verifiedAt);
             BookingEntitlement saved = repository.saveEntitlement(ent);
+            if (messageId != null) {
+              repository.recordInboxOnce(
+                  messageId, "booking-service", opId, "IssueTickets", verifiedAt);
+            }
+            metrics.recordIssuancePastCutoff();
             repository.enqueueOutbox(
                 idGenerator.nextId(),
                 "BookingEntitlement",
@@ -277,6 +330,30 @@ public final class IssueTicketsHandler {
                 "{\"bookingId\":\""
                     + saved.bookingId()
                     + "\",\"resultType\":\"UNAVAILABLE_AFTER_CLOSE\"}",
+                verifiedAt);
+            repository.enqueueOutbox(
+                idGenerator.nextId(),
+                "BookingEntitlement",
+                saved.bookingId(),
+                saved.version(),
+                "EntitlementBlocked",
+                "KAFKA",
+                "ticketing.entitlement.events.v1",
+                saved.bookingId().toString(),
+                opId,
+                "{\"eventType\":\"EntitlementBlocked\",\"bookingId\":\""
+                    + saved.bookingId()
+                    + "\",\"performanceId\":\""
+                    + saved.performanceId()
+                    + "\",\"customerId\":\""
+                    + saved.customerId()
+                    + "\",\"entitlementStatus\":\"BLOCKED\",\"availabilityStatus\":\""
+                    + saved.availabilityStatus().name()
+                    + "\",\"sourceVersion\":"
+                    + (saved.version() + 1L)
+                    + ",\"occurredAt\":\""
+                    + verifiedAt
+                    + "\"}",
                 verifiedAt);
             return new IssueTicketsResult(
                 saved.bookingId(),
@@ -297,6 +374,11 @@ public final class IssueTicketsHandler {
           }
           ent.markVerifiedAvailable(verifiedAt, closesAt, verifiedAt);
           BookingEntitlement saved = repository.saveEntitlement(ent);
+          if (messageId != null) {
+            repository.recordInboxOnce(
+                messageId, "booking-service", opId, "IssueTickets", verifiedAt);
+          }
+          metrics.recordCredentialsVerifiedAvailable();
           repository.enqueueOutbox(
               idGenerator.nextId(),
               "BookingEntitlement",
@@ -310,6 +392,30 @@ public final class IssueTicketsHandler {
               "{\"bookingId\":\""
                   + saved.bookingId()
                   + "\",\"resultType\":\"AVAILABLE\",\"availableVerifiedAt\":\""
+                  + verifiedAt
+                  + "\"}",
+              verifiedAt);
+          repository.enqueueOutbox(
+              idGenerator.nextId(),
+              "BookingEntitlement",
+              saved.bookingId(),
+              saved.version(),
+              "EntitlementVerifiedAvailable",
+              "KAFKA",
+              "ticketing.entitlement.events.v1",
+              saved.bookingId().toString(),
+              opId,
+              "{\"eventType\":\"EntitlementVerifiedAvailable\",\"bookingId\":\""
+                  + saved.bookingId()
+                  + "\",\"performanceId\":\""
+                  + saved.performanceId()
+                  + "\",\"customerId\":\""
+                  + saved.customerId()
+                  + "\",\"entitlementStatus\":\"ISSUED\",\"availabilityStatus\":\"AVAILABLE\",\"availableVerifiedAt\":\""
+                  + verifiedAt
+                  + "\",\"sourceVersion\":"
+                  + (saved.version() + 1L)
+                  + ",\"occurredAt\":\""
                   + verifiedAt
                   + "\"}",
               verifiedAt);

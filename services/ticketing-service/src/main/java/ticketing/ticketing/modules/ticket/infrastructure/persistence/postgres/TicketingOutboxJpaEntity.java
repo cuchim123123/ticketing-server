@@ -62,6 +62,9 @@ public class TicketingOutboxJpaEntity {
   @Column(name = "published_at")
   private Instant publishedAt;
 
+  @Column(name = "group_sequence", nullable = false)
+  private long groupSequence;
+
   protected TicketingOutboxJpaEntity() {}
 
   public TicketingOutboxJpaEntity(
@@ -76,6 +79,34 @@ public class TicketingOutboxJpaEntity {
       UUID operationId,
       String payloadJson,
       Instant occurredAt) {
+    this(
+        id,
+        aggregateType,
+        aggregateId,
+        aggregateVersion,
+        eventType,
+        destinationType,
+        topicOrQueue,
+        partitionOrGroupKey,
+        0L,
+        operationId,
+        payloadJson,
+        occurredAt);
+  }
+
+  public TicketingOutboxJpaEntity(
+      UUID id,
+      String aggregateType,
+      UUID aggregateId,
+      long aggregateVersion,
+      String eventType,
+      String destinationType,
+      String topicOrQueue,
+      String partitionOrGroupKey,
+      long groupSequence,
+      UUID operationId,
+      String payloadJson,
+      Instant occurredAt) {
     this.id = id;
     this.aggregateType = aggregateType;
     this.aggregateId = aggregateId;
@@ -85,6 +116,7 @@ public class TicketingOutboxJpaEntity {
     this.destinationType = destinationType;
     this.topicOrQueue = topicOrQueue;
     this.partitionOrGroupKey = partitionOrGroupKey;
+    this.groupSequence = groupSequence;
     this.operationId = operationId;
     this.correlationId = operationId;
     this.payloadJson = payloadJson;
@@ -132,6 +164,14 @@ public class TicketingOutboxJpaEntity {
 
   public int getAttemptCount() {
     return attemptCount;
+  }
+
+  public long getGroupSequence() {
+    return groupSequence;
+  }
+
+  public long getAggregateVersion() {
+    return aggregateVersion;
   }
 
   public void markPublished(Instant now) {

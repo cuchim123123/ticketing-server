@@ -7,6 +7,7 @@ import ticketing.booking.modules.booking.application.exceptions.BookingAccessDen
 import ticketing.booking.modules.booking.application.exceptions.BookingNotFoundException;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.sharedkernel.transaction.TransactionRunner;
@@ -17,6 +18,7 @@ public final class StartCheckoutHandler {
   private final BookingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final BookingMetricsPort metrics;
 
   public StartCheckoutHandler(
       BookingRepository repository,
@@ -24,11 +26,22 @@ public final class StartCheckoutHandler {
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, messaging, idGenerator, transactions, clock, BookingMetricsPort.noop());
+  }
+
+  public StartCheckoutHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      BookingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.messaging = Objects.requireNonNull(messaging, "messaging required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public StartCheckoutResult handle(StartCheckoutCommand command) {
@@ -48,6 +61,7 @@ public final class StartCheckoutHandler {
           }
           booking.openCheckout(command.paymentSessionId(), now);
           Booking saved = repository.save(booking);
+          metrics.recordBookingTransition(saved.bookingStatus().name());
           messaging.appendTimeline(
               idGenerator.nextId(),
               saved.id(),

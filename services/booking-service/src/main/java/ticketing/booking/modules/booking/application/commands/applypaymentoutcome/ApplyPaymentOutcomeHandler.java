@@ -6,8 +6,10 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 import ticketing.booking.modules.booking.application.exceptions.BookingNotFoundException;
+import ticketing.booking.modules.booking.application.models.BookingEventPayloadFactory;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.modules.booking.domain.entities.CancellationIntent;
@@ -21,6 +23,7 @@ public final class ApplyPaymentOutcomeHandler {
   private final BookingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final BookingMetricsPort metrics;
 
   public ApplyPaymentOutcomeHandler(
       BookingRepository repository,
@@ -28,11 +31,22 @@ public final class ApplyPaymentOutcomeHandler {
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, messaging, idGenerator, transactions, clock, BookingMetricsPort.noop());
+  }
+
+  public ApplyPaymentOutcomeHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      BookingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.messaging = Objects.requireNonNull(messaging, "messaging required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public ApplyPaymentOutcomeResult handle(ApplyPaymentOutcomeCommand command) {
@@ -70,6 +84,9 @@ public final class ApplyPaymentOutcomeHandler {
                 repository.findCancellationIntent(booking.id()).orElse(null);
             honoredWithdrawal = booking.applyVerifiedCollection(intent, now);
             Booking saved = repository.save(booking);
+            metrics.recordBookingTransition(saved.bookingStatus().name());
+            String reservationGroup = "reservation:" + saved.reservationId();
+            String bookingGroup = "booking:" + saved.id();
             if (honoredWithdrawal && intent != null) {
               intent.markHonored();
               repository.saveCancellationIntent(intent);
@@ -112,8 +129,8 @@ public final class ApplyPaymentOutcomeHandler {
                   "CommitReservation",
                   "SQS",
                   "inventory.commands.fifo",
-                  "performance:" + saved.performanceId(),
-                  opId,
+                  reservationGroup,
+                  idGenerator.nextId(),
                   opId,
                   payload,
                   now);
@@ -125,10 +142,24 @@ public final class ApplyPaymentOutcomeHandler {
                   "BlockBookingEntitlement",
                   "SQS",
                   "ticketing.commands.fifo",
-                  "performance:" + saved.performanceId(),
-                  opId,
+                  bookingGroup,
+                  idGenerator.nextId(),
                   opId,
                   payload,
+                  now);
+              messaging.enqueueOutbox(
+                  idGenerator.nextId(),
+                  "Booking",
+                  saved.id(),
+                  saved.version(),
+                  "BookingCancellationPending",
+                  "KAFKA",
+                  "ticketing.booking.events.v1",
+                  saved.id().toString(),
+                  idGenerator.nextId(),
+                  opId,
+                  BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                      saved, now, false, null, null, null, cancelReason),
                   now);
             } else {
               messaging.appendTimeline(
@@ -137,45 +168,9 @@ public final class ApplyPaymentOutcomeHandler {
                   "PAYMENT_VERIFIED_CONFIRMED",
                   "Authoritative payment verification confirmed booking; committing inventory & issuing tickets",
                   now);
-              StringBuilder linesJson = new StringBuilder("[");
-              boolean firstLine = true;
-              for (var line : saved.lines()) {
-                if (!firstLine) {
-                  linesJson.append(',');
-                }
-                firstLine = false;
-                linesJson
-                    .append("{\"lineIndex\":")
-                    .append(line.lineIndex())
-                    .append(",\"offerId\":\"")
-                    .append(line.offerId())
-                    .append("\",\"categoryId\":\"")
-                    .append(line.categoryId())
-                    .append("\",\"quantity\":")
-                    .append(line.quantity())
-                    .append(",\"unitPriceMinor\":")
-                    .append(line.unitPriceMinor())
-                    .append(",\"currency\":\"")
-                    .append(line.currency())
-                    .append("\"}");
-              }
-              linesJson.append(']');
-              String payload =
-                  "{\"bookingId\":\""
-                      + saved.id()
-                      + "\",\"reservationId\":\""
-                      + saved.reservationId()
-                      + "\",\"performanceId\":\""
-                      + saved.performanceId()
-                      + "\",\"categoryId\":\""
-                      + saved.categoryId()
-                      + "\",\"customerId\":\""
-                      + saved.customerId()
-                      + "\",\"quantity\":"
-                      + saved.quantity()
-                      + ",\"lines\":"
-                      + linesJson
-                      + "}";
+              String canonicalPayload =
+                  BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                      saved, now, true, null, null, null, null);
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
                   "Booking",
@@ -184,10 +179,10 @@ public final class ApplyPaymentOutcomeHandler {
                   "CommitReservation",
                   "SQS",
                   "inventory.commands.fifo",
-                  "performance:" + saved.performanceId(),
+                  reservationGroup,
+                  idGenerator.nextId(),
                   opId,
-                  opId,
-                  payload,
+                  canonicalPayload,
                   now);
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
@@ -197,10 +192,10 @@ public final class ApplyPaymentOutcomeHandler {
                   "IssueTickets",
                   "SQS",
                   "ticketing.commands.fifo",
-                  "performance:" + saved.performanceId(),
+                  bookingGroup,
+                  idGenerator.nextId(),
                   opId,
-                  opId,
-                  payload,
+                  canonicalPayload,
                   now);
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
@@ -210,10 +205,10 @@ public final class ApplyPaymentOutcomeHandler {
                   "FinalizeReservationGuard",
                   "SQS",
                   "inventory.commands.fifo",
-                  "performance:" + saved.performanceId(),
+                  reservationGroup,
+                  idGenerator.nextId(),
                   opId,
-                  opId,
-                  payload,
+                  canonicalPayload,
                   now);
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
@@ -222,11 +217,11 @@ public final class ApplyPaymentOutcomeHandler {
                   saved.version(),
                   "BookingConfirmed",
                   "KAFKA",
-                  "booking.events",
+                  "ticketing.booking.events.v1",
                   saved.id().toString(),
+                  idGenerator.nextId(),
                   opId,
-                  opId,
-                  payload,
+                  canonicalPayload,
                   now);
             }
             return new ApplyPaymentOutcomeResult(
@@ -241,22 +236,16 @@ public final class ApplyPaymentOutcomeHandler {
           if ("RELEASE_AUTHORIZED".equals(outcome)) {
             booking.applyReleaseAuthorization(command.releaseAuthorizationId(), now);
             Booking saved = repository.save(booking);
+            metrics.recordBookingTransition(saved.bookingStatus().name());
             messaging.appendTimeline(
                 idGenerator.nextId(),
                 saved.id(),
                 "SAFE_RELEASE_AUTHORIZED",
                 "Durable ReleaseAuthorization " + command.releaseAuthorizationId() + " applied",
                 now);
-            String payload =
-                "{\"bookingId\":\""
-                    + saved.id()
-                    + "\",\"reservationId\":\""
-                    + saved.reservationId()
-                    + "\",\"performanceId\":\""
-                    + saved.performanceId()
-                    + "\",\"releaseAuthorizationId\":\""
-                    + command.releaseAuthorizationId()
-                    + "\"}";
+            String canonicalPayload =
+                BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                    saved, now, false, null, command.releaseAuthorizationId(), null, null);
             messaging.enqueueOutbox(
                 idGenerator.nextId(),
                 "Booking",
@@ -265,10 +254,10 @@ public final class ApplyPaymentOutcomeHandler {
                 "ReleaseReservation",
                 "SQS",
                 "inventory.commands.fifo",
-                "performance:" + saved.performanceId(),
+                "reservation:" + saved.reservationId(),
+                idGenerator.nextId(),
                 opId,
-                opId,
-                payload,
+                canonicalPayload,
                 now);
             messaging.enqueueOutbox(
                 idGenerator.nextId(),
@@ -277,11 +266,11 @@ public final class ApplyPaymentOutcomeHandler {
                 saved.version(),
                 "BookingClosedUnpaid",
                 "KAFKA",
-                "booking.events",
+                "ticketing.booking.events.v1",
                 saved.id().toString(),
+                idGenerator.nextId(),
                 opId,
-                opId,
-                payload,
+                canonicalPayload,
                 now);
             return new ApplyPaymentOutcomeResult(
                 saved.id(),
@@ -295,6 +284,7 @@ public final class ApplyPaymentOutcomeHandler {
           if ("QUARANTINED".equals(outcome)) {
             booking.quarantine(now);
             Booking saved = repository.save(booking);
+            metrics.recordBookingTransition(saved.bookingStatus().name());
             messaging.appendTimeline(
                 idGenerator.nextId(),
                 saved.id(),
@@ -308,11 +298,12 @@ public final class ApplyPaymentOutcomeHandler {
                 saved.version(),
                 "BookingQuarantined",
                 "KAFKA",
-                "booking.events",
+                "ticketing.booking.events.v1",
                 saved.id().toString(),
+                idGenerator.nextId(),
                 opId,
-                opId,
-                "{\"bookingId\":\"" + saved.id() + "\",\"status\":\"QUARANTINED\"}",
+                BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                    saved, now, false, null, null, null, command.detail()),
                 now);
             return new ApplyPaymentOutcomeResult(
                 saved.id(),

@@ -146,9 +146,6 @@ final class LaneOwnerForwardingTest {
     var ownership =
         new LeaseOwnershipCoordinator(
             delegate, "node-local", "http://127.0.0.1:18081", Duration.ofSeconds(2), 500_000_000L);
-    var lease = ownership.acquireInitialLease(lane0, now, 60);
-    engine.initializeCapacity(
-        lane0, lease.epoch(), lease.ownerInstanceId(), "op-init-local", Map.of(catId, 10), now);
 
     // Fail loudly if filter invokes findLeaseFresh despite fresh local ownership!
     var failingStore =
@@ -170,6 +167,9 @@ final class LaneOwnerForwardingTest {
 
     LaneOwnerForwardingFilter filter =
         new LaneOwnerForwardingFilter(engine, failingStore, ownership, mapper, clock);
+    var lease = ownership.acquireInitialLease(lane0, now, 60);
+    engine.initializeCapacity(
+        lane0, lease.epoch(), lease.ownerInstanceId(), "op-init-local", Map.of(catId, 10), now);
     String payload =
         "{\"campaignId\":\""
             + UUID.randomUUID()

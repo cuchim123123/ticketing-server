@@ -6,8 +6,10 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 import ticketing.booking.modules.booking.application.exceptions.BookingNotFoundException;
+import ticketing.booking.modules.booking.application.models.BookingEventPayloadFactory;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMetricsPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.aggregates.Booking;
 import ticketing.booking.modules.booking.domain.entities.CancellationIntent;
@@ -21,6 +23,7 @@ public final class HandleEntitlementResultHandler {
   private final BookingIdGenerator idGenerator;
   private final TransactionRunner transactions;
   private final Clock clock;
+  private final BookingMetricsPort metrics;
 
   public HandleEntitlementResultHandler(
       BookingRepository repository,
@@ -28,11 +31,22 @@ public final class HandleEntitlementResultHandler {
       BookingIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, messaging, idGenerator, transactions, clock, BookingMetricsPort.noop());
+  }
+
+  public HandleEntitlementResultHandler(
+      BookingRepository repository,
+      BookingMessagingPort messaging,
+      BookingIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock,
+      BookingMetricsPort metrics) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.messaging = Objects.requireNonNull(messaging, "messaging required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
     this.clock = Objects.requireNonNull(clock, "clock required");
+    this.metrics = Objects.requireNonNull(metrics, "metrics required");
   }
 
   public HandleEntitlementResultResult handle(HandleEntitlementResultCommand command) {
@@ -68,6 +82,7 @@ public final class HandleEntitlementResultHandler {
                 command.availableVerifiedAt() != null ? command.availableVerifiedAt() : now;
             booking.markTicketsAvailable(verifiedAt, now);
             Booking saved = repository.save(booking);
+            metrics.recordBookingTransition("TICKETS_AVAILABLE");
             messaging.appendTimeline(
                 idGenerator.nextId(),
                 saved.id(),
@@ -82,15 +97,12 @@ public final class HandleEntitlementResultHandler {
                 saved.version(),
                 "BookingTicketsAvailable",
                 "KAFKA",
-                "booking.events",
+                "ticketing.booking.events.v1",
                 saved.id().toString(),
+                idGenerator.nextId(),
                 opId,
-                opId,
-                "{\"bookingId\":\""
-                    + saved.id()
-                    + "\",\"availableVerifiedAt\":\""
-                    + verifiedAt
-                    + "\"}",
+                BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                    saved, now, false, verifiedAt, null, null, null),
                 now);
             return new HandleEntitlementResultResult(
                 saved.id(),
@@ -103,6 +115,7 @@ public final class HandleEntitlementResultHandler {
           if ("BLOCKED".equals(type)) {
             booking.markEntitlementBlocked(now);
             Booking saved = repository.save(booking);
+            metrics.recordBookingTransition(saved.bookingStatus().name());
             messaging.appendTimeline(
                 idGenerator.nextId(),
                 saved.id(),
@@ -111,6 +124,20 @@ public final class HandleEntitlementResultHandler {
                 now);
             writeRefundAndInventoryOutbox(
                 messaging, idGenerator, saved, opId, "ENTITLEMENT_BLOCKED", now);
+            messaging.enqueueOutbox(
+                idGenerator.nextId(),
+                "Booking",
+                saved.id(),
+                saved.version(),
+                "BookingRefundPending",
+                "KAFKA",
+                "ticketing.booking.events.v1",
+                saved.id().toString(),
+                idGenerator.nextId(),
+                opId,
+                BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                    saved, now, false, null, null, null, "ENTITLEMENT_BLOCKED"),
+                now);
             return new HandleEntitlementResultResult(
                 saved.id(),
                 saved.bookingStatus().name(),
@@ -119,9 +146,11 @@ public final class HandleEntitlementResultHandler {
                 false,
                 saved.updatedAt());
           }
-          if ("UNAVAILABLE_AT_CHECKIN_CLOSE".equals(type)) {
+          if ("UNAVAILABLE_AFTER_CLOSE".equals(type)
+              || "UNAVAILABLE_AT_CHECKIN_CLOSE".equals(type)) {
             booking.requestExceptionalUnavailableRefund(now);
             Booking saved = repository.save(booking);
+            metrics.recordBookingTransition(saved.bookingStatus().name());
             if (repository.findCancellationIntent(saved.id()).isEmpty()) {
               repository.saveCancellationIntent(
                   new CancellationIntent(
@@ -140,6 +169,20 @@ public final class HandleEntitlementResultHandler {
                 now);
             writeRefundAndInventoryOutbox(
                 messaging, idGenerator, saved, opId, "UNAVAILABLE_BEFORE_K", now);
+            messaging.enqueueOutbox(
+                idGenerator.nextId(),
+                "Booking",
+                saved.id(),
+                saved.version(),
+                "BookingRefundPending",
+                "KAFKA",
+                "ticketing.booking.events.v1",
+                saved.id().toString(),
+                idGenerator.nextId(),
+                opId,
+                BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                    saved, now, false, null, null, null, "UNAVAILABLE_AFTER_CLOSE"),
+                now);
             return new HandleEntitlementResultResult(
                 saved.id(),
                 saved.bookingStatus().name(),
@@ -158,7 +201,7 @@ public final class HandleEntitlementResultHandler {
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       Booking saved,
-      UUID opId,
+      UUID correlationId,
       String reason,
       Instant now) {
     String payload =
@@ -170,10 +213,12 @@ public final class HandleEntitlementResultHandler {
             + saved.performanceId()
             + "\",\"amountMinor\":"
             + saved.totalAmountMinor()
+            + ",\"amountMinorUnits\":"
+            + saved.totalAmountMinor()
             + ",\"currency\":\""
-            + saved.currency()
+            + BookingEventPayloadFactory.escapeJson(saved.currency())
             + "\",\"reason\":\""
-            + reason
+            + BookingEventPayloadFactory.escapeJson(reason)
             + "\"}";
     messaging.enqueueOutbox(
         idGenerator.nextId(),
@@ -184,8 +229,8 @@ public final class HandleEntitlementResultHandler {
         "SQS",
         "payment.commands.fifo",
         "booking:" + saved.id(),
-        opId,
-        opId,
+        idGenerator.nextId(),
+        correlationId,
         payload,
         now);
     messaging.enqueueOutbox(
@@ -196,9 +241,9 @@ public final class HandleEntitlementResultHandler {
         "RestoreOrRetireInventory",
         "SQS",
         "inventory.commands.fifo",
-        "performance:" + saved.performanceId(),
-        opId,
-        opId,
+        "reservation:" + saved.reservationId(),
+        idGenerator.nextId(),
+        correlationId,
         payload,
         now);
   }
