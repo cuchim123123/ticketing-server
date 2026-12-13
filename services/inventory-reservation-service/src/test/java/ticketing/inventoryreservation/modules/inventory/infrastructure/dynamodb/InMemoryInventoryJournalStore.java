@@ -19,6 +19,7 @@ import ticketing.inventoryreservation.modules.inventory.application.models.Journ
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
+import ticketing.inventoryreservation.modules.inventory.application.models.PerformanceCutoffRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
@@ -60,6 +61,7 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   private final Map<String, Integer> commandRetryCounts = new ConcurrentHashMap<>();
   private final Map<String, List<String>> quarantinedCommandPayloads = new ConcurrentHashMap<>();
   private final Map<UUID, EscrowTransfer> transfers = new ConcurrentHashMap<>();
+  private final Map<UUID, PerformanceCutoffRecord> performanceCutoffs = new ConcurrentHashMap<>();
 
   private record OutboxLease(String owner, Instant until) {}
 
@@ -139,6 +141,29 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   }
 
   @Override
+  public boolean claimOrAdvanceRecoveryState(
+      LaneKey laneKey,
+      long expectedEpoch,
+      long expectedVersion,
+      LaneLifecycleState expectedCurrentState,
+      LaneLifecycleState nextState,
+      String recoveryOwnerInstanceId,
+      String recoveryOwnerEndpoint,
+      Instant now,
+      int recoveryLeaseSeconds) {
+    return leaseTable.claimOrAdvanceRecoveryState(
+        laneKey,
+        expectedEpoch,
+        expectedVersion,
+        expectedCurrentState,
+        nextState,
+        recoveryOwnerInstanceId,
+        recoveryOwnerEndpoint,
+        now,
+        recoveryLeaseSeconds);
+  }
+
+  @Override
   public LaneLease activateNewEpochLease(
       LaneKey laneKey,
       long oldEpoch,
@@ -174,7 +199,12 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
     ReentrantLock lock = lockFor(snapshot.laneKey());
     lock.lock();
     try {
-      certifiedSnapshots.put(snapshot.laneKey(), snapshot);
+      LaneStateSnapshot existing = certifiedSnapshots.get(snapshot.laneKey());
+      if (existing == null
+          || snapshot.epoch() > existing.epoch()
+          || (snapshot.epoch() == existing.epoch() && snapshot.sequence() > existing.sequence())) {
+        certifiedSnapshots.put(snapshot.laneKey(), snapshot);
+      }
     } finally {
       lock.unlock();
     }
@@ -477,6 +507,16 @@ public final class InMemoryInventoryJournalStore implements InventoryJournalStor
   @Override
   public Optional<EscrowTransfer> findTransfer(UUID transferId) {
     return Optional.ofNullable(transfers.get(transferId));
+  }
+
+  @Override
+  public void savePerformanceCutoffs(PerformanceCutoffRecord cutoffs) {
+    performanceCutoffs.put(cutoffs.performanceId(), cutoffs);
+  }
+
+  @Override
+  public Optional<PerformanceCutoffRecord> findPerformanceCutoffs(UUID performanceId) {
+    return Optional.ofNullable(performanceCutoffs.get(performanceId));
   }
 
   public void replaceJournalBatchesForTest(

@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,8 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.man
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.PeerLaneGatewayPort;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.CategoryBucket;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
@@ -64,6 +67,8 @@ public final class InventoryGrpcServer {
   private final ManageGrantBindingHandler manageGrantBindingHandler;
   private final InventoryLaneEnginePort laneEngine;
   private final InventoryJournalStorePort journalStore;
+  private final LaneOwnershipPort ownership;
+  private final PeerLaneGatewayPort peerGateway;
   private Server server;
 
   public InventoryGrpcServer(
@@ -73,6 +78,26 @@ public final class InventoryGrpcServer {
       ManageGrantBindingHandler manageGrantBindingHandler,
       InventoryLaneEnginePort laneEngine,
       InventoryJournalStorePort journalStore) {
+    this(
+        bindAddress,
+        port,
+        internalAuthToken,
+        manageGrantBindingHandler,
+        laneEngine,
+        journalStore,
+        null,
+        null);
+  }
+
+  public InventoryGrpcServer(
+      String bindAddress,
+      int port,
+      String internalAuthToken,
+      ManageGrantBindingHandler manageGrantBindingHandler,
+      InventoryLaneEnginePort laneEngine,
+      InventoryJournalStorePort journalStore,
+      LaneOwnershipPort ownership,
+      PeerLaneGatewayPort peerGateway) {
     this.bindAddress =
         bindAddress != null && !bindAddress.isBlank() ? bindAddress.trim() : "127.0.0.1";
     this.port = port;
@@ -81,6 +106,8 @@ public final class InventoryGrpcServer {
         Objects.requireNonNull(manageGrantBindingHandler, "manageGrantBindingHandler required");
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
+    this.ownership = ownership;
+    this.peerGateway = peerGateway;
   }
 
   @PostConstruct
@@ -296,15 +323,30 @@ public final class InventoryGrpcServer {
       try {
         UUID performanceId = UUID.fromString(request.getPerformanceId());
         int laneId = request.getLaneId();
-        ManageGrantBindingResult res =
-            manageGrantBindingHandler.execute(
-                new ManageGrantBindingCommand(
-                    request.getOperationId(),
-                    performanceId,
-                    laneId,
-                    request.getRevoke(),
-                    request.getBindingKey()));
         LaneKey laneKey = new LaneKey(performanceId, laneId);
+        UUID customerId =
+            request.getCustomerId() != null && !request.getCustomerId().isBlank()
+                ? UUID.fromString(request.getCustomerId())
+                : null;
+        UUID campaignId =
+            request.getCampaignId() != null && !request.getCampaignId().isBlank()
+                ? UUID.fromString(request.getCampaignId())
+                : null;
+        Instant expiresAt =
+            request.getExpiresAtEpochMs() > 0L
+                ? Instant.ofEpochMilli(request.getExpiresAtEpochMs())
+                : null;
+        ManageGrantBindingCommand cmd =
+            new ManageGrantBindingCommand(
+                request.getOperationId(),
+                performanceId,
+                laneId,
+                request.getRevoke(),
+                request.getBindingKey(),
+                customerId,
+                campaignId,
+                expiresAt);
+        ManageGrantBindingResult res = dispatchGrantBinding(laneKey, cmd);
         Optional<LaneStateSnapshot> snap = laneEngine.snapshotLaneCompact(laneKey);
         responseObserver.onNext(
             ManageGrantBindingResponse.newBuilder()
@@ -325,6 +367,35 @@ public final class InventoryGrpcServer {
         responseObserver.onError(
             Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
       }
+    }
+
+    private ManageGrantBindingResult dispatchGrantBinding(
+        LaneKey laneKey, ManageGrantBindingCommand cmd) {
+      if (ownership != null && peerGateway != null) {
+        Optional<LaneLease> leaseOpt = journalStore.findLeaseFresh(laneKey);
+        if (leaseOpt.isPresent()) {
+          LaneLease lease = leaseOpt.get();
+          if (lease.state() == LaneLifecycleState.ACTIVE
+              && !ownership.ownerInstanceId().equals(lease.ownerInstanceId())
+              && !lease.ownerEndpoint().isBlank()
+              && !lease.ownerEndpoint().equals(ownership.ownerEndpoint())) {
+            PeerLaneGatewayPort.GrantBindingOutcome out =
+                peerGateway.forwardManageGrantBinding(
+                    lease.ownerEndpoint(),
+                    new PeerLaneGatewayPort.GrantBindingPayload(
+                        cmd.operationId(),
+                        cmd.performanceId(),
+                        cmd.laneId(),
+                        cmd.revoke(),
+                        cmd.bindingKey(),
+                        cmd.customerId(),
+                        cmd.campaignId(),
+                        cmd.expiresAt()));
+            return new ManageGrantBindingResult(out.operationId(), out.bindingKey(), out.outcome());
+          }
+        }
+      }
+      return manageGrantBindingHandler.execute(cmd);
     }
   }
 

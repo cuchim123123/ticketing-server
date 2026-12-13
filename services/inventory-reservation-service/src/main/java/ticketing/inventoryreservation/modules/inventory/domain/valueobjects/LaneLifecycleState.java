@@ -6,5 +6,6 @@ public enum LaneLifecycleState {
   SEALING,
   REBUILDING,
   VERIFYING,
-  QUARANTINED
+  QUARANTINED,
+  CANCELLED
 }

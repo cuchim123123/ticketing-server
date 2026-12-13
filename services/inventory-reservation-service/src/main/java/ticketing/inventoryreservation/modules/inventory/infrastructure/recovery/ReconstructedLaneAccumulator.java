@@ -31,6 +31,7 @@ final class ReconstructedLaneAccumulator {
   final Map<UUID, UUID> offerCategory = new LinkedHashMap<>();
   final Map<UUID, OfferPolicy> offerPolicies = new LinkedHashMap<>();
   final Map<UUID, Integer> remainingQuota = new LinkedHashMap<>();
+  final Map<UUID, Integer> quotaTarget = new LinkedHashMap<>();
   final Map<String, Integer> customerAllowanceUsed = new LinkedHashMap<>();
   final Map<UUID, UUID> activeGuards = new LinkedHashMap<>();
   final Map<String, String> permitBindings = new LinkedHashMap<>();
@@ -60,7 +61,15 @@ final class ReconstructedLaneAccumulator {
       }
     }
     offerPolicies.putAll(snap.offerPolicies());
-    snap.offerPolicies().values().forEach(p -> offerCategory.put(p.offerId(), p.categoryId()));
+    snap.offerPolicies()
+        .values()
+        .forEach(
+            p -> {
+              offerCategory.put(p.offerId(), p.categoryId());
+              if (p.quantityCap() != null) {
+                quotaTarget.put(p.offerId(), p.quantityCap());
+              }
+            });
     remainingQuota.putAll(snap.remainingQuotaByOffer());
     customerAllowanceUsed.putAll(snap.customerAllowanceUsed());
     activeGuards.putAll(snap.activeGuardsByCustomer());

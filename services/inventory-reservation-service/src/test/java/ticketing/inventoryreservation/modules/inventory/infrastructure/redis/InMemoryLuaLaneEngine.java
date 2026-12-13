@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
@@ -146,6 +147,39 @@ public final class InMemoryLuaLaneEngine implements InventoryLaneEnginePort {
       String permitBindingKey,
       Instant permitExpiresAt,
       Instant now) {
+    return executeReserveAndFreeze(
+        laneKey,
+        lease,
+        customerId,
+        campaignId,
+        idempotencyKey,
+        canonicalFingerprint,
+        operationId,
+        candidateReservationId,
+        items,
+        authLeaseExpiresAt,
+        permitBindingKey,
+        permitExpiresAt,
+        Set.of(),
+        now);
+  }
+
+  @Override
+  public LuaReserveExecution executeReserveAndFreeze(
+      LaneKey laneKey,
+      LaneLease lease,
+      UUID customerId,
+      UUID campaignId,
+      String idempotencyKey,
+      String canonicalFingerprint,
+      String operationId,
+      UUID candidateReservationId,
+      List<RequestedItem> items,
+      Instant authLeaseExpiresAt,
+      String permitBindingKey,
+      Instant permitExpiresAt,
+      Set<String> verifiedCallerGroups,
+      Instant now) {
     return reservationSimulator.executeReserveAndFreeze(
         requireSlot(laneKey),
         lease,
@@ -159,6 +193,7 @@ public final class InMemoryLuaLaneEngine implements InventoryLaneEnginePort {
         authLeaseExpiresAt,
         permitBindingKey,
         permitExpiresAt,
+        verifiedCallerGroups,
         now);
   }
 
@@ -301,8 +336,33 @@ public final class InMemoryLuaLaneEngine implements InventoryLaneEnginePort {
       boolean revoke,
       String bindingKey,
       Instant now) {
+    return executeManageGrantBinding(
+        laneKey, epoch, ownerInstanceId, operationId, revoke, bindingKey, null, null, null, now);
+  }
+
+  @Override
+  public LaneMutationReceipt executeManageGrantBinding(
+      LaneKey laneKey,
+      long epoch,
+      String ownerInstanceId,
+      String operationId,
+      boolean revoke,
+      String bindingKey,
+      UUID customerId,
+      UUID campaignId,
+      Instant expiresAt,
+      Instant now) {
     return adminSimulator.executeManageGrantBinding(
-        requireSlot(laneKey), epoch, ownerInstanceId, operationId, revoke, bindingKey, now);
+        requireSlot(laneKey),
+        epoch,
+        ownerInstanceId,
+        operationId,
+        revoke,
+        bindingKey,
+        customerId,
+        campaignId,
+        expiresAt,
+        now);
   }
 
   @Override
@@ -310,6 +370,14 @@ public final class InMemoryLuaLaneEngine implements InventoryLaneEnginePort {
     InMemoryLaneSlot slot = lanes.get(laneKey);
     if (slot != null) {
       InMemoryOutboxOperator.fenceLane(slot, expectedEpoch);
+    }
+  }
+
+  @Override
+  public void cancelLane(LaneKey laneKey, long expectedEpoch, Instant now) {
+    InMemoryLaneSlot slot = lanes.get(laneKey);
+    if (slot != null) {
+      InMemoryOutboxOperator.cancelLane(slot, expectedEpoch);
     }
   }
 

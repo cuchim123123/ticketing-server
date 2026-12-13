@@ -14,6 +14,7 @@ import ticketing.inventoryreservation.modules.inventory.application.models.Outbo
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
@@ -30,6 +31,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
   public static final int DEFAULT_MAX_PENDING_PER_LANE = 256;
   public static final int DEFAULT_MAX_JOURNAL_LAG_PER_LANE = 512;
   public static final long DEFAULT_WAIT_TIMEOUT_MS = 2_000L;
+  private static final long MIN_LAG_REFRESH_MILLIS = 50L;
 
   private final InventoryLaneEnginePort laneEngine;
   private final FifoHandoffQueuePort fifoQueue;
@@ -40,6 +42,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
   private final int maxPendingPerLane;
   private final int maxJournalLagPerLane;
   private final long waitTimeoutMs;
+  private volatile InventoryJournalStorePort journalStore;
 
   private final ConcurrentHashMap<LaneKey, LanePublisherState> laneStates =
       new ConcurrentHashMap<>();
@@ -60,6 +63,7 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
         DEFAULT_MAX_BATCH_SIZE,
         DEFAULT_MAX_BATCH_BYTES,
         DEFAULT_MAX_PENDING_PER_LANE,
+        DEFAULT_MAX_JOURNAL_LAG_PER_LANE,
         DEFAULT_WAIT_TIMEOUT_MS);
   }
 
@@ -111,6 +115,10 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     this.waitTimeoutMs = Math.max(100L, waitTimeoutMs);
   }
 
+  public void attachJournalStore(InventoryJournalStorePort journalStore) {
+    this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
+  }
+
   @Override
   public void checkBackpressure(LaneKey laneKey) {
     LanePublisherState state = laneStates.get(laneKey);
@@ -120,6 +128,10 @@ public final class OrderedLaneMutationPublisher implements DurableMutationPublis
     }
     if (state != null) {
       long lag = state.journalLag();
+      if (lag >= maxJournalLagPerLane) {
+        lag =
+            state.refreshDurableLag(laneKey, journalStore, clock.instant(), MIN_LAG_REFRESH_MILLIS);
+      }
       if (lag >= maxJournalLagPerLane) {
         throw new InventoryDomainException(
             InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,

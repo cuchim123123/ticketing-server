@@ -136,9 +136,7 @@ final class InventoryFlowIT {
             "performanceId",
             perfId.toString(),
             "items",
-            List.of(Map.of("offerId", offerId.toString(), "offerVersion", 1, "quantity", 2)),
-            "authLeaseExpiresAt",
-            now.plusSeconds(15).toString());
+            List.of(Map.of("offerId", offerId.toString(), "offerVersion", 1, "quantity", 2)));
     ResponseEntity<JsonNode> reserveResp =
         restTemplate.exchange(
             "/api/v1/reservations",

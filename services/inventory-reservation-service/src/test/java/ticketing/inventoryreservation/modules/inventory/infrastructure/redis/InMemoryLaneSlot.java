@@ -39,6 +39,8 @@ final class InMemoryLaneSlot {
   final Map<UUID, UUID> offerToCategory = new LinkedHashMap<>();
   final Map<UUID, OfferPolicy> offerPolicies = new LinkedHashMap<>();
   final Map<UUID, Integer> remainingQuotaByOffer = new LinkedHashMap<>();
+  final Map<UUID, Integer> allocTargetByOffer = new LinkedHashMap<>();
+  final Map<UUID, Integer> quotaTargetByOffer = new LinkedHashMap<>();
   final Map<String, Integer> customerAllowanceUsed = new LinkedHashMap<>();
   final Map<UUID, UUID> activeGuardsByCustomer = new LinkedHashMap<>();
   final Map<String, String> permitBindings = new LinkedHashMap<>();
@@ -218,7 +220,16 @@ final class InMemoryLaneSlot {
     certified
         .offerPolicies()
         .values()
-        .forEach(p -> rebuilt.offerToCategory.put(p.offerId(), p.categoryId()));
+        .forEach(
+            p -> {
+              rebuilt.offerToCategory.put(p.offerId(), p.categoryId());
+              if (p.dedicatedAllocation() != null) {
+                rebuilt.allocTargetByOffer.put(p.offerId(), p.dedicatedAllocation());
+              }
+              if (p.quantityCap() != null) {
+                rebuilt.quotaTargetByOffer.put(p.offerId(), p.quantityCap());
+              }
+            });
     rebuilt.remainingQuotaByOffer.putAll(certified.remainingQuotaByOffer());
     rebuilt.customerAllowanceUsed.putAll(certified.customerAllowanceUsed());
     rebuilt.activeGuardsByCustomer.putAll(certified.activeGuardsByCustomer());

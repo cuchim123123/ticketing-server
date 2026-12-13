@@ -1,5 +1,6 @@
 package ticketing.admission.modules.waitingroom.application.ports.outbound;
 
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -8,6 +9,17 @@ import java.util.UUID;
  */
 public interface InventoryBindingGatewayPort {
   boolean installBinding(UUID performanceId, int laneId, String bindingKey, String operationId);
+
+  default boolean installBinding(
+      UUID performanceId,
+      int laneId,
+      String bindingKey,
+      String operationId,
+      UUID customerId,
+      UUID campaignId,
+      Instant expiresAt) {
+    return installBinding(performanceId, laneId, bindingKey, operationId);
+  }
 
   /**
    * Returns "UNUSED_REVOKED", "ALREADY_CONSUMED", or "UNKNOWN". Rebind is ONLY permitted when

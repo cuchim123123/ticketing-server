@@ -37,6 +37,7 @@ public final class RecoverLaneHandler {
   public static final Duration DEFAULT_CLOCK_SKEW_MARGIN = Duration.ofSeconds(2);
   private static final int MAX_EMPTY_DRAIN_ROUNDS = 16;
   private static final int MAX_TOTAL_DRAIN_ROUNDS = 512;
+  private static final int RECOVERY_CLAIM_LEASE_SECONDS = 30;
 
   private final InventoryLaneEnginePort laneEngine;
   private final FifoHandoffQueuePort fifoQueue;
@@ -104,31 +105,30 @@ public final class RecoverLaneHandler {
     long oldEpoch = lease.epoch();
     Instant now = clock.instant();
 
-    if (lease.state() == LaneLifecycleState.QUARANTINED) {
+    if (lease.state() == LaneLifecycleState.QUARANTINED
+        || lease.state() == LaneLifecycleState.CANCELLED) {
       JournalCheckpoint cp = journalStore.getOrInitCheckpoint(laneKey, oldEpoch, now);
-      return result(
-          command,
-          oldEpoch,
-          oldEpoch,
-          cp.lastAppliedSeq(),
-          LaneLifecycleState.QUARANTINED,
-          "Lane is already QUARANTINED and requires operator remediation");
+      String detail =
+          lease.state() == LaneLifecycleState.CANCELLED
+              ? "Lane is permanently CANCELLED and will never be recovered or reactivated"
+              : "Lane is already QUARANTINED and requires operator remediation";
+      return result(command, oldEpoch, oldEpoch, cp.lastAppliedSeq(), lease.state(), detail);
+    }
+
+    // Reject concurrent peer recovery while another replica holds an active recovery claim.
+    if (isActiveRecoveryState(lease.state())
+        && !command.newOwnerInstanceId().equals(lease.ownerInstanceId())
+        && now.isBefore(lease.leaseNotAfter().plus(clockSkewMargin))) {
+      throw new InventoryDomainException(
+          InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+          "Peer replica " + lease.ownerInstanceId() + " holds active recovery claim on " + laneKey);
     }
 
     // Step 1: ACTIVE -> FENCING
     if (lease.state() == LaneLifecycleState.ACTIVE) {
-      LaneLease afterFence =
-          advanceLifecycleOrDetectRecovered(
-              laneKey, lease, LaneLifecycleState.ACTIVE, LaneLifecycleState.FENCING, now);
+      LaneLease afterFence = advanceActiveToFencingOrDetectRecovered(laneKey, lease, now);
       if (afterFence.epoch() > oldEpoch && afterFence.state() == LaneLifecycleState.ACTIVE) {
-        JournalCheckpoint prevCp = journalStore.getOrInitCheckpoint(laneKey, oldEpoch, now);
-        return result(
-            command,
-            oldEpoch,
-            afterFence.epoch(),
-            prevCp.lastAppliedSeq(),
-            LaneLifecycleState.ACTIVE,
-            "Lane already recovered to epoch " + afterFence.epoch());
+        return alreadyRecovered(command, laneKey, oldEpoch, afterFence.epoch(), now);
       }
       bestEffortFenceRedis(laneKey, oldEpoch, now);
       lease = afterFence;
@@ -139,47 +139,30 @@ public final class RecoverLaneHandler {
     if (lease.state() == LaneLifecycleState.FENCING && now.isBefore(safeSealTime)) {
       throw new InventoryDomainException(
           InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-          "Cannot seal old epoch "
-              + oldEpoch
-              + " before conservative lease expiry + clock skew "
-              + safeSealTime);
+          "Cannot seal old epoch " + oldEpoch + " before " + safeSealTime);
     }
 
-    // Step 3: FENCING -> SEALING -> drain deterministic SEAL -> REBUILDING
+    // Step 3: Exclusively claim FENCING -> SEALING -> drain deterministic SEAL -> REBUILDING
     if (lease.state() == LaneLifecycleState.FENCING) {
       lease =
-          advanceLifecycleOrDetectRecovered(
-              laneKey,
-              lease,
-              LaneLifecycleState.FENCING,
-              LaneLifecycleState.SEALING,
-              clock.instant());
+          claimOrAdvanceRecoveryOrDetectRecovered(
+              laneKey, lease, LaneLifecycleState.FENCING, LaneLifecycleState.SEALING, command);
+      if (lease.epoch() > oldEpoch && lease.state() == LaneLifecycleState.ACTIVE) {
+        return alreadyRecovered(command, laneKey, oldEpoch, lease.epoch(), now);
+      }
     }
     if (lease.state() == LaneLifecycleState.SEALING) {
       JournalCheckpoint sealedCp = enqueueAndDrainSeal(laneKey, oldEpoch);
-      if (!sealedCp.sealed()) {
-        return quarantineAndReturn(
-            command,
-            laneKey,
-            lease,
-            sealedCp.lastAppliedSeq(),
-            "Failed to observe durable SEAL on old epoch " + oldEpoch);
-      }
-      if (hasUnresolvedPoison(laneKey, oldEpoch)) {
-        return quarantineAndReturn(
-            command,
-            laneKey,
-            lease,
-            sealedCp.lastAppliedSeq(),
-            "Unresolved poison records exist on old epoch " + oldEpoch);
+      if (!sealedCp.sealed() || hasUnresolvedPoison(laneKey, oldEpoch)) {
+        String msg =
+            !sealedCp.sealed()
+                ? "Failed to observe durable SEAL on old epoch " + oldEpoch
+                : "Unresolved poison records exist on old epoch " + oldEpoch;
+        return quarantineAndReturn(command, laneKey, lease, sealedCp.lastAppliedSeq(), msg);
       }
       lease =
-          advanceLifecycleOrDetectRecovered(
-              laneKey,
-              lease,
-              LaneLifecycleState.SEALING,
-              LaneLifecycleState.REBUILDING,
-              clock.instant());
+          claimOrAdvanceRecoveryOrDetectRecovered(
+              laneKey, lease, LaneLifecycleState.SEALING, LaneLifecycleState.REBUILDING, command);
     }
 
     // Step 4: Deterministic full paginated journal replay & verification
@@ -213,12 +196,8 @@ public final class RecoverLaneHandler {
 
     if (lease.state() == LaneLifecycleState.REBUILDING) {
       lease =
-          advanceLifecycleOrDetectRecovered(
-              laneKey,
-              lease,
-              LaneLifecycleState.REBUILDING,
-              LaneLifecycleState.VERIFYING,
-              clock.instant());
+          claimOrAdvanceRecoveryOrDetectRecovered(
+              laneKey, lease, LaneLifecycleState.REBUILDING, LaneLifecycleState.VERIFYING, command);
     }
 
     // Step 5: Shadow rebuild in Redis & independent read-back verify BEFORE activation
@@ -306,31 +285,72 @@ public final class RecoverLaneHandler {
     return journalStore.getOrInitCheckpoint(laneKey, oldEpoch, clock.instant());
   }
 
-  private LaneLease advanceLifecycleOrDetectRecovered(
-      LaneKey laneKey,
-      LaneLease current,
-      LaneLifecycleState from,
-      LaneLifecycleState to,
-      Instant now) {
+  private LaneLease advanceActiveToFencingOrDetectRecovered(
+      LaneKey laneKey, LaneLease current, Instant now) {
     boolean transitioned =
         journalStore.transitionLaneState(
-            laneKey, current.epoch(), current.version(), from, to, now);
+            laneKey,
+            current.epoch(),
+            current.version(),
+            LaneLifecycleState.ACTIVE,
+            LaneLifecycleState.FENCING,
+            now);
     LaneLease refreshed = requireFreshLease(laneKey);
     if (transitioned
-        || refreshed.state() == to
-        || (from == LaneLifecycleState.ACTIVE
-            && refreshed.epoch() > current.epoch()
+        || refreshed.state() == LaneLifecycleState.FENCING
+        || (refreshed.epoch() > current.epoch()
             && refreshed.state() == LaneLifecycleState.ACTIVE)) {
       return refreshed;
     }
     throw new InventoryDomainException(
         InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-        "Failed conditional "
-            + from
-            + " -> "
-            + to
-            + " transition on lane "
-            + laneKey.fifoGroupId());
+        "Peer replica already advancing recovery on lane " + laneKey.fifoGroupId());
+  }
+
+  private static boolean isActiveRecoveryState(LaneLifecycleState state) {
+    return state == LaneLifecycleState.SEALING
+        || state == LaneLifecycleState.REBUILDING
+        || state == LaneLifecycleState.VERIFYING;
+  }
+
+  private RecoverLaneResult alreadyRecovered(
+      RecoverLaneCommand cmd, LaneKey laneKey, long oldEpoch, long newEpoch, Instant now) {
+    JournalCheckpoint prevCp = journalStore.getOrInitCheckpoint(laneKey, oldEpoch, now);
+    return result(
+        cmd,
+        oldEpoch,
+        newEpoch,
+        prevCp.lastAppliedSeq(),
+        LaneLifecycleState.ACTIVE,
+        "Lane already recovered to epoch " + newEpoch);
+  }
+
+  private LaneLease claimOrAdvanceRecoveryOrDetectRecovered(
+      LaneKey laneKey,
+      LaneLease current,
+      LaneLifecycleState from,
+      LaneLifecycleState to,
+      RecoverLaneCommand command) {
+    boolean transitioned =
+        journalStore.claimOrAdvanceRecoveryState(
+            laneKey,
+            current.epoch(),
+            current.version(),
+            from,
+            to,
+            command.newOwnerInstanceId(),
+            command.newOwnerEndpoint(),
+            clock.instant(),
+            RECOVERY_CLAIM_LEASE_SECONDS);
+    LaneLease refreshed = requireFreshLease(laneKey);
+    if (transitioned
+        || (refreshed.epoch() > current.epoch()
+            && refreshed.state() == LaneLifecycleState.ACTIVE)) {
+      return refreshed;
+    }
+    throw new InventoryDomainException(
+        InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+        "Exclusive recovery conflict on " + from + " -> " + to + " for " + laneKey.fifoGroupId());
   }
 
   private boolean hasUnresolvedPoison(LaneKey laneKey, long oldEpoch) {
@@ -366,13 +386,15 @@ public final class RecoverLaneHandler {
       LaneLease currentLease,
       long sealedSeq,
       String detail) {
+    Instant now = clock.instant();
+    bestEffortFenceRedis(laneKey, currentLease.epoch(), now);
     journalStore.transitionLaneState(
         laneKey,
         currentLease.epoch(),
         currentLease.version(),
         currentLease.state(),
         LaneLifecycleState.QUARANTINED,
-        clock.instant());
+        now);
     return result(
         command,
         currentLease.epoch(),

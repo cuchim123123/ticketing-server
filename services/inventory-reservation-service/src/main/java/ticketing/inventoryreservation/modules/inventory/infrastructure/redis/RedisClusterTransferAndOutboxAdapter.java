@@ -174,6 +174,15 @@ final class RedisClusterTransferAndOutboxAdapter {
   }
 
   void fenceLane(LaneKey laneKey, long expectedEpoch, Instant now) {
+    executeControlAction(laneKey, expectedEpoch, now, "FENCE_LANE");
+  }
+
+  void cancelLane(LaneKey laneKey, long expectedEpoch, Instant now) {
+    executeControlAction(laneKey, expectedEpoch, now, "CANCEL_PERFORMANCE");
+  }
+
+  private void executeControlAction(
+      LaneKey laneKey, long expectedEpoch, Instant now, String action) {
     String tag = RedisLaneKeySpace.hashTag(laneKey);
     String[] keys = {
       RedisLaneKeySpace.meta(tag),
@@ -185,7 +194,7 @@ final class RedisClusterTransferAndOutboxAdapter {
         scriptExecutor.execute(
             "lane_control_and_binding.lua",
             keys,
-            "FENCE_LANE",
+            action,
             Long.toString(expectedEpoch),
             "",
             Long.toString(now.toEpochMilli()),

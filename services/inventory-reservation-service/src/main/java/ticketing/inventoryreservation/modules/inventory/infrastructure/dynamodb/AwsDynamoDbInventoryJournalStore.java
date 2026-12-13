@@ -9,6 +9,7 @@ import ticketing.inventoryreservation.modules.inventory.application.models.Journ
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
+import ticketing.inventoryreservation.modules.inventory.application.models.PerformanceCutoffRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.EscrowTransfer;
@@ -84,6 +85,29 @@ public final class AwsDynamoDbInventoryJournalStore implements InventoryJournalS
       Instant now) {
     return leaseStore.transitionLaneState(
         laneKey, expectedEpoch, expectedVersion, expectedCurrentState, nextState, now);
+  }
+
+  @Override
+  public boolean claimOrAdvanceRecoveryState(
+      LaneKey laneKey,
+      long expectedEpoch,
+      long expectedVersion,
+      LaneLifecycleState expectedCurrentState,
+      LaneLifecycleState nextState,
+      String recoveryOwnerInstanceId,
+      String recoveryOwnerEndpoint,
+      Instant now,
+      int recoveryLeaseSeconds) {
+    return leaseStore.claimOrAdvanceRecoveryState(
+        laneKey,
+        expectedEpoch,
+        expectedVersion,
+        expectedCurrentState,
+        nextState,
+        recoveryOwnerInstanceId,
+        recoveryOwnerEndpoint,
+        now,
+        recoveryLeaseSeconds);
   }
 
   @Override
@@ -234,5 +258,15 @@ public final class AwsDynamoDbInventoryJournalStore implements InventoryJournalS
   @Override
   public Optional<EscrowTransfer> findTransfer(UUID transferId) {
     return recoveryStore.findTransfer(transferId);
+  }
+
+  @Override
+  public void savePerformanceCutoffs(PerformanceCutoffRecord cutoffs) {
+    recoveryStore.savePerformanceCutoffs(cutoffs);
+  }
+
+  @Override
+  public Optional<PerformanceCutoffRecord> findPerformanceCutoffs(UUID performanceId) {
+    return recoveryStore.findPerformanceCutoffs(performanceId);
   }
 }

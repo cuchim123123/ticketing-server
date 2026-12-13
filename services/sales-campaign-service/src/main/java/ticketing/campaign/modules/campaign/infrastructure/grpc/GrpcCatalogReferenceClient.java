@@ -6,12 +6,17 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.MetadataUtils;
 import jakarta.annotation.PreDestroy;
+import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ticketing.campaign.modules.campaign.application.ports.outbound.CatalogPolicyLookupPort;
 import ticketing.contracts.catalog.v1.CatalogInternalServiceGrpc;
+import ticketing.contracts.catalog.v1.GetPerformancePolicyRequest;
+import ticketing.contracts.catalog.v1.GetPerformancePolicyResponse;
 import ticketing.contracts.catalog.v1.ValidateReferencesRequest;
 import ticketing.contracts.catalog.v1.ValidateReferencesResponse;
 
@@ -20,7 +25,7 @@ import ticketing.contracts.catalog.v1.ValidateReferencesResponse;
  * contracts/grpc/proto/catalog/v1/catalog_internal.proto}, calling {@code
  * CatalogInternalService/ValidateEventPerformanceCategory} with bounded 2s deadline.
  */
-public final class GrpcCatalogReferenceClient {
+public final class GrpcCatalogReferenceClient implements CatalogPolicyLookupPort {
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcCatalogReferenceClient.class);
   private static final Metadata.Key<String> INTERNAL_TOKEN_HEADER =
       Metadata.Key.of("x-internal-service-token", Metadata.ASCII_STRING_MARSHALLER);
@@ -66,6 +71,38 @@ public final class GrpcCatalogReferenceClient {
           categoryId,
           ex.getStatus());
       return false;
+    }
+  }
+
+  @Override
+  public Optional<PerformancePolicyCutoffs> findPerformancePolicyCutoffs(UUID performanceId) {
+    Objects.requireNonNull(performanceId, "performanceId required");
+    try {
+      CatalogInternalServiceGrpc.CatalogInternalServiceBlockingStub stub =
+          CatalogInternalServiceGrpc.newBlockingStub(channel);
+      if (!internalAuthToken.isBlank()) {
+        Metadata headers = new Metadata();
+        headers.put(INTERNAL_TOKEN_HEADER, internalAuthToken);
+        stub = stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+      }
+      GetPerformancePolicyResponse resp =
+          stub.withDeadlineAfter(DEADLINE_SECONDS, TimeUnit.SECONDS)
+              .getPerformancePolicy(
+                  GetPerformancePolicyRequest.newBuilder()
+                      .setPerformanceId(performanceId.toString())
+                      .build());
+      if (resp.getLastSellableAt().isBlank() || resp.getCheckInClosesAt().isBlank()) {
+        return Optional.empty();
+      }
+      return Optional.of(
+          new PerformancePolicyCutoffs(
+              Instant.parse(resp.getLastSellableAt()), Instant.parse(resp.getCheckInClosesAt())));
+    } catch (StatusRuntimeException | IllegalArgumentException ex) {
+      LOGGER.warn(
+          "Catalog gRPC performance policy lookup failed perf={}: {}",
+          performanceId,
+          ex.getMessage());
+      return Optional.empty();
     }
   }
 

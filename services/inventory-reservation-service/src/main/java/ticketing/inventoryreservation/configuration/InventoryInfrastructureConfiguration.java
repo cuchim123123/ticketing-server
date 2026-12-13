@@ -19,6 +19,9 @@ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClientBuilder;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
 import ticketing.inventoryreservation.modules.inventory.application.commands.commitreservation.CommitReservationHandler;
@@ -34,14 +37,17 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.res
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.HashPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.PeerLaneGatewayPort;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.AwsDynamoDbInventoryJournalStore;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.DynamoDbJournalTransactionApplier;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.DynamoDbLeaseStore;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.DynamoDbOutboxStore;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.DynamoDbRecoveryStore;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb.S3CertifiedSnapshotBlobStore;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.grpc.InventoryGrpcServer;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisClusterConnectionManager;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisClusterLuaLaneEngine;
@@ -168,9 +174,32 @@ public class InventoryInfrastructureConfiguration {
   }
 
   @Bean
+  S3Client s3Client(InventoryInfrastructureProperties props) {
+    S3ClientBuilder builder =
+        S3Client.builder()
+            .region(Region.of(props.awsRegion()))
+            .credentialsProvider(
+                StaticCredentialsProvider.create(
+                    AwsBasicCredentials.create(props.awsAccessKey(), props.awsSecretKey())))
+            .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+    if (props.s3Endpoint() != null && !props.s3Endpoint().isBlank()) {
+      builder.endpointOverride(URI.create(props.s3Endpoint()));
+    }
+    return builder.build();
+  }
+
+  @Bean
+  S3CertifiedSnapshotBlobStore s3CertifiedSnapshotBlobStore(
+      S3Client s3Client, InventoryInfrastructureProperties props) {
+    return new S3CertifiedSnapshotBlobStore(s3Client, props.effectiveSnapshotBucket());
+  }
+
+  @Bean
   DynamoDbRecoveryStore dynamoDbRecoveryStore(
-      DynamoDbClient dynamoDbClient, ObjectMapper objectMapper) {
-    return new DynamoDbRecoveryStore(dynamoDbClient, objectMapper);
+      DynamoDbClient dynamoDbClient,
+      ObjectMapper objectMapper,
+      S3CertifiedSnapshotBlobStore snapshotBlobStore) {
+    return new DynamoDbRecoveryStore(dynamoDbClient, objectMapper, snapshotBlobStore);
   }
 
   @Bean
@@ -188,14 +217,18 @@ public class InventoryInfrastructureConfiguration {
       InventoryInfrastructureProperties props,
       ManageGrantBindingHandler manageGrantBindingHandler,
       InventoryLaneEnginePort laneEngine,
-      InventoryJournalStorePort journalStore) {
+      InventoryJournalStorePort journalStore,
+      LaneOwnershipPort ownership,
+      PeerLaneGatewayPort peerGateway) {
     return new InventoryGrpcServer(
         props.effectiveGrpcBindAddress(),
         props.effectiveGrpcPort(),
         props.effectiveGrpcInternalAuthToken(),
         manageGrantBindingHandler,
         laneEngine,
-        journalStore);
+        journalStore,
+        ownership,
+        peerGateway);
   }
 
   @Bean
@@ -214,6 +247,9 @@ public class InventoryInfrastructureConfiguration {
       DurableMutationPublisherPort publisher,
       InventoryJournalStorePort journalStore,
       LaneOwnershipPort ownership,
+      FifoHandoffQueuePort fifoQueue,
+      InventoryIdGenerator idGenerator,
+      PeerLaneGatewayPort peerGateway,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
@@ -235,6 +271,9 @@ public class InventoryInfrastructureConfiguration {
             publisher,
             journalStore,
             ownership,
+            fifoQueue,
+            idGenerator,
+            peerGateway,
             sqsClient,
             kafkaTemplate,
             objectMapper,

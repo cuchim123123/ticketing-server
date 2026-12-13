@@ -5,10 +5,12 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import ticketing.inventoryreservation.modules.inventory.application.models.DurablePublishOutcome;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
@@ -20,6 +22,7 @@ public final class InitializeInventoryHandler {
   private final InventoryLaneEnginePort laneEngine;
   private final DurableMutationPublisherPort publisher;
   private final LaneOwnershipPort ownership;
+  private final Optional<InventoryJournalStorePort> journalStore;
   private final int leaseSeconds;
   private final Clock clock;
 
@@ -29,9 +32,20 @@ public final class InitializeInventoryHandler {
       LaneOwnershipPort ownership,
       int leaseSeconds,
       Clock clock) {
+    this(laneEngine, publisher, ownership, null, leaseSeconds, clock);
+  }
+
+  public InitializeInventoryHandler(
+      InventoryLaneEnginePort laneEngine,
+      DurableMutationPublisherPort publisher,
+      LaneOwnershipPort ownership,
+      InventoryJournalStorePort journalStore,
+      int leaseSeconds,
+      Clock clock) {
     this.laneEngine = Objects.requireNonNull(laneEngine, "laneEngine required");
     this.publisher = Objects.requireNonNull(publisher, "publisher required");
     this.ownership = Objects.requireNonNull(ownership, "ownership required");
+    this.journalStore = Optional.ofNullable(journalStore);
     this.leaseSeconds = leaseSeconds;
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
@@ -42,6 +56,9 @@ public final class InitializeInventoryHandler {
     int handedOff = 0;
     for (int laneId = 0; laneId < command.laneCount(); laneId++) {
       LaneKey laneKey = new LaneKey(command.performanceId(), laneId);
+      if (isAlreadyInitializedByPeer(laneKey, now)) {
+        continue;
+      }
       LaneLease lease = ownership.acquireInitialLease(laneKey, now, leaseSeconds);
       Map<UUID, Integer> laneShare = new LinkedHashMap<>();
       for (Map.Entry<UUID, Integer> entry : command.configuredCapacityByCategory().entrySet()) {
@@ -74,5 +91,22 @@ public final class InitializeInventoryHandler {
     }
     return new InitializeInventoryResult(
         command.operationId(), command.performanceId(), command.laneCount(), handedOff);
+  }
+
+  private boolean isAlreadyInitializedByPeer(LaneKey laneKey, Instant now) {
+    if (journalStore.isEmpty()) {
+      return false;
+    }
+    Optional<LaneLease> existing = journalStore.get().findLeaseFresh(laneKey);
+    if (existing.isEmpty()) {
+      return false;
+    }
+    LaneLease cur = existing.get();
+    return cur.isValidAt(now)
+        && !ownership.ownerInstanceId().equals(cur.ownerInstanceId())
+        && laneEngine
+            .snapshotLaneCompact(laneKey)
+            .map(s -> !s.categoryBuckets().isEmpty())
+            .orElse(false);
   }
 }

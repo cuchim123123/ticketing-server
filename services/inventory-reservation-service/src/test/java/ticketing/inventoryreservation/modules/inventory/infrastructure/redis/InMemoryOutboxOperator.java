@@ -79,8 +79,22 @@ final class InMemoryOutboxOperator {
   static void fenceLane(InMemoryLaneSlot slot, long expectedEpoch) {
     slot.lock.lock();
     try {
-      if (slot.epoch == expectedEpoch) {
+      if (slot.epoch == expectedEpoch && slot.state != LaneLifecycleState.CANCELLED) {
         slot.state = LaneLifecycleState.FENCING;
+      }
+    } finally {
+      slot.lock.unlock();
+    }
+  }
+
+  static void cancelLane(InMemoryLaneSlot slot, long expectedEpoch) {
+    slot.lock.lock();
+    try {
+      if (slot.epoch == expectedEpoch) {
+        slot.state = LaneLifecycleState.CANCELLED;
+        for (var entry : java.util.List.copyOf(slot.offerPolicies.entrySet())) {
+          slot.offerPolicies.put(entry.getKey(), entry.getValue().deactivated());
+        }
       }
     } finally {
       slot.lock.unlock();

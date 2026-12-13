@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.Map;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
@@ -31,6 +32,7 @@ import ticketing.campaign.modules.campaign.application.commands.createcampaign.C
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignIdGenerator;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignLifecyclePort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignReadPort;
+import ticketing.campaign.modules.campaign.application.ports.outbound.CatalogPolicyLookupPort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampaignRepository;
 import ticketing.campaign.modules.campaign.application.queries.getcampaign.GetCampaignHandler;
 import ticketing.campaign.modules.campaign.application.queries.listcampaignoffers.ListCampaignOffersHandler;
@@ -183,8 +185,15 @@ public class CampaignModuleConfiguration {
       CampaignLifecyclePort lifecyclePort,
       CampaignIdGenerator idGenerator,
       TransactionRunner transactions,
+      ObjectProvider<CatalogPolicyLookupPort> catalogPolicyLookupProvider,
       Clock clock) {
-    return new ActivateCampaignHandler(repository, lifecyclePort, idGenerator, transactions, clock);
+    return new ActivateCampaignHandler(
+        repository,
+        lifecyclePort,
+        idGenerator,
+        transactions,
+        catalogPolicyLookupProvider.getIfAvailable(),
+        clock);
   }
 
   @Bean
@@ -214,9 +223,15 @@ public class CampaignModuleConfiguration {
       CampaignLifecyclePort lifecyclePort,
       CampaignIdGenerator idGenerator,
       TransactionRunner transactions,
+      ObjectProvider<CatalogPolicyLookupPort> catalogPolicyLookupProvider,
       Clock clock) {
     return new AdjustOfferAllocationHandler(
-        repository, lifecyclePort, idGenerator, transactions, clock);
+        repository,
+        lifecyclePort,
+        idGenerator,
+        transactions,
+        catalogPolicyLookupProvider.getIfAvailable(),
+        clock);
   }
 
   @Bean(destroyMethod = "close")

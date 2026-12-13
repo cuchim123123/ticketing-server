@@ -5,6 +5,7 @@ import io.grpc.Metadata;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.MetadataUtils;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -39,17 +40,36 @@ public final class GrpcInventoryBindingGateway
   @Override
   public boolean installBinding(
       UUID performanceId, int laneId, String bindingKey, String operationId) {
+    return installBinding(performanceId, laneId, bindingKey, operationId, null, null, null);
+  }
+
+  @Override
+  public boolean installBinding(
+      UUID performanceId,
+      int laneId,
+      String bindingKey,
+      String operationId,
+      UUID customerId,
+      UUID campaignId,
+      Instant expiresAt) {
     try {
-      ManageGrantBindingResponse resp =
-          newStub()
-              .manageGrantBinding(
-                  ManageGrantBindingRequest.newBuilder()
-                      .setOperationId(operationId)
-                      .setPerformanceId(performanceId.toString())
-                      .setLaneId(laneId)
-                      .setRevoke(false)
-                      .setBindingKey(bindingKey)
-                      .build());
+      ManageGrantBindingRequest.Builder req =
+          ManageGrantBindingRequest.newBuilder()
+              .setOperationId(operationId)
+              .setPerformanceId(performanceId.toString())
+              .setLaneId(laneId)
+              .setRevoke(false)
+              .setBindingKey(bindingKey);
+      if (customerId != null) {
+        req.setCustomerId(customerId.toString());
+      }
+      if (campaignId != null) {
+        req.setCampaignId(campaignId.toString());
+      }
+      if (expiresAt != null) {
+        req.setExpiresAtEpochMs(expiresAt.toEpochMilli());
+      }
+      ManageGrantBindingResponse resp = newStub().manageGrantBinding(req.build());
       String outcome = resp.getOutcome();
       return "INSTALLED".equals(outcome) || "ACTIVE".equals(outcome);
     } catch (StatusRuntimeException ex) {

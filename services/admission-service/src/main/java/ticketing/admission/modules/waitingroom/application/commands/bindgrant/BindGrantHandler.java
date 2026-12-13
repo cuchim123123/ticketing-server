@@ -171,7 +171,10 @@ public final class BindGrantHandler {
               prepared.performanceId(),
               prepared.laneId(),
               prepared.laneBindingKey(),
-              "INST-" + prepared.id());
+              "INST-" + prepared.id(),
+              step1.grant().customerId(),
+              step1.grant().campaignId(),
+              step1.grant().expiresAt());
     } finally {
       if (!installed) {
         cleanupPreparingBinding(prepared.grantId());

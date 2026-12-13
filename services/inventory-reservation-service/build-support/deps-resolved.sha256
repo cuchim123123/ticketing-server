@@ -1069,13 +1069,19 @@ d99e6dd2d442ec95f2ecf7eb2b3e28c2a4bf70a151d8b7667d61c556ea9d87e0  software/amazo
 10d206bd531c88ec69ad0ddbb85c596ffb40214ffc820f9be03b3d2ad5cc3081  software/amazon/awssdk/annotations/2.31.18/annotations-2.31.18.pom
 dc797ef4c03723e746a8e4c1234f8c835a12920b670856ae95106a16686197fd  software/amazon/awssdk/apache-client/2.31.18/apache-client-2.31.18.jar
 0cea2db80a16096722b86a01965fa9696ffd20c7acb9e39db318aa8b94a4dff8  software/amazon/awssdk/apache-client/2.31.18/apache-client-2.31.18.pom
+4283c62533f79991bd698682690bf391de75b9453897349df6c2abcf03d1fbf0  software/amazon/awssdk/arns/2.31.18/arns-2.31.18.jar
+05d734d9426cfc0941a53f12fc7a0ed22dd4ad15ffd6960913701910176b9875  software/amazon/awssdk/arns/2.31.18/arns-2.31.18.pom
 5dbb4bf44f6cf16d538bf1aeb0437c440fe14a268b163b24d0b4c39dc93f92ad  software/amazon/awssdk/auth/2.31.18/auth-2.31.18.jar
 d414c2656688fcee10d64ca8777337f4a8fb7081f2e81526b9eb7133ab743169  software/amazon/awssdk/auth/2.31.18/auth-2.31.18.pom
 146176bb646f9a26c3b11213161c8807c5d4642899f243c53c9fc565dd25bad0  software/amazon/awssdk/aws-core/2.31.18/aws-core-2.31.18.jar
 cc646ccb72230a45722c0d690a27920c918c324c2716bb53450431a795515f62  software/amazon/awssdk/aws-core/2.31.18/aws-core-2.31.18.pom
 64e20619e16b4ed57382508cb3d78d766f9429d7bf923147546faaa66df958c2  software/amazon/awssdk/aws-json-protocol/2.31.18/aws-json-protocol-2.31.18.jar
 27e49f436e4b49967cb391f1c255ae5c4c626e22baddb2ac477255454c4f6625  software/amazon/awssdk/aws-json-protocol/2.31.18/aws-json-protocol-2.31.18.pom
+01d52e8332a2f5d6975a9ba812596e58910bf50104fda9ec59d7ea1f0ed6c494  software/amazon/awssdk/aws-query-protocol/2.31.18/aws-query-protocol-2.31.18.jar
+b7690b18ea96aa6180dd474619648c5cc1096945cb31db084c175a80852bfebf  software/amazon/awssdk/aws-query-protocol/2.31.18/aws-query-protocol-2.31.18.pom
 c6ecdbea9b252b1cd56e16950bd9bd3ea0f21aa504c3d0f68cc658435d62884d  software/amazon/awssdk/aws-sdk-java-pom/2.31.18/aws-sdk-java-pom-2.31.18.pom
+c5c14097b43c726d84b1f37867e72aaa2d991b62f7bc60feb48597518e79c1a1  software/amazon/awssdk/aws-xml-protocol/2.31.18/aws-xml-protocol-2.31.18.jar
+058b5234aaea65027d38fd611fa894b00498beae7812aec21e368df2e3fdcae2  software/amazon/awssdk/aws-xml-protocol/2.31.18/aws-xml-protocol-2.31.18.pom
 d8e08714069b096420ccadbb2a1b24a62783fecd8d047acdd704001d6dc2cfa4  software/amazon/awssdk/bom-internal/2.31.18/bom-internal-2.31.18.pom
 1c21334b44725a2fc92528b2872d9b7bff8fecefc9990201dadb2f0b97ed28f6  software/amazon/awssdk/bom/2.31.18/bom-2.31.18.pom
 497549a7f4b256d2fa5cb7d44f6e961c7784a42e771ca71acacdb57f17e2ddeb  software/amazon/awssdk/checksums-spi/2.31.18/checksums-spi-2.31.18.jar
@@ -1083,6 +1089,8 @@ d8e08714069b096420ccadbb2a1b24a62783fecd8d047acdd704001d6dc2cfa4  software/amazo
 1641c6bdca95a0fdc38bd0ed051ea48b19f2f8612ab9de0600a5d2bd0268115f  software/amazon/awssdk/checksums/2.31.18/checksums-2.31.18.jar
 5328bb1663d9eee5de5a90ce8fd8c894884b72c549b8c8c880fcbfe017712e61  software/amazon/awssdk/checksums/2.31.18/checksums-2.31.18.pom
 60a57bcb6fa9320cdfb4a2f953f404dcbd7b5e9027c1110dc0011c615022a95a  software/amazon/awssdk/core/2.31.18/core-2.31.18.pom
+41d93a2af80760ba93e58a3563718b51cc7f50e0b4b9749a876dbe6830cb5f22  software/amazon/awssdk/crt-core/2.31.18/crt-core-2.31.18.jar
+75fae636da3a63406fac268b0d6ba7ffabab5d25aa686d9cde666846dbc63ac8  software/amazon/awssdk/crt-core/2.31.18/crt-core-2.31.18.pom
 b477ed0d451315ac7781bc8eb46fd3ab48784ce688b924386856da09a849900f  software/amazon/awssdk/dynamodb/2.31.18/dynamodb-2.31.18.jar
 d0512a0d0b7071344aec934d44adf8d7083fc7de1cb905f362991a41afefa537  software/amazon/awssdk/dynamodb/2.31.18/dynamodb-2.31.18.pom
 5ab00732f7727d3b14491a3cf7069a8233013c707f6ecc5f0df222c2a431b06a  software/amazon/awssdk/endpoints-spi/2.31.18/endpoints-spi-2.31.18.jar
@@ -1117,6 +1125,8 @@ bc8071c3d7621ea406219c25f26168fd1cfe92fa4cd9dd203b1876c3392a049f  software/amazo
 9b9e507203c917882b64b694c3ca06b707e7f9af1ff6ea2abfb3deb94b3fb6e3  software/amazon/awssdk/retries-spi/2.31.18/retries-spi-2.31.18.pom
 547082268675e3e220ec23eef75538f9bf081d4f69c88ec9868219dae824e966  software/amazon/awssdk/retries/2.31.18/retries-2.31.18.jar
 3e906debc30b52fa6b3033ca93f52d05bc19a62077cdae4cbab26bcf89053cd4  software/amazon/awssdk/retries/2.31.18/retries-2.31.18.pom
+35aca66955a8b6b3c73203b7b3424e04986734b2e59eaba201e46b55d15bf7eb  software/amazon/awssdk/s3/2.31.18/s3-2.31.18.jar
+8b41ccdbcdd4410b5480bea5bc323286b4aeae996755460396518ed4ca6a8e42  software/amazon/awssdk/s3/2.31.18/s3-2.31.18.pom
 78badde1eb5a0aa5b1c0af9a456cf4318fcb34a8edbea4513f236d83e64e12c1  software/amazon/awssdk/sdk-core/2.31.18/sdk-core-2.31.18.jar
 6db1d299dbe83981fdbe753f20b60e0ccbe9c131450bf902649895bafeb7eca9  software/amazon/awssdk/sdk-core/2.31.18/sdk-core-2.31.18.pom
 9d55189b43612fbaa0162522a21f3e4d7dc8448a89d230671938164ec5ddeb0a  software/amazon/awssdk/services/2.31.18/services-2.31.18.pom

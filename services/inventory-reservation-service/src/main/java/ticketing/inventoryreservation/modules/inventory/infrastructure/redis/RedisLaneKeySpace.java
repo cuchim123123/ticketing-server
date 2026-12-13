@@ -98,6 +98,14 @@ public final class RedisLaneKeySpace {
     return tag + ":seq_res";
   }
 
+  public static String allocTarget(String tag) {
+    return tag + ":alloc_target";
+  }
+
+  public static String quotaTarget(String tag) {
+    return tag + ":quota_target";
+  }
+
   public static String[] allLaneKeys(String tag) {
     return new String[] {
       meta(tag),
@@ -119,7 +127,9 @@ public final class RedisLaneKeySpace {
       reservations(tag),
       resDetail(tag),
       outbox(tag),
-      seqRes(tag)
+      seqRes(tag),
+      allocTarget(tag),
+      quotaTarget(tag)
     };
   }
 }

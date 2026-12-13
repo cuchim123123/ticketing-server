@@ -43,9 +43,9 @@ public final class ReserveInventoryController {
                 request.performanceId(),
                 idempotencyKey,
                 items,
-                request.authLeaseExpiresAt(),
+                null,
                 request.permitBindingKey(),
-                request.permitExpiresAt(),
+                null,
                 null,
                 authLeaseJwt));
     var lines =

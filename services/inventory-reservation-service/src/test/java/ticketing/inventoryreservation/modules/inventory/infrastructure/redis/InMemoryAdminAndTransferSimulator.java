@@ -92,24 +92,57 @@ final class InMemoryAdminAndTransferSimulator {
         throw new InventoryDomainException(
             InventoryErrorCode.INVALID_REQUEST, "Unknown category " + categoryId);
       }
-      if (dedicatedDelta < 0 || bucket.generalAvailable < dedicatedDelta) {
+      if (dedicatedDelta < 0) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.INVALID_REQUEST, "Target dedicated allocation cannot be negative");
+      }
+      int prevTarget = slot.allocTargetByOffer.getOrDefault(offerId, 0);
+      int delta = dedicatedDelta - prevTarget;
+      if (delta > 0 && bucket.generalAvailable < delta) {
         throw new InventoryDomainException(
             InventoryErrorCode.INSUFFICIENT_STOCK, "Insufficient general stock for allocation");
       }
-      if (dedicatedDelta > 0) {
-        bucket.generalAvailable -= dedicatedDelta;
-        bucket.dedicatedByOffer.merge(offerId, dedicatedDelta, Integer::sum);
+      if (delta < 0 && bucket.dedicatedByOffer.getOrDefault(offerId, 0) < (-delta)) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.INSUFFICIENT_STOCK,
+            "Insufficient unheld dedicated stock to reclaim allocation");
       }
+      Integer newRemQuota = null;
+      if (quantityCap != null) {
+        if (quantityCap < 0) {
+          throw new InventoryDomainException(
+              InventoryErrorCode.INVALID_REQUEST, "Offer quantityCap cannot be negative");
+        }
+        Integer prevCap = slot.quotaTargetByOffer.get(offerId);
+        Integer curRem = slot.remainingQuotaByOffer.get(offerId);
+        if (prevCap != null && curRem != null) {
+          newRemQuota = curRem + (quantityCap - prevCap);
+          if (newRemQuota < 0) {
+            throw new InventoryDomainException(
+                InventoryErrorCode.OFFER_CAP_EXCEEDED,
+                "Cannot reduce offer quantityCap below consumed reservations");
+          }
+        } else {
+          newRemQuota = quantityCap;
+        }
+      }
+      if (delta != 0) {
+        bucket.generalAvailable -= delta;
+        bucket.dedicatedByOffer.merge(offerId, delta, Integer::sum);
+      }
+      slot.allocTargetByOffer.put(offerId, dedicatedDelta);
       slot.offerToCategory.put(offerId, categoryId);
       if (quantityCap != null) {
-        slot.remainingQuotaByOffer.put(offerId, quantityCap);
+        slot.remainingQuotaByOffer.put(offerId, newRemQuota);
+        slot.quotaTargetByOffer.put(offerId, quantityCap);
       } else {
         slot.remainingQuotaByOffer.remove(offerId);
+        slot.quotaTargetByOffer.remove(offerId);
       }
       bucket.assertConserved();
 
       String detailJson =
-          codec.encodePrepareAllocationDetail(categoryId, offerId, dedicatedDelta, quantityCap);
+          codec.encodePrepareAllocationDetail(categoryId, offerId, delta, quantityCap);
       String payloadHash = hashPort.sha256Hex("PREPARE:" + operationId + ":" + offerId);
       long seq =
           slot.appendAtomicOutbox(
@@ -142,11 +175,32 @@ final class InMemoryAdminAndTransferSimulator {
         return slot.parseReplayReceipt(existingOp);
       }
       slot.requireActiveOwner(epoch, ownerInstanceId);
+      Integer newRemQuota = null;
+      if (policy.quantityCap() != null) {
+        int newCap = policy.quantityCap();
+        Integer prevCap = slot.quotaTargetByOffer.get(policy.offerId());
+        Integer curRem = slot.remainingQuotaByOffer.get(policy.offerId());
+        if (prevCap != null && curRem != null) {
+          newRemQuota = curRem + (newCap - prevCap);
+          if (newRemQuota < 0) {
+            throw new InventoryDomainException(
+                InventoryErrorCode.OFFER_CAP_EXCEEDED,
+                "Cannot reduce offer quantityCap below consumed reservations");
+          }
+        } else if (curRem != null) {
+          newRemQuota = curRem;
+        } else {
+          newRemQuota = newCap;
+        }
+      }
       slot.offerPolicies.put(policy.offerId(), policy);
       slot.offerToCategory.put(policy.offerId(), policy.categoryId());
-      if (policy.quantityCap() != null
-          && !slot.remainingQuotaByOffer.containsKey(policy.offerId())) {
-        slot.remainingQuotaByOffer.put(policy.offerId(), policy.quantityCap());
+      if (policy.quantityCap() != null) {
+        slot.remainingQuotaByOffer.put(policy.offerId(), newRemQuota);
+        slot.quotaTargetByOffer.put(policy.offerId(), policy.quantityCap());
+      } else {
+        slot.remainingQuotaByOffer.remove(policy.offerId());
+        slot.quotaTargetByOffer.remove(policy.offerId());
       }
       String detailJson = codec.encodeActivatePolicyDetail(policy);
       String payloadHash =
@@ -286,6 +340,9 @@ final class InMemoryAdminAndTransferSimulator {
       String operationId,
       boolean revoke,
       String bindingKey,
+      UUID customerId,
+      UUID campaignId,
+      Instant expiresAt,
       Instant now) {
     slot.lock.lock();
     try {
@@ -296,10 +353,13 @@ final class InMemoryAdminAndTransferSimulator {
       slot.requireActiveOwner(epoch, ownerInstanceId);
       String outcome;
       MutationType mutType;
+      String cur = slot.permitBindings.get(bindingKey);
+      boolean curIsActive = "ACTIVE".equals(cur) || (cur != null && cur.startsWith("ACTIVE|"));
+      String bindingValue =
+          RedisLaneCodec.encodePermitBindingValue(customerId, campaignId, expiresAt);
       if (revoke) {
         mutType = MutationType.REVOKE_BINDING;
-        String cur = slot.permitBindings.get(bindingKey);
-        if (cur == null || "ACTIVE".equals(cur) || "REVOKED".equals(cur)) {
+        if (cur == null || curIsActive || "REVOKED".equals(cur)) {
           slot.permitBindings.put(bindingKey, "REVOKED");
           outcome = "UNUSED_REVOKED";
         } else {
@@ -307,12 +367,23 @@ final class InMemoryAdminAndTransferSimulator {
         }
       } else {
         mutType = MutationType.INSTALL_BINDING;
-        slot.permitBindings.putIfAbsent(bindingKey, "ACTIVE");
-        outcome = "INSTALLED";
+        if (cur == null || curIsActive) {
+          slot.permitBindings.put(bindingKey, bindingValue);
+          outcome = "INSTALLED";
+        } else {
+          outcome = cur;
+        }
       }
-      String detailJson = codec.encodeBindingDetail(bindingKey, revoke);
+      String detailJson =
+          codec.encodeBindingDetail(bindingKey, revoke, customerId, campaignId, expiresAt);
       String payloadHash =
-          hashPort.sha256Hex((revoke ? "REVOKE:" : "INSTALL:") + operationId + ":" + bindingKey);
+          hashPort.sha256Hex(
+              (revoke ? "REVOKE:" : "INSTALL:")
+                  + operationId
+                  + ":"
+                  + bindingKey
+                  + ":"
+                  + bindingValue);
       long seq =
           slot.appendAtomicOutbox(
               ownerInstanceId, operationId, mutType, payloadHash, now, null, detailJson, hashPort);

@@ -49,6 +49,7 @@ final class JournalMutationReplayApplier {
       case FENCE_LANE -> {
         // Control fence marker does not mutate inventory buckets
       }
+      case CANCEL_PERFORMANCE -> applyCancelPerformance(st, rec);
     }
     st.sequence = rec.sequence();
     st.endHash = rec.endHash();
@@ -78,15 +79,24 @@ final class JournalMutationReplayApplier {
     UUID catId = UUID.fromString(detail.get("categoryId").asText());
     UUID offerId = UUID.fromString(detail.get("offerId").asText());
     int delta = detail.path("dedicatedDelta").asInt(0);
-    if (delta > 0) {
+    if (delta != 0) {
       st.general.put(catId, st.general.getOrDefault(catId, 0) - delta);
       st.dedicated.put(offerId, st.dedicated.getOrDefault(offerId, 0) + delta);
     }
     st.offerCategory.put(offerId, catId);
     if (detail.hasNonNull("quantityCap")) {
-      st.remainingQuota.put(offerId, detail.get("quantityCap").asInt());
+      int newCap = detail.get("quantityCap").asInt();
+      Integer prevCap = st.quotaTarget.get(offerId);
+      Integer curRem = st.remainingQuota.get(offerId);
+      if (prevCap != null && curRem != null) {
+        st.remainingQuota.put(offerId, curRem + (newCap - prevCap));
+      } else {
+        st.remainingQuota.put(offerId, newCap);
+      }
+      st.quotaTarget.put(offerId, newCap);
     } else {
       st.remainingQuota.remove(offerId);
+      st.quotaTarget.remove(offerId);
     }
     st.appliedOps.put(rec.operationId(), rec.epoch() + "|" + rec.sequence() + "|PREPARED");
   }
@@ -95,8 +105,19 @@ final class JournalMutationReplayApplier {
     OfferPolicy pol = fromJson(rec.detailJson(), OfferPolicy.class);
     st.offerPolicies.put(pol.offerId(), pol);
     st.offerCategory.put(pol.offerId(), pol.categoryId());
-    if (pol.quantityCap() != null && !st.remainingQuota.containsKey(pol.offerId())) {
-      st.remainingQuota.put(pol.offerId(), pol.quantityCap());
+    if (pol.quantityCap() != null) {
+      int newCap = pol.quantityCap();
+      Integer prevCap = st.quotaTarget.get(pol.offerId());
+      Integer curRem = st.remainingQuota.get(pol.offerId());
+      if (prevCap != null && curRem != null) {
+        st.remainingQuota.put(pol.offerId(), curRem + (newCap - prevCap));
+      } else if (curRem == null) {
+        st.remainingQuota.put(pol.offerId(), newCap);
+      }
+      st.quotaTarget.put(pol.offerId(), newCap);
+    } else {
+      st.remainingQuota.remove(pol.offerId());
+      st.quotaTarget.remove(pol.offerId());
     }
     st.appliedOps.put(rec.operationId(), rec.epoch() + "|" + rec.sequence() + "|ACTIVATED");
   }
@@ -274,15 +295,38 @@ final class JournalMutationReplayApplier {
 
   private void applyInstallBinding(
       ReconstructedLaneAccumulator st, MutationRecord rec, JsonNode detail) {
-    st.permitBindings.putIfAbsent(detail.get("bindingKey").asText(), "ACTIVE");
+    String key = detail.get("bindingKey").asText();
+    String value = "ACTIVE";
+    if (detail.hasNonNull("customerId")
+        && detail.hasNonNull("campaignId")
+        && detail.hasNonNull("expiresAtEpochMs")) {
+      value =
+          "ACTIVE|"
+              + detail.get("customerId").asText()
+              + "|"
+              + detail.get("campaignId").asText()
+              + "|"
+              + detail.get("expiresAtEpochMs").asLong();
+    }
+    String existing = st.permitBindings.get(key);
+    if (existing == null || "ACTIVE".equals(existing) || existing.startsWith("ACTIVE|")) {
+      st.permitBindings.put(key, value);
+    }
     st.appliedOps.put(rec.operationId(), rec.epoch() + "|" + rec.sequence() + "|INSTALLED");
+  }
+
+  private void applyCancelPerformance(ReconstructedLaneAccumulator st, MutationRecord rec) {
+    for (Map.Entry<UUID, OfferPolicy> e : List.copyOf(st.offerPolicies.entrySet())) {
+      st.offerPolicies.put(e.getKey(), e.getValue().deactivated());
+    }
+    st.appliedOps.put(rec.operationId(), rec.epoch() + "|" + rec.sequence() + "|CANCELLED");
   }
 
   private void applyRevokeBinding(
       ReconstructedLaneAccumulator st, MutationRecord rec, JsonNode detail) {
     String key = detail.get("bindingKey").asText();
     String cur = st.permitBindings.get(key);
-    if (cur == null || "ACTIVE".equals(cur) || "REVOKED".equals(cur)) {
+    if (cur == null || "ACTIVE".equals(cur) || cur.startsWith("ACTIVE|") || "REVOKED".equals(cur)) {
       st.permitBindings.put(key, "REVOKED");
       st.appliedOps.put(rec.operationId(), rec.epoch() + "|" + rec.sequence() + "|UNUSED_REVOKED");
     } else {

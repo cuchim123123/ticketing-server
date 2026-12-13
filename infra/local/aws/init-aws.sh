@@ -56,8 +56,8 @@ do
   create_fifo_queue_with_dlq "$q"
 done
 
-# S3 buckets: separate public snapshot origin and private catalog media
-for bucket in ticketing-public-snapshots ticketing-catalog-media; do
+# S3 buckets: separate public snapshot origin, private catalog media, and certified inventory snapshots
+for bucket in ticketing-public-snapshots ticketing-catalog-media ticketing-inventory-snapshots; do
   aws --endpoint-url="$AWS_ENDPOINT" s3api create-bucket \
     --bucket "$bucket" \
     --create-bucket-configuration LocationConstraint="$REGION" >/dev/null 2>&1 || true

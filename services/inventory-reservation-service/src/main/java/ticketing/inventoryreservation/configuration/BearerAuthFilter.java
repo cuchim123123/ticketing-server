@@ -70,7 +70,13 @@ public final class BearerAuthFilter extends OncePerRequestFilter implements Call
       return;
     }
     AuthenticatedCaller caller =
-        new AuthenticatedCaller(actor.userId(), actor.roles(), actor.expiresAt());
+        new AuthenticatedCaller(
+            actor.userId(),
+            actor.roles(),
+            actor.expiresAt(),
+            actor.groups(),
+            actor.campaignId(),
+            actor.scope());
     Principal principal = () -> actor.userId().toString();
     CURRENT_CALLER.set(caller);
     try {

@@ -126,7 +126,13 @@ public final class RsaJwtVerifier {
       Set<String> roles = extractStringSet(claims.get("roles"));
       Set<String> groups = extractStringSet(claims.get("groups"));
       Instant expiresAt = Instant.ofEpochSecond(exp.longValue());
-      return Optional.of(new VerifiedPrincipal(userId, roles, groups, expiresAt));
+      UUID campaignId =
+          claims.get("cid") instanceof String cidStr && !cidStr.isBlank()
+              ? UUID.fromString(cidStr)
+              : null;
+      String scope = claims.get("scope") instanceof String sc && !sc.isBlank() ? sc : null;
+      return Optional.of(
+          new VerifiedPrincipal(userId, roles, groups, expiresAt, campaignId, scope));
     } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
       return Optional.empty();
     }
@@ -238,14 +244,24 @@ public final class RsaJwtVerifier {
   }
 
   public record VerifiedPrincipal(
-      UUID userId, Set<String> roles, Set<String> groups, Instant expiresAt) {
+      UUID userId,
+      Set<String> roles,
+      Set<String> groups,
+      Instant expiresAt,
+      UUID campaignId,
+      String scope) {
     public VerifiedPrincipal {
       roles = roles == null ? Set.of() : Set.copyOf(roles);
       groups = groups == null ? Set.of() : Set.copyOf(groups);
     }
 
+    public VerifiedPrincipal(
+        UUID userId, Set<String> roles, Set<String> groups, Instant expiresAt) {
+      this(userId, roles, groups, expiresAt, null, null);
+    }
+
     public VerifiedPrincipal(UUID userId, Set<String> roles) {
-      this(userId, roles, Set.of(), Instant.EPOCH);
+      this(userId, roles, Set.of(), Instant.EPOCH, null, null);
     }
   }
 }

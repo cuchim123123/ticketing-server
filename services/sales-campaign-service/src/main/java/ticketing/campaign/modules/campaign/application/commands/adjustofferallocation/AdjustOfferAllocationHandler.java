@@ -3,10 +3,12 @@ package ticketing.campaign.modules.campaign.application.commands.adjustofferallo
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import ticketing.campaign.modules.campaign.application.exceptions.CampaignNotFoundException;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignIdGenerator;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignLifecyclePort;
+import ticketing.campaign.modules.campaign.application.ports.outbound.CatalogPolicyLookupPort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.SalesCampaignRepository;
 import ticketing.campaign.modules.campaign.domain.aggregates.SalesCampaign;
 import ticketing.campaign.modules.campaign.domain.entities.CampaignOffer;
@@ -17,10 +19,13 @@ import ticketing.campaign.modules.campaign.domain.valueobjects.OfferId;
 import ticketing.campaign.sharedkernel.transaction.TransactionRunner;
 
 public final class AdjustOfferAllocationHandler {
+  private static final int PLATFORM_CHECKOUT_DURATION_SECONDS = 600;
+
   private final SalesCampaignRepository repository;
   private final CampaignLifecyclePort lifecyclePort;
   private final CampaignIdGenerator idGenerator;
   private final TransactionRunner transactions;
+  private final CatalogPolicyLookupPort catalogPolicyLookup;
   private final Clock clock;
 
   public AdjustOfferAllocationHandler(
@@ -29,10 +34,21 @@ public final class AdjustOfferAllocationHandler {
       CampaignIdGenerator idGenerator,
       TransactionRunner transactions,
       Clock clock) {
+    this(repository, lifecyclePort, idGenerator, transactions, null, clock);
+  }
+
+  public AdjustOfferAllocationHandler(
+      SalesCampaignRepository repository,
+      CampaignLifecyclePort lifecyclePort,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      CatalogPolicyLookupPort catalogPolicyLookup,
+      Clock clock) {
     this.repository = Objects.requireNonNull(repository, "repository required");
     this.lifecyclePort = Objects.requireNonNull(lifecyclePort, "lifecyclePort required");
     this.idGenerator = Objects.requireNonNull(idGenerator, "idGenerator required");
     this.transactions = Objects.requireNonNull(transactions, "transactions required");
+    this.catalogPolicyLookup = catalogPolicyLookup;
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
@@ -40,6 +56,8 @@ public final class AdjustOfferAllocationHandler {
     Objects.requireNonNull(command, "command required");
     Instant now = clock.instant();
     UUID opId = command.operationId() != null ? command.operationId() : idGenerator.nextMessageId();
+    Optional<CatalogPolicyLookupPort.PerformancePolicyCutoffs> cutoffsOpt =
+        resolveOfferCutoffsOutsideTx(command.campaignId(), command.offerId());
     return transactions.execute(
         () -> {
           SalesCampaign campaign =
@@ -59,6 +77,16 @@ public final class AdjustOfferAllocationHandler {
           SalesCampaign saved = repository.save(campaign);
           if (saved.status() == CampaignStatus.ACTIVE) {
             boolean controlled = saved.admissionPolicy().mode() == AdmissionMode.CONTROLLED;
+            StringBuilder groupsJson = new StringBuilder("[");
+            boolean firstGroup = true;
+            for (UUID groupId : saved.eligibilityPolicy().eligibleCustomerGroupIds()) {
+              if (!firstGroup) {
+                groupsJson.append(',');
+              }
+              firstGroup = false;
+              groupsJson.append('"').append(groupId).append('"');
+            }
+            groupsJson.append(']');
             StringBuilder offerJson = new StringBuilder();
             offerJson
                 .append("{\"offerId\":\"")
@@ -84,15 +112,30 @@ public final class AdjustOfferAllocationHandler {
             if (updated.inventorySource().quantityCap() != null) {
               offerJson.append(",\"quantityCap\":").append(updated.inventorySource().quantityCap());
             }
+            if (cutoffsOpt.isPresent()) {
+              CatalogPolicyLookupPort.PerformancePolicyCutoffs cutoffs = cutoffsOpt.get();
+              offerJson
+                  .append(",\"lastSellableAt\":\"")
+                  .append(cutoffs.lastSellableAt())
+                  .append("\",\"checkInClosesAt\":\"")
+                  .append(cutoffs.checkInClosesAt())
+                  .append("\"");
+            }
             offerJson
                 .append(",\"startsAt\":\"")
                 .append(saved.window().startsAt())
                 .append("\",\"endsAt\":\"")
                 .append(saved.window().endsAt())
-                .append("\",\"customerLimit\":")
+                .append("\",\"checkoutDurationSeconds\":")
+                .append(PLATFORM_CHECKOUT_DURATION_SECONDS)
+                .append(",\"customerLimit\":")
                 .append(saved.purchasePolicy().customerLimit())
                 .append(",\"requiresPermit\":")
                 .append(controlled)
+                .append(",\"visibility\":\"")
+                .append(saved.eligibilityPolicy().visibility().name())
+                .append("\",\"eligibleCustomerGroupIds\":")
+                .append(groupsJson)
                 .append('}');
             String payload =
                 "{\"campaignId\":\""
@@ -107,7 +150,9 @@ public final class AdjustOfferAllocationHandler {
                     + updated.categoryId()
                     + "\",\"visibility\":\""
                     + saved.eligibilityPolicy().visibility().name()
-                    + "\",\"revision\":"
+                    + "\",\"eligibleCustomerGroupIds\":"
+                    + groupsJson
+                    + ",\"revision\":"
                     + saved.revision()
                     + ",\"requestedAllocationQuantity\":"
                     + updated.inventorySource().requestedAllocationQuantity()
@@ -152,5 +197,21 @@ public final class AdjustOfferAllocationHandler {
               updated.inventorySource().quantityCap(),
               saved.updatedAt());
         });
+  }
+
+  private Optional<CatalogPolicyLookupPort.PerformancePolicyCutoffs> resolveOfferCutoffsOutsideTx(
+      UUID campaignId, UUID offerId) {
+    if (catalogPolicyLookup == null) {
+      return Optional.empty();
+    }
+    return repository
+        .findById(new CampaignId(campaignId))
+        .flatMap(
+            campaign ->
+                campaign.offers().stream()
+                    .filter(o -> o.id().value().equals(offerId))
+                    .findFirst()
+                    .flatMap(
+                        o -> catalogPolicyLookup.findPerformancePolicyCutoffs(o.performanceId())));
   }
 }

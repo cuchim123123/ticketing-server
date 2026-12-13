@@ -2,6 +2,7 @@ package ticketing.inventoryreservation.modules.inventory.domain.valueobjects;
 
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 public record OfferPolicy(
@@ -22,7 +23,10 @@ public record OfferPolicy(
     int customerLimit,
     int performanceCustomerLimit,
     boolean requiresPermit,
-    boolean active) {
+    boolean active,
+    String visibility,
+    Set<UUID> eligibleCustomerGroupIds,
+    Integer dedicatedAllocation) {
   public OfferPolicy {
     Objects.requireNonNull(offerId, "offerId required");
     Objects.requireNonNull(campaignId, "campaignId required");
@@ -40,6 +44,52 @@ public record OfferPolicy(
     if (performanceCustomerLimit <= 0) {
       performanceCustomerLimit = customerLimit;
     }
+    visibility = (visibility == null || visibility.isBlank()) ? "PUBLIC" : visibility.trim();
+    eligibleCustomerGroupIds =
+        eligibleCustomerGroupIds == null ? Set.of() : Set.copyOf(eligibleCustomerGroupIds);
+  }
+
+  public OfferPolicy(
+      UUID offerId,
+      UUID campaignId,
+      UUID performanceId,
+      UUID categoryId,
+      long offerVersion,
+      long priceMinorUnits,
+      String currency,
+      InventorySourceType sourceType,
+      Integer quantityCap,
+      Instant startsAt,
+      Instant endsAt,
+      Instant lastSellableAt,
+      Instant checkInClosesAt,
+      int checkoutDurationSeconds,
+      int customerLimit,
+      int performanceCustomerLimit,
+      boolean requiresPermit,
+      boolean active) {
+    this(
+        offerId,
+        campaignId,
+        performanceId,
+        categoryId,
+        offerVersion,
+        priceMinorUnits,
+        currency,
+        sourceType,
+        quantityCap,
+        startsAt,
+        endsAt,
+        lastSellableAt,
+        checkInClosesAt,
+        checkoutDurationSeconds,
+        customerLimit,
+        performanceCustomerLimit,
+        requiresPermit,
+        active,
+        "PUBLIC",
+        Set.of(),
+        null);
   }
 
   public OfferPolicy(
@@ -78,7 +128,14 @@ public record OfferPolicy(
         customerLimit,
         customerLimit,
         requiresPermit,
-        active);
+        active,
+        "PUBLIC",
+        Set.of(),
+        null);
+  }
+
+  public boolean restrictedVisibility() {
+    return "RESTRICTED".equalsIgnoreCase(visibility);
   }
 
   public OfferPolicy withQuantityCap(Integer laneQuantityCap) {
@@ -100,7 +157,35 @@ public record OfferPolicy(
         customerLimit,
         performanceCustomerLimit,
         requiresPermit,
-        active);
+        active,
+        visibility,
+        eligibleCustomerGroupIds,
+        dedicatedAllocation);
+  }
+
+  public OfferPolicy withDedicatedAllocation(Integer laneDedicatedAllocation) {
+    return new OfferPolicy(
+        offerId,
+        campaignId,
+        performanceId,
+        categoryId,
+        offerVersion,
+        priceMinorUnits,
+        currency,
+        sourceType,
+        quantityCap,
+        startsAt,
+        endsAt,
+        lastSellableAt,
+        checkInClosesAt,
+        checkoutDurationSeconds,
+        customerLimit,
+        performanceCustomerLimit,
+        requiresPermit,
+        active,
+        visibility,
+        eligibleCustomerGroupIds,
+        laneDedicatedAllocation);
   }
 
   public OfferPolicy deactivated() {
@@ -122,6 +207,9 @@ public record OfferPolicy(
         customerLimit,
         performanceCustomerLimit,
         requiresPermit,
-        false);
+        false,
+        visibility,
+        eligibleCustomerGroupIds,
+        dedicatedAllocation);
   }
 }

@@ -121,8 +121,13 @@ final class InMemoryLeaseTable {
     lock.lock();
     try {
       LaneLease cur = leases.get(laneKey);
-      if (cur == null
-          || cur.epoch() != expectedEpoch
+      if (cur == null) {
+        return false;
+      }
+      if (cur.state() == LaneLifecycleState.CANCELLED) {
+        return nextState == LaneLifecycleState.CANCELLED;
+      }
+      if (cur.epoch() != expectedEpoch
           || cur.version() != expectedVersion
           || cur.state() != expectedCurrentState) {
         return false;
@@ -137,6 +142,52 @@ final class InMemoryLeaseTable {
               cur.leaseNotAfter(),
               cur.version() + 1L,
               cur.ownerEndpoint()));
+      return true;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  boolean claimOrAdvanceRecoveryState(
+      LaneKey laneKey,
+      long expectedEpoch,
+      long expectedVersion,
+      LaneLifecycleState expectedCurrentState,
+      LaneLifecycleState nextState,
+      String recoveryOwnerInstanceId,
+      String recoveryOwnerEndpoint,
+      Instant now,
+      int recoveryLeaseSeconds) {
+    ReentrantLock lock = lockFor(laneKey);
+    lock.lock();
+    try {
+      LaneLease cur = leases.get(laneKey);
+      if (cur == null
+          || cur.state() == LaneLifecycleState.CANCELLED
+          || cur.epoch() != expectedEpoch
+          || cur.version() != expectedVersion
+          || cur.state() != expectedCurrentState) {
+        return false;
+      }
+      boolean isInitialClaim =
+          expectedCurrentState == LaneLifecycleState.FENCING
+              && nextState == LaneLifecycleState.SEALING;
+      boolean ownerMatches = recoveryOwnerInstanceId.equals(cur.ownerInstanceId());
+      boolean takeoverExpired =
+          !isInitialClaim && !ownerMatches && !now.isBefore(cur.leaseNotAfter());
+      if (!isInitialClaim && !ownerMatches && !takeoverExpired) {
+        return false;
+      }
+      leases.put(
+          laneKey,
+          new LaneLease(
+              cur.laneKey(),
+              cur.epoch(),
+              recoveryOwnerInstanceId,
+              nextState,
+              now.plusSeconds(Math.max(15, recoveryLeaseSeconds)),
+              cur.version() + 1L,
+              recoveryOwnerEndpoint == null ? "" : recoveryOwnerEndpoint));
       return true;
     } finally {
       lock.unlock();
@@ -169,8 +220,11 @@ final class InMemoryLeaseTable {
       if (cur == null
           || cur.epoch() != oldEpoch
           || cur.version() != expectedVersion
-          || cur.state() != LaneLifecycleState.VERIFYING) {
-        throw new IllegalStateException("Conditional epoch activation failed for " + laneKey);
+          || cur.state() != LaneLifecycleState.VERIFYING
+          || !newOwnerInstanceId.equals(cur.ownerInstanceId())) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
+            "Conditional epoch activation failed for " + laneKey);
       }
       LaneLease next =
           new LaneLease(

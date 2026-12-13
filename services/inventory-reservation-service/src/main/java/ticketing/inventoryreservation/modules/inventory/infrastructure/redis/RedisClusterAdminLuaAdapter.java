@@ -103,7 +103,9 @@ final class RedisClusterAdminLuaAdapter {
       RedisLaneKeySpace.quota(tag),
       RedisLaneKeySpace.offerCat(tag),
       RedisLaneKeySpace.ops(tag),
-      RedisLaneKeySpace.outbox(tag)
+      RedisLaneKeySpace.outbox(tag),
+      RedisLaneKeySpace.allocTarget(tag),
+      RedisLaneKeySpace.quotaTarget(tag)
     };
     List<String> res =
         scriptExecutor.execute(
@@ -140,7 +142,8 @@ final class RedisClusterAdminLuaAdapter {
       RedisLaneKeySpace.quota(tag),
       RedisLaneKeySpace.offerCat(tag),
       RedisLaneKeySpace.ops(tag),
-      RedisLaneKeySpace.outbox(tag)
+      RedisLaneKeySpace.outbox(tag),
+      RedisLaneKeySpace.quotaTarget(tag)
     };
     List<String> res =
         scriptExecutor.execute(
@@ -223,11 +226,30 @@ final class RedisClusterAdminLuaAdapter {
       boolean revoke,
       String bindingKey,
       Instant now) {
+    return executeManageGrantBinding(
+        laneKey, epoch, ownerInstanceId, operationId, revoke, bindingKey, null, null, null, now);
+  }
+
+  LaneMutationReceipt executeManageGrantBinding(
+      LaneKey laneKey,
+      long epoch,
+      String ownerInstanceId,
+      String operationId,
+      boolean revoke,
+      String bindingKey,
+      UUID customerId,
+      UUID campaignId,
+      Instant expiresAt,
+      Instant now) {
     connectionManager.verifyPrimaryPinned(laneKey, epoch);
     String tag = RedisLaneKeySpace.hashTag(laneKey);
-    String detailJson = codec.encodeBindingDetail(bindingKey, revoke);
+    String detailJson =
+        codec.encodeBindingDetail(bindingKey, revoke, customerId, campaignId, expiresAt);
+    String bindingValue =
+        RedisLaneCodec.encodePermitBindingValue(customerId, campaignId, expiresAt);
     String payloadHash =
-        hashPort.sha256Hex("BIND:" + operationId + ":" + revoke + ":" + bindingKey);
+        hashPort.sha256Hex(
+            "BIND:" + operationId + ":" + revoke + ":" + bindingKey + ":" + bindingValue);
 
     String[] keys = {
       RedisLaneKeySpace.meta(tag),
@@ -246,7 +268,8 @@ final class RedisClusterAdminLuaAdapter {
             operationId,
             bindingKey,
             payloadHash,
-            detailJson);
+            detailJson,
+            bindingValue);
     return parseStandardReceipt(laneKey, res);
   }
 }

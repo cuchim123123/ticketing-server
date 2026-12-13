@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
 import ticketing.inventoryreservation.modules.inventory.application.models.LuaReserveExecution;
@@ -49,6 +50,7 @@ final class InMemoryReservationSimulator {
       Instant authLeaseExpiresAt,
       String permitBindingKey,
       Instant permitExpiresAt,
+      Set<String> verifiedCallerGroups,
       Instant now) {
     slot.lock.lock();
     try {
@@ -93,10 +95,19 @@ final class InMemoryReservationSimulator {
       BasketDemandPolicy.AggregatedBasket basket =
           BasketDemandPolicy.aggregate(
               campaignId, slot.laneKey.performanceId(), lineReqs, slot.offerPolicies);
+      basket.assertCallerEligible(verifiedCallerGroups);
 
       Instant checkoutDeadline =
           InMemoryReserveValidator.validateCutoffsAndPermit(
-              slot, basket, lease, authLeaseExpiresAt, permitBindingKey, permitExpiresAt, now);
+              slot,
+              basket,
+              lease,
+              customerId,
+              campaignId,
+              authLeaseExpiresAt,
+              permitBindingKey,
+              permitExpiresAt,
+              now);
       InMemoryReserveValidator.validateAllowancesAndStock(slot, basket, campaignId, customerId);
 
       List<ReservationLine> lines = new ArrayList<>(items.size());

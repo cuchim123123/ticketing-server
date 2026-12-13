@@ -224,8 +224,9 @@ final class InventoryCommandDispatcherWorkerTest {
                 null));
     assertEquals(ReserveOutcome.HELD, res2.outcome());
 
-    // Post-cancellation RestoreOrRetireInventory(eligibleForResale=false) on an already-FENCING
-    // lane must acknowledge cleanly instead of dead-lettering inventory-commands.fifo.
+    // During transient failover FENCING, RestoreOrRetireInventory(eligibleForResale=false) MUST NOT
+    // be silently dropped (must return false so SQS retries after failover recovery,
+    // AUD-07/AUD-10).
     LaneKey laneKey = new LaneKey(perfId, res1.laneId());
     var activeLease = journal.findLeaseFresh(laneKey).orElseThrow();
     journal.transitionLaneState(
@@ -245,6 +246,19 @@ final class InventoryCommandDispatcherWorkerTest {
             + "\",\"reservationId\":\""
             + res1Id
             + "\",\"eligibleForResale\":false}}";
+    assertFalse(worker.handleCommandMessage(postCancelRetireMsg));
+
+    // Only once the lane is permanently CANCELLED (organizer cancellation barrier completed) does
+    // post-cancellation RestoreOrRetireInventory(eligibleForResale=false) acknowledge cleanly.
+    var fencingLease = journal.findLeaseFresh(laneKey).orElseThrow();
+    journal.transitionLaneState(
+        laneKey,
+        fencingLease.epoch(),
+        fencingLease.version(),
+        LaneLifecycleState.FENCING,
+        LaneLifecycleState.CANCELLED,
+        now);
+    laneEngine.cancelLane(laneKey, fencingLease.epoch(), now);
     assertTrue(worker.handleCommandMessage(postCancelRetireMsg));
   }
 }

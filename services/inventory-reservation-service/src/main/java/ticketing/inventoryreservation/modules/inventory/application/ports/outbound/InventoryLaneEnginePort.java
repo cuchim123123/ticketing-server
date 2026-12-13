@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
@@ -66,6 +67,37 @@ public interface InventoryLaneEnginePort {
       String permitBindingKey,
       Instant permitExpiresAt,
       Instant now);
+
+  default LuaReserveExecution executeReserveAndFreeze(
+      LaneKey laneKey,
+      LaneLease lease,
+      UUID customerId,
+      UUID campaignId,
+      String idempotencyKey,
+      String canonicalFingerprint,
+      String operationId,
+      UUID candidateReservationId,
+      List<RequestedItem> items,
+      Instant authLeaseExpiresAt,
+      String permitBindingKey,
+      Instant permitExpiresAt,
+      Set<String> verifiedCallerGroups,
+      Instant now) {
+    return executeReserveAndFreeze(
+        laneKey,
+        lease,
+        customerId,
+        campaignId,
+        idempotencyKey,
+        canonicalFingerprint,
+        operationId,
+        candidateReservationId,
+        items,
+        authLeaseExpiresAt,
+        permitBindingKey,
+        permitExpiresAt,
+        now);
+  }
 
   LaneMutationReceipt executeCommit(
       LaneKey laneKey,
@@ -146,7 +178,26 @@ public interface InventoryLaneEnginePort {
       String bindingKey,
       Instant now);
 
+  default LaneMutationReceipt executeManageGrantBinding(
+      LaneKey laneKey,
+      long epoch,
+      String ownerInstanceId,
+      String operationId,
+      boolean revoke,
+      String bindingKey,
+      UUID customerId,
+      UUID campaignId,
+      Instant expiresAt,
+      Instant now) {
+    return executeManageGrantBinding(
+        laneKey, epoch, ownerInstanceId, operationId, revoke, bindingKey, now);
+  }
+
   void fenceLane(LaneKey laneKey, long expectedEpoch, Instant now);
+
+  default void cancelLane(LaneKey laneKey, long expectedEpoch, Instant now) {
+    fenceLane(laneKey, expectedEpoch, now);
+  }
 
   long readAckedSequence(LaneKey laneKey, long expectedEpoch);
 

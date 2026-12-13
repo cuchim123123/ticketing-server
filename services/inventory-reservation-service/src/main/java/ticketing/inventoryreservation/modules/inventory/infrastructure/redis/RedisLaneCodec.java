@@ -142,10 +142,32 @@ public final class RedisLaneCodec {
   }
 
   public String encodeBindingDetail(String bindingKey, boolean revoke) {
+    return encodeBindingDetail(bindingKey, revoke, null, null, null);
+  }
+
+  public String encodeBindingDetail(
+      String bindingKey, boolean revoke, UUID customerId, UUID campaignId, Instant expiresAt) {
     Map<String, Object> detail = new LinkedHashMap<>();
     detail.put("bindingKey", bindingKey);
     detail.put("revoke", revoke);
+    if (customerId != null) {
+      detail.put("customerId", customerId.toString());
+    }
+    if (campaignId != null) {
+      detail.put("campaignId", campaignId.toString());
+    }
+    if (expiresAt != null) {
+      detail.put("expiresAtEpochMs", expiresAt.toEpochMilli());
+    }
     return toJson(detail);
+  }
+
+  public static String encodePermitBindingValue(
+      UUID customerId, UUID campaignId, Instant expiresAt) {
+    if (customerId != null && campaignId != null && expiresAt != null) {
+      return "ACTIVE|" + customerId + "|" + campaignId + "|" + expiresAt.toEpochMilli();
+    }
+    return "ACTIVE";
   }
 
   public String encodeReservationSnapshot(ReservationSnapshot snapshot) {

@@ -72,12 +72,22 @@ public final class RedisLaneRebuilder {
     hsetIfNotEmpty(sync, RedisLaneKeySpace.transit(tag), trMap);
 
     Map<String, String> polMap = new LinkedHashMap<>();
+    Map<String, String> allocTargetMap = new LinkedHashMap<>();
+    Map<String, String> quotaTargetMap = new LinkedHashMap<>();
     for (OfferPolicy p : certified.offerPolicies().values()) {
       polMap.put(p.offerId().toString(), codec.toJson(p));
       offerCatMap.put(p.offerId().toString(), p.categoryId().toString());
+      if (p.dedicatedAllocation() != null) {
+        allocTargetMap.put(p.offerId().toString(), Integer.toString(p.dedicatedAllocation()));
+      }
+      if (p.quantityCap() != null) {
+        quotaTargetMap.put(p.offerId().toString(), Integer.toString(p.quantityCap()));
+      }
     }
     hsetIfNotEmpty(sync, RedisLaneKeySpace.policies(tag), polMap);
     hsetIfNotEmpty(sync, RedisLaneKeySpace.offerCat(tag), offerCatMap);
+    hsetIfNotEmpty(sync, RedisLaneKeySpace.allocTarget(tag), allocTargetMap);
+    hsetIfNotEmpty(sync, RedisLaneKeySpace.quotaTarget(tag), quotaTargetMap);
 
     Map<String, String> quotaMap = new LinkedHashMap<>();
     for (Map.Entry<UUID, Integer> q : certified.remainingQuotaByOffer().entrySet()) {

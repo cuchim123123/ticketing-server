@@ -1,7 +1,9 @@
--- Prepare dedicated allocation (G -> D) and optional offer quota cap with ALL validations BEFORE any write.
--- KEYS[1]: meta, KEYS[2]: general, KEYS[3]: dedicated, KEYS[4]: quota, KEYS[5]: offer_cat, KEYS[6]: ops, KEYS[7]: outbox
+-- Prepare or adjust dedicated allocation (signed delta between G and D) and optional offer quota cap
+-- with ALL validations BEFORE any write so stock conservation holds across increases and decreases (AUD-12).
+-- KEYS[1]: meta, KEYS[2]: general, KEYS[3]: dedicated, KEYS[4]: quota, KEYS[5]: offer_cat,
+-- KEYS[6]: ops, KEYS[7]: outbox, KEYS[8]: alloc_target, KEYS[9]: quota_target
 -- ARGV[1]: expectedEpoch, ARGV[2]: expectedOwner, ARGV[3]: nowMs, ARGV[4]: opId, ARGV[5]: catId, ARGV[6]: offerId,
--- ARGV[7]: dedicatedDelta, ARGV[8]: quotaCap ("" for unbounded), ARGV[9]: payloadHash, ARGV[10]: detailJson
+-- ARGV[7]: targetAllocation (>= 0), ARGV[8]: quotaCap ("" for unbounded), ARGV[9]: payloadHash, ARGV[10]: detailJson
 
 local expectedEpoch = tonumber(ARGV[1])
 local expectedOwner = ARGV[2]
@@ -9,14 +11,14 @@ local nowMs = tonumber(ARGV[3])
 local opId = ARGV[4]
 local catId = ARGV[5]
 local offerId = ARGV[6]
-local dedicatedDelta = tonumber(ARGV[7])
+local targetAllocation = tonumber(ARGV[7])
 local quotaCapRaw = ARGV[8]
 local payloadHash = ARGV[9]
 local detailJson = ARGV[10]
 
 if not expectedEpoch or not expectedOwner or expectedOwner == "" or not nowMs or not opId or opId == ""
-   or not catId or catId == "" or not offerId or offerId == "" or not dedicatedDelta
-   or dedicatedDelta < 0 or math.floor(dedicatedDelta) ~= dedicatedDelta then
+   or not catId or catId == "" or not offerId or offerId == "" or not targetAllocation
+   or targetAllocation < 0 or math.floor(targetAllocation) ~= targetAllocation then
   return {"ERR", "INVALID_ARGUMENTS"}
 end
 
@@ -42,24 +44,54 @@ if quotaCapRaw and quotaCapRaw ~= "" then
   end
 end
 
-if dedicatedDelta > 0 then
+local prevTarget = tonumber(redis.call("HGET", KEYS[8], offerId) or "0")
+local delta = targetAllocation - prevTarget
+
+if delta > 0 then
   local genAvail = tonumber(redis.call("HGET", KEYS[2], catId) or "0")
-  if genAvail < dedicatedDelta then
+  if genAvail < delta then
+    return {"ERR", "INSUFFICIENT_STOCK"}
+  end
+elseif delta < 0 then
+  local dedAvail = tonumber(redis.call("HGET", KEYS[3], offerId) or "0")
+  if dedAvail < (-delta) then
     return {"ERR", "INSUFFICIENT_STOCK"}
   end
 end
 
--- All validations passed -> apply mutations atomically
-if dedicatedDelta > 0 then
-  redis.call("HINCRBY", KEYS[2], catId, -dedicatedDelta)
-  redis.call("HINCRBY", KEYS[3], offerId, dedicatedDelta)
+local newRemQuota = nil
+if capVal ~= nil then
+  local prevCapRaw = redis.call("HGET", KEYS[9], offerId)
+  local curRemRaw = redis.call("HGET", KEYS[4], offerId)
+  if prevCapRaw and curRemRaw and curRemRaw ~= "UNBOUNDED" then
+    local prevCap = tonumber(prevCapRaw)
+    local curRem = tonumber(curRemRaw)
+    newRemQuota = curRem + (capVal - prevCap)
+    if newRemQuota < 0 then
+      return {"ERR", "OFFER_CAP_EXCEEDED"}
+    end
+  else
+    newRemQuota = capVal
+  end
 end
+
+-- All validations passed -> apply mutations atomically
+if delta > 0 then
+  redis.call("HINCRBY", KEYS[2], catId, -delta)
+  redis.call("HINCRBY", KEYS[3], offerId, delta)
+elseif delta < 0 then
+  redis.call("HINCRBY", KEYS[3], offerId, delta)
+  redis.call("HINCRBY", KEYS[2], catId, -delta)
+end
+redis.call("HSET", KEYS[8], offerId, tostring(targetAllocation))
 redis.call("HSET", KEYS[5], offerId, catId)
 
 if capVal ~= nil then
-  redis.call("HSET", KEYS[4], offerId, tostring(capVal))
+  redis.call("HSET", KEYS[4], offerId, tostring(newRemQuota))
+  redis.call("HSET", KEYS[9], offerId, tostring(capVal))
 else
   redis.call("HSET", KEYS[4], offerId, "UNBOUNDED")
+  redis.call("HDEL", KEYS[9], offerId)
 end
 
 local seq = tonumber(redis.call("HGET", KEYS[1], "seq") or "0") + 1
@@ -75,6 +107,11 @@ redis.call("HSET", KEYS[1],
 local opValue = tostring(expectedEpoch) .. "|" .. tostring(seq) .. "|PREPARED"
 redis.call("HSET", KEYS[6], opId, opValue)
 
+local detailObj = cjson.decode(detailJson)
+detailObj["dedicatedDelta"] = delta
+detailObj["targetAllocation"] = targetAllocation
+local finalDetailJson = cjson.encode(detailObj)
+
 local outboxJson = cjson.encode({
   epoch = expectedEpoch,
   sequence = seq,
@@ -85,7 +122,7 @@ local outboxJson = cjson.encode({
   priorHash = priorHash,
   endHash = endHash,
   logicalTimeMillis = nowMs,
-  detailJson = detailJson
+  detailJson = finalDetailJson
 })
 redis.call("HSET", KEYS[7], tostring(seq), outboxJson)
 

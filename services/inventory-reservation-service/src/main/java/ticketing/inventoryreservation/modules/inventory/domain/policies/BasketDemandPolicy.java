@@ -2,9 +2,11 @@ package ticketing.inventoryreservation.modules.inventory.domain.policies;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
 import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
@@ -32,11 +34,36 @@ public final class BasketDemandPolicy {
       int tightestCheckoutDurationSeconds,
       int tightestCampaignCustomerLimit,
       int tightestPerformanceCustomerLimit,
-      boolean requiresPermit) {
+      boolean requiresPermit,
+      boolean restricted,
+      Set<UUID> requiredCustomerGroupIds) {
     public AggregatedBasket {
       generalDemandByCategory = Map.copyOf(generalDemandByCategory);
       dedicatedDemandByOffer = Map.copyOf(dedicatedDemandByOffer);
       quotaDemandByOffer = Map.copyOf(quotaDemandByOffer);
+      requiredCustomerGroupIds =
+          requiredCustomerGroupIds == null ? Set.of() : Set.copyOf(requiredCustomerGroupIds);
+    }
+
+    public void assertCallerEligible(Set<String> verifiedCallerGroups) {
+      if (!restricted) {
+        return;
+      }
+      if (requiredCustomerGroupIds.isEmpty()
+          || verifiedCallerGroups == null
+          || verifiedCallerGroups.isEmpty()) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+            "Caller is not eligible for RESTRICTED campaign");
+      }
+      for (UUID groupId : requiredCustomerGroupIds) {
+        if (verifiedCallerGroups.contains(groupId.toString())) {
+          return;
+        }
+      }
+      throw new InventoryDomainException(
+          InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+          "Caller lacks required customer group eligibility for RESTRICTED campaign");
     }
 
     @Override
@@ -82,6 +109,8 @@ public final class BasketDemandPolicy {
     int tightestCampaignLimit = Integer.MAX_VALUE;
     int tightestPerfLimit = Integer.MAX_VALUE;
     boolean requiresPermit = false;
+    boolean restricted = false;
+    Set<UUID> requiredGroups = new LinkedHashSet<>();
 
     for (LineRequest item : items) {
       if (item.quantity() <= 0) {
@@ -138,6 +167,10 @@ public final class BasketDemandPolicy {
       tightestCampaignLimit = Math.min(tightestCampaignLimit, policy.customerLimit());
       tightestPerfLimit = Math.min(tightestPerfLimit, policy.performanceCustomerLimit());
       requiresPermit = requiresPermit || policy.requiresPermit();
+      if (policy.restrictedVisibility()) {
+        restricted = true;
+        requiredGroups.addAll(policy.eligibleCustomerGroupIds());
+      }
     }
 
     return new AggregatedBasket(
@@ -152,6 +185,8 @@ public final class BasketDemandPolicy {
         tightestCheckoutDuration,
         tightestCampaignLimit,
         tightestPerfLimit,
-        requiresPermit);
+        requiresPermit,
+        restricted,
+        Set.copyOf(requiredGroups));
   }
 }

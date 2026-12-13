@@ -42,7 +42,15 @@ public class InventoryCoreConfiguration {
     return (leaseToken, now) ->
         jwtVerifier
             .verifyWithAudience(leaseToken, "ticketing-inventory", now)
-            .map(p -> new AuthenticatedCaller(p.userId(), p.roles(), p.expiresAt()));
+            .map(
+                p ->
+                    new AuthenticatedCaller(
+                        p.userId(),
+                        p.roles(),
+                        p.expiresAt(),
+                        p.groups(),
+                        p.campaignId(),
+                        p.scope()));
   }
 
   @Bean

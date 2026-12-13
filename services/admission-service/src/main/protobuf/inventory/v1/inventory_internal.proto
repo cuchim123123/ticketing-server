@@ -96,6 +96,9 @@ message ManageGrantBindingRequest {
   int32 lane_id = 3;
   bool revoke = 4;
   string binding_key = 5;
+  string customer_id = 6;
+  string campaign_id = 7;
+  int64 expires_at_epoch_ms = 8;
 }
 
 message ManageGrantBindingResponse {

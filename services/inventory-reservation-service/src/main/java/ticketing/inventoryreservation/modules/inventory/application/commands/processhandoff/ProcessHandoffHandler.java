@@ -18,9 +18,12 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryMetricsPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneGroupParallelRunnerPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
+import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
+import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
@@ -63,6 +66,7 @@ public final class ProcessHandoffHandler {
   private final DurableMutationPublisherPort lagObserver;
   private final LaneGroupParallelRunnerPort laneGroupRunner;
   private final InventoryMetricsPort metrics;
+  private final InventoryLaneEnginePort laneEngine;
 
   public ProcessHandoffHandler(
       FifoHandoffQueuePort fifoQueue,
@@ -130,6 +134,30 @@ public final class ProcessHandoffHandler {
       DurableMutationPublisherPort lagObserver,
       LaneGroupParallelRunnerPort laneGroupRunner,
       InventoryMetricsPort metrics) {
+    this(
+        fifoQueue,
+        journalStore,
+        reconstructor,
+        idGenerator,
+        clock,
+        snapshotInterval,
+        lagObserver,
+        laneGroupRunner,
+        metrics,
+        null);
+  }
+
+  public ProcessHandoffHandler(
+      FifoHandoffQueuePort fifoQueue,
+      InventoryJournalStorePort journalStore,
+      LaneStateReconstructorPort reconstructor,
+      InventoryIdGenerator idGenerator,
+      Clock clock,
+      int snapshotInterval,
+      DurableMutationPublisherPort lagObserver,
+      LaneGroupParallelRunnerPort laneGroupRunner,
+      InventoryMetricsPort metrics,
+      InventoryLaneEnginePort laneEngine) {
     this.fifoQueue = Objects.requireNonNull(fifoQueue, "fifoQueue required");
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.reconstructor = Objects.requireNonNull(reconstructor, "reconstructor required");
@@ -139,6 +167,7 @@ public final class ProcessHandoffHandler {
     this.lagObserver = lagObserver;
     this.laneGroupRunner = laneGroupRunner == null ? SEQUENTIAL_RUNNER : laneGroupRunner;
     this.metrics = metrics == null ? InventoryMetricsPort.NOOP : metrics;
+    this.laneEngine = laneEngine;
   }
 
   private record GroupOutcome(
@@ -215,7 +244,13 @@ public final class ProcessHandoffHandler {
         }
 
         if (env.isSeal()) {
-          journalStore.applySeal(env.sealMarker(), now);
+          JournalCheckpoint sealedCp = journalStore.applySeal(env.sealMarker(), now);
+          if (!sealedCp.sealed()) {
+            throw new InventoryDomainException(
+                InventoryErrorCode.LANE_FRAGMENTED_OR_UNAVAILABLE,
+                "Transient CAS contention sealing lane "
+                    + env.sealMarker().laneKey().fifoGroupId());
+          }
           handlesToDelete.add(env.receiptHandle());
           seals++;
           continue;
@@ -357,15 +392,29 @@ public final class ProcessHandoffHandler {
   private void quarantineLaneIfActive(LaneKey laneKey, Instant now) {
     journalStore
         .findLeaseFresh(laneKey)
-        .filter(l -> l.state() != LaneLifecycleState.QUARANTINED)
-        .ifPresent(
+        .filter(
             l ->
-                journalStore.transitionLaneState(
-                    laneKey,
-                    l.epoch(),
-                    l.version(),
-                    l.state(),
-                    LaneLifecycleState.QUARANTINED,
-                    now));
+                l.state() != LaneLifecycleState.QUARANTINED
+                    && l.state() != LaneLifecycleState.CANCELLED)
+        .ifPresent(
+            l -> {
+              bestEffortFenceLane(laneKey, l.epoch(), now);
+              if (lagObserver != null) {
+                lagObserver.resetLane(laneKey);
+              }
+              journalStore.transitionLaneState(
+                  laneKey, l.epoch(), l.version(), l.state(), LaneLifecycleState.QUARANTINED, now);
+            });
+  }
+
+  private void bestEffortFenceLane(LaneKey laneKey, long epoch, Instant now) {
+    if (laneEngine == null) {
+      return;
+    }
+    try {
+      laneEngine.fenceLane(laneKey, epoch, now);
+    } catch (RuntimeException ex) {
+      return;
+    }
   }
 }

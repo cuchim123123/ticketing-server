@@ -15,6 +15,8 @@ public record InventoryInfrastructureProperties(
     String awsRegion,
     String sqsEndpoint,
     String dynamodbEndpoint,
+    String s3Endpoint,
+    String snapshotBucket,
     String awsAccessKey,
     String awsSecretKey,
     String persistenceQueueName,
@@ -66,5 +68,11 @@ public record InventoryInfrastructureProperties(
 
   public String effectiveGrpcInternalAuthToken() {
     return grpcInternalAuthToken == null ? "" : grpcInternalAuthToken.trim();
+  }
+
+  public String effectiveSnapshotBucket() {
+    return (snapshotBucket == null || snapshotBucket.isBlank())
+        ? "ticketing-inventory-snapshots"
+        : snapshotBucket.trim();
   }
 }

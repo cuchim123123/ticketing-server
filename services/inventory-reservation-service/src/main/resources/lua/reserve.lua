@@ -105,16 +105,40 @@ if existingIdem then
   return {"OK", "REPLAY", storedPayload, existingDetail, curAcked}
 end
 
--- 4. Cutoff validation at logical acceptance time t (ADR-01 + COR-004, millisecond precision)
+-- 4. Cutoff & server-authoritative permit binding validation at logical acceptance time t (ADR-01 + COR-004 + AUD-11)
 if nowMs < salesStartMs then
   return {"ERR", "SALES_WINDOW_CLOSED"}
 end
 local effectiveCutoffMs = math.min(salesEndMs, lastSellableMs, authLeaseExpMs, leaseNotAfterMs)
 if requiresPermit then
-  if not permitExpMs then
+  if not permitKey or permitKey == "" then
     return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
   end
-  effectiveCutoffMs = math.min(effectiveCutoffMs, permitExpMs)
+  local bindingState = redis.call("HGET", KEYS[8], permitKey)
+  if not bindingState then
+    return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
+  end
+  if string.sub(bindingState, 1, 7) == "ACTIVE|" then
+    local p1 = string.find(bindingState, "|", 8, true)
+    local p2 = p1 and string.find(bindingState, "|", p1 + 1, true)
+    if not p1 or not p2 then
+      return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
+    end
+    local boundCust = string.sub(bindingState, 8, p1 - 1)
+    local boundCamp = string.sub(bindingState, p1 + 1, p2 - 1)
+    local boundExpMs = tonumber(string.sub(bindingState, p2 + 1))
+    if boundCust ~= customerId or boundCamp ~= campaignId or not boundExpMs or nowMs >= boundExpMs then
+      return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
+    end
+    effectiveCutoffMs = math.min(effectiveCutoffMs, boundExpMs)
+  elseif bindingState == "ACTIVE" then
+    if not permitExpMs then
+      return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
+    end
+    effectiveCutoffMs = math.min(effectiveCutoffMs, permitExpMs)
+  else
+    return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
+  end
 end
 if nowMs >= effectiveCutoffMs then
   return {"ERR", "SALES_WINDOW_CLOSED"}
@@ -128,14 +152,6 @@ end
 local activeGuard = redis.call("HGET", KEYS[7], customerId)
 if activeGuard and activeGuard ~= "" then
   return {"ERR", "UNRESOLVED_RESERVATION_EXISTS"}
-end
-
--- 6. Permit binding verification if controlled admission
-if requiresPermit then
-  local bindingState = redis.call("HGET", KEYS[8], permitKey)
-  if bindingState ~= "ACTIVE" then
-    return {"ERR", "PERMIT_REQUIRED_OR_INVALID"}
-  end
 end
 
 -- 7. Aggregate basket demand across repeated offers and shared sources BEFORE any validation/mutation!

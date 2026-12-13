@@ -2,8 +2,10 @@ package ticketing.inventoryreservation.modules.inventory.infrastructure.dynamodb
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,22 +13,25 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
-import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
-import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
-import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
+import ticketing.inventoryreservation.modules.inventory.application.models.PerformanceCutoffRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
+import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryDomainException;
+import ticketing.inventoryreservation.modules.inventory.domain.exceptions.InventoryErrorCode;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.EscrowTransfer;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
@@ -41,26 +46,75 @@ public final class DynamoDbRecoveryStore {
   static final String TBL_CONTROL = "inventory_lane_control";
   static final String TBL_JOURNAL = "inventory_lane_journal";
   static final String TBL_RESERVATIONS = "inventory_reservations";
-  static final String GSI_PERFORMANCE_RESERVATIONS = "gsi_performance_reservations";
   static final String TBL_OPERATIONS = "inventory_operations";
   static final String TBL_POISON = "inventory_poison_staging";
 
+  private static final Logger LOGGER = LoggerFactory.getLogger(DynamoDbRecoveryStore.class);
+
   private final DynamoDbClient dynamoDb;
   private final ObjectMapper objectMapper;
+  private final Optional<S3CertifiedSnapshotBlobStore> snapshotBlobStore;
+  private final DynamoDbPerformanceMetadataStore performanceMetadataStore;
 
   public DynamoDbRecoveryStore(DynamoDbClient dynamoDb, ObjectMapper objectMapper) {
+    this(dynamoDb, objectMapper, null);
+  }
+
+  public DynamoDbRecoveryStore(
+      DynamoDbClient dynamoDb,
+      ObjectMapper objectMapper,
+      S3CertifiedSnapshotBlobStore snapshotBlobStore) {
     this.dynamoDb = Objects.requireNonNull(dynamoDb, "dynamoDb required");
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
+    this.snapshotBlobStore = Optional.ofNullable(snapshotBlobStore);
+    this.performanceMetadataStore =
+        new DynamoDbPerformanceMetadataStore(this.dynamoDb, this.objectMapper);
   }
 
   public void saveCertifiedSnapshot(LaneStateSnapshot snapshot) {
+    byte[] rawJson = toJson(snapshot).getBytes(StandardCharsets.UTF_8);
     Map<String, AttributeValue> item = new LinkedHashMap<>();
     item.put("lane_key", s(snapshotControlKey(snapshot.laneKey())));
+    item.put("snapshot_epoch", n(snapshot.epoch()));
+    item.put("snapshot_seq", n(snapshot.sequence()));
     item.put("epoch", n(snapshot.epoch()));
     item.put("sequence", n(snapshot.sequence()));
     item.put("end_hash", s(snapshot.endHash()));
-    item.put("payload_json", s(toJson(snapshot)));
-    dynamoDb.putItem(PutItemRequest.builder().tableName(TBL_CONTROL).item(item).build());
+    if (snapshotBlobStore.isPresent()) {
+      S3CertifiedSnapshotBlobStore.StoredSnapshotBlob blob =
+          snapshotBlobStore
+              .get()
+              .putCompressedSnapshot(
+                  snapshot.laneKey(), snapshot.epoch(), snapshot.sequence(), rawJson);
+      item.put("storage_mode", s("S3"));
+      item.put("s3_bucket", s(blob.bucket()));
+      item.put("s3_key", s(blob.objectKey()));
+      item.put("snapshot_sha256", s(blob.sha256Hex()));
+      item.put("compressed_bytes", n(blob.compressedBytes()));
+    } else {
+      byte[] compressed = S3CertifiedSnapshotBlobStore.gzip(rawJson);
+      item.put("storage_mode", s("INLINE_GZIP"));
+      item.put("payload_gzip_b64", s(Base64.getEncoder().encodeToString(compressed)));
+      item.put("snapshot_sha256", s(S3CertifiedSnapshotBlobStore.sha256Hex(compressed)));
+    }
+    try {
+      dynamoDb.putItem(
+          PutItemRequest.builder()
+              .tableName(TBL_CONTROL)
+              .item(item)
+              .conditionExpression(
+                  "attribute_not_exists(lane_key) OR snapshot_epoch < :e "
+                      + "OR (snapshot_epoch = :e AND snapshot_seq < :s)")
+              .expressionAttributeValues(
+                  Map.of(":e", n(snapshot.epoch()), ":s", n(snapshot.sequence())))
+              .build());
+    } catch (ConditionalCheckFailedException ex) {
+      LOGGER.debug(
+          "Skipped stale certified snapshot pointer write for {} at epoch={} seq={}",
+          snapshot.laneKey().fifoGroupId(),
+          snapshot.epoch(),
+          snapshot.sequence());
+    }
   }
 
   public Optional<LaneStateSnapshot> findLatestCertifiedSnapshot(LaneKey laneKey) {
@@ -71,10 +125,41 @@ public final class DynamoDbRecoveryStore {
                 .key(Map.of("lane_key", s(snapshotControlKey(laneKey))))
                 .consistentRead(true)
                 .build());
-    if (!resp.hasItem() || !resp.item().containsKey("payload_json")) {
+    if (!resp.hasItem() || resp.item().isEmpty()) {
       return Optional.empty();
     }
-    return Optional.of(fromJson(resp.item().get("payload_json").s(), LaneStateSnapshot.class));
+    Map<String, AttributeValue> item = resp.item();
+    String mode = item.containsKey("storage_mode") ? item.get("storage_mode").s() : "LEGACY_INLINE";
+    if ("S3".equals(mode)) {
+      if (snapshotBlobStore.isEmpty()) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.CONSERVATION_VIOLATION,
+            "S3 snapshot pointer found for "
+                + laneKey.fifoGroupId()
+                + " but S3CertifiedSnapshotBlobStore is not configured");
+      }
+      byte[] rawJson =
+          snapshotBlobStore
+              .get()
+              .fetchAndVerify(
+                  item.get("s3_bucket").s(),
+                  item.get("s3_key").s(),
+                  item.get("snapshot_sha256").s());
+      return Optional.of(
+          fromJson(new String(rawJson, StandardCharsets.UTF_8), LaneStateSnapshot.class));
+    }
+    if ("INLINE_GZIP".equals(mode)) {
+      byte[] compressed = Base64.getDecoder().decode(item.get("payload_gzip_b64").s());
+      S3CertifiedSnapshotBlobStore.verifySha256(
+          compressed, item.get("snapshot_sha256").s(), snapshotControlKey(laneKey));
+      byte[] rawJson = S3CertifiedSnapshotBlobStore.gunzip(compressed);
+      return Optional.of(
+          fromJson(new String(rawJson, StandardCharsets.UTF_8), LaneStateSnapshot.class));
+    }
+    if (!item.containsKey("payload_json")) {
+      return Optional.empty();
+    }
+    return Optional.of(fromJson(item.get("payload_json").s(), LaneStateSnapshot.class));
   }
 
   public void stagePoisonMessage(PoisonRecord poison) {
@@ -164,60 +249,16 @@ public final class DynamoDbRecoveryStore {
   }
 
   public List<ReservationSnapshot> enumeratePerformanceReservations(UUID performanceId) {
-    try {
-      return queryPerformanceReservationsByGsi(performanceId);
-    } catch (DynamoDbException ex) {
-      return scanPerformanceReservationsFallback(performanceId);
-    }
+    return performanceMetadataStore.enumeratePerformanceReservations(
+        performanceId, this::listJournalBatches, this::findJournaledReservation);
   }
 
-  private List<ReservationSnapshot> queryPerformanceReservationsByGsi(UUID performanceId) {
-    List<ReservationSnapshot> list = new ArrayList<>();
-    Map<String, AttributeValue> lastKey = null;
-    do {
-      QueryRequest.Builder req =
-          QueryRequest.builder()
-              .tableName(TBL_RESERVATIONS)
-              .indexName(GSI_PERFORMANCE_RESERVATIONS)
-              .keyConditionExpression("performance_id = :pid")
-              .expressionAttributeValues(Map.of(":pid", s(performanceId.toString())));
-      if (lastKey != null && !lastKey.isEmpty()) {
-        req.exclusiveStartKey(lastKey);
-      }
-      QueryResponse resp = dynamoDb.query(req.build());
-      for (Map<String, AttributeValue> item : resp.items()) {
-        if (item.containsKey("payload_json")) {
-          list.add(fromJson(item.get("payload_json").s(), ReservationSnapshot.class));
-        }
-      }
-      lastKey = resp.hasLastEvaluatedKey() ? resp.lastEvaluatedKey() : null;
-    } while (lastKey != null && !lastKey.isEmpty());
-    list.sort(Comparator.comparing(ReservationSnapshot::acceptedAt));
-    return List.copyOf(list);
+  public void savePerformanceCutoffs(PerformanceCutoffRecord cutoffs) {
+    performanceMetadataStore.savePerformanceCutoffs(cutoffs);
   }
 
-  private List<ReservationSnapshot> scanPerformanceReservationsFallback(UUID performanceId) {
-    List<ReservationSnapshot> list = new ArrayList<>();
-    Map<String, AttributeValue> lastKey = null;
-    do {
-      ScanRequest.Builder req =
-          ScanRequest.builder()
-              .tableName(TBL_RESERVATIONS)
-              .filterExpression("item_key = :ik AND performance_id = :pid")
-              .expressionAttributeValues(
-                  Map.of(":ik", s("SUMMARY"), ":pid", s(performanceId.toString())))
-              .consistentRead(true);
-      if (lastKey != null && !lastKey.isEmpty()) {
-        req.exclusiveStartKey(lastKey);
-      }
-      ScanResponse resp = dynamoDb.scan(req.build());
-      for (Map<String, AttributeValue> item : resp.items()) {
-        list.add(fromJson(item.get("payload_json").s(), ReservationSnapshot.class));
-      }
-      lastKey = resp.hasLastEvaluatedKey() ? resp.lastEvaluatedKey() : null;
-    } while (lastKey != null && !lastKey.isEmpty());
-    list.sort(Comparator.comparing(ReservationSnapshot::acceptedAt));
-    return List.copyOf(list);
+  public Optional<PerformanceCutoffRecord> findPerformanceCutoffs(UUID performanceId) {
+    return performanceMetadataStore.findPerformanceCutoffs(performanceId);
   }
 
   public void saveTransfer(EscrowTransfer transfer) {

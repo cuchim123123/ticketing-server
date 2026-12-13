@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneMutationReceipt;
 import ticketing.inventoryreservation.modules.inventory.application.models.LuaReserveExecution;
@@ -62,6 +63,7 @@ final class RedisClusterReservationLuaAdapter {
       Instant authLeaseExpiresAt,
       String permitBindingKey,
       Instant permitExpiresAt,
+      Set<String> verifiedCallerGroups,
       Instant now) {
     connectionManager.verifyPrimaryPinned(laneKey, lease.epoch());
     String tag = RedisLaneKeySpace.hashTag(laneKey);
@@ -75,6 +77,7 @@ final class RedisClusterReservationLuaAdapter {
             .toList();
     BasketDemandPolicy.AggregatedBasket basket =
         BasketDemandPolicy.aggregate(campaignId, laneKey.performanceId(), lineReqs, policies);
+    basket.assertCallerEligible(verifiedCallerGroups);
 
     List<ReservationLine> lines = new ArrayList<>(items.size());
     for (RequestedItem item : items) {

@@ -1,5 +1,7 @@
--- Activate effective offer policy on lane with lane-split quota cap, offer->category mapping, and atomic outbox write.
--- KEYS[1]: meta, KEYS[2]: policies, KEYS[3]: quota, KEYS[4]: offer_cat, KEYS[5]: ops, KEYS[6]: outbox
+-- Activate or revise effective offer policy on lane with dynamic quota cap adjustment,
+-- offer->category mapping, and atomic outbox write (AUD-12).
+-- KEYS[1]: meta, KEYS[2]: policies, KEYS[3]: quota, KEYS[4]: offer_cat, KEYS[5]: ops,
+-- KEYS[6]: outbox, KEYS[7]: quota_target
 -- ARGV[1]: expectedEpoch, ARGV[2]: expectedOwner, ARGV[3]: nowMs, ARGV[4]: opId, ARGV[5]: offerId, ARGV[6]: catId,
 -- ARGV[7]: policyJson, ARGV[8]: laneQuotaCap ("" for unbounded), ARGV[9]: payloadHash, ARGV[10]: detailJson
 
@@ -40,16 +42,32 @@ if laneQuotaCapRaw and laneQuotaCapRaw ~= "" then
   end
 end
 
+local newRemQuota = nil
+if capVal ~= nil then
+  local prevCapRaw = redis.call("HGET", KEYS[7], offerId)
+  local curRemRaw = redis.call("HGET", KEYS[3], offerId)
+  if prevCapRaw and curRemRaw and curRemRaw ~= "UNBOUNDED" then
+    local prevCap = tonumber(prevCapRaw)
+    local curRem = tonumber(curRemRaw)
+    newRemQuota = curRem + (capVal - prevCap)
+    if newRemQuota < 0 then
+      return {"ERR", "OFFER_CAP_EXCEEDED"}
+    end
+  elseif curRemRaw and curRemRaw ~= "UNBOUNDED" then
+    newRemQuota = tonumber(curRemRaw)
+  else
+    newRemQuota = capVal
+  end
+end
+
 redis.call("HSET", KEYS[2], offerId, policyJson)
 redis.call("HSET", KEYS[4], offerId, catId)
 if capVal ~= nil then
-  if redis.call("HEXISTS", KEYS[3], offerId) == 0 then
-    redis.call("HSET", KEYS[3], offerId, tostring(capVal))
-  end
+  redis.call("HSET", KEYS[3], offerId, tostring(newRemQuota))
+  redis.call("HSET", KEYS[7], offerId, tostring(capVal))
 else
-  if redis.call("HEXISTS", KEYS[3], offerId) == 0 then
-    redis.call("HSET", KEYS[3], offerId, "UNBOUNDED")
-  end
+  redis.call("HSET", KEYS[3], offerId, "UNBOUNDED")
+  redis.call("HDEL", KEYS[7], offerId)
 end
 
 local seq = tonumber(redis.call("HGET", KEYS[1], "seq") or "0") + 1

@@ -27,9 +27,12 @@ import ticketing.inventoryreservation.modules.inventory.application.commands.rec
 import ticketing.inventoryreservation.modules.inventory.application.commands.releasereservation.ReleaseReservationHandler;
 import ticketing.inventoryreservation.modules.inventory.application.commands.restoreorretire.RestoreOrRetireHandler;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.DurableMutationPublisherPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.FifoHandoffQueuePort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryIdGenerator;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryLaneEnginePort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.PeerLaneGatewayPort;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLease;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneLifecycleState;
 
@@ -71,6 +74,9 @@ public final class InventoryRuntimeWorkers {
       DurableMutationPublisherPort publisher,
       InventoryJournalStorePort journalStore,
       LaneOwnershipPort ownership,
+      FifoHandoffQueuePort fifoQueue,
+      InventoryIdGenerator idGenerator,
+      PeerLaneGatewayPort peerGateway,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
@@ -123,6 +129,10 @@ public final class InventoryRuntimeWorkers {
             laneEngine,
             journalStore,
             ownership,
+            publisher,
+            fifoQueue,
+            idGenerator,
+            peerGateway,
             sqsSupport,
             objectMapper,
             clock,
@@ -176,7 +186,19 @@ public final class InventoryRuntimeWorkers {
 
   public void runLeaseHeartbeatStep() {
     try {
-      ownership.renewOwnedActiveLeases(clock.instant(), leaseSeconds);
+      Instant now = clock.instant();
+      ownership.renewOwnedActiveLeases(now, leaseSeconds);
+      for (LaneLease lease : ownership.locallyOwnedActiveLeases(now)) {
+        try {
+          var cp = journalStore.getOrInitCheckpoint(lease.laneKey(), lease.epoch(), now);
+          publisher.onJournalApplied(lease.laneKey(), cp.epoch(), cp.lastAppliedSeq());
+        } catch (RuntimeException laneEx) {
+          LOGGER.debug(
+              "Deferred durable journal lag sync on {}: {}",
+              lease.laneKey().fifoGroupId(),
+              laneEx.getMessage());
+        }
+      }
     } catch (Throwable ex) {
       LOGGER.warn("Lease heartbeat renewal cycle error: {}", ex.getMessage());
     }
@@ -186,7 +208,8 @@ public final class InventoryRuntimeWorkers {
     try {
       Instant now = clock.instant();
       for (LaneLease lease : journalStore.listAllLeases()) {
-        if (lease.state() == LaneLifecycleState.QUARANTINED) {
+        if (lease.state() == LaneLifecycleState.QUARANTINED
+            || lease.state() == LaneLifecycleState.CANCELLED) {
           continue;
         }
         Instant safeTakeoverAt = lease.leaseNotAfter().plus(ownership.clockSkewMargin());
@@ -276,6 +299,10 @@ public final class InventoryRuntimeWorkers {
 
   public void runRecoveryQueueStep() {
     commandDispatcherWorker.runQueueStep(recoveryQueueName);
+  }
+
+  public boolean dispatchPeerCommand(String rawBody) {
+    return commandDispatcherWorker.handleCommandMessage(rawBody);
   }
 
   private static final class WorkerThreadFactory implements ThreadFactory {

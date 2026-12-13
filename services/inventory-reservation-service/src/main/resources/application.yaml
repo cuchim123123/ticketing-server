@@ -69,6 +69,8 @@ ticketing:
     aws-region: ${AWS_DEFAULT_REGION:ap-southeast-1}
     sqs-endpoint: ${AWS_SQS_ENDPOINT:http://127.0.0.1:4566}
     dynamodb-endpoint: ${AWS_DYNAMODB_ENDPOINT:http://127.0.0.1:8000}
+    s3-endpoint: ${AWS_S3_ENDPOINT:http://127.0.0.1:4566}
+    snapshot-bucket: ${INVENTORY_SNAPSHOT_BUCKET:ticketing-inventory-snapshots}
     aws-access-key: ${AWS_ACCESS_KEY_ID:local}
     aws-secret-key: ${AWS_SECRET_ACCESS_KEY:local}
     persistence-queue-name: ${INVENTORY_PERSISTENCE_QUEUE:inventory-persistence.fifo}

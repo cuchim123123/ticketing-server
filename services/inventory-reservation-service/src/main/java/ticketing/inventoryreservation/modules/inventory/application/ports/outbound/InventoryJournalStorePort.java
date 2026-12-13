@@ -8,6 +8,7 @@ import ticketing.inventoryreservation.modules.inventory.application.models.Journ
 import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
 import ticketing.inventoryreservation.modules.inventory.application.models.LaneStateSnapshot;
 import ticketing.inventoryreservation.modules.inventory.application.models.OutboxEventRecord;
+import ticketing.inventoryreservation.modules.inventory.application.models.PerformanceCutoffRecord;
 import ticketing.inventoryreservation.modules.inventory.application.models.PoisonRecord;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.EscrowTransfer;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
@@ -49,6 +50,25 @@ public interface InventoryJournalStorePort {
       LaneLifecycleState expectedCurrentState,
       LaneLifecycleState nextState,
       Instant now);
+
+  /**
+   * Exclusively claims ({@code FENCING -> SEALING}) or advances ({@code SEALING -> REBUILDING ->
+   * VERIFYING}) a lane recovery lifecycle state for {@code recoveryOwnerInstanceId} so two replicas
+   * can never run concurrent shadow rebuilds on the same lane.
+   */
+  default boolean claimOrAdvanceRecoveryState(
+      LaneKey laneKey,
+      long expectedEpoch,
+      long expectedVersion,
+      LaneLifecycleState expectedCurrentState,
+      LaneLifecycleState nextState,
+      String recoveryOwnerInstanceId,
+      String recoveryOwnerEndpoint,
+      Instant now,
+      int recoveryLeaseSeconds) {
+    return transitionLaneState(
+        laneKey, expectedEpoch, expectedVersion, expectedCurrentState, nextState, now);
+  }
 
   LaneLease activateNewEpochLease(
       LaneKey laneKey,
@@ -151,4 +171,10 @@ public interface InventoryJournalStorePort {
   void saveTransfer(EscrowTransfer transfer);
 
   Optional<EscrowTransfer> findTransfer(UUID transferId);
+
+  default void savePerformanceCutoffs(PerformanceCutoffRecord cutoffs) {}
+
+  default Optional<PerformanceCutoffRecord> findPerformanceCutoffs(UUID performanceId) {
+    return Optional.empty();
+  }
 }

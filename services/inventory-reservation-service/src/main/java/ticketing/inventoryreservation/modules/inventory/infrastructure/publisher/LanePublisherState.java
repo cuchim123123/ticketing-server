@@ -1,11 +1,15 @@
 package ticketing.inventoryreservation.modules.inventory.infrastructure.publisher;
 
+import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import ticketing.inventoryreservation.modules.inventory.application.models.DurablePublishOutcome;
+import ticketing.inventoryreservation.modules.inventory.application.models.JournalCheckpoint;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.InventoryJournalStorePort;
+import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.LaneKey;
 import ticketing.inventoryreservation.modules.inventory.domain.valueobjects.MutationBatch;
 
 /** Per-lane mutable publisher coordination state (package-private). */
@@ -19,7 +23,33 @@ final class LanePublisherState {
   final AtomicLong oldestPendingSinceEpochMillis = new AtomicLong(0L);
   final AtomicLong observedJournalEpoch = new AtomicLong(0L);
   final AtomicLong observedJournalAppliedSeq = new AtomicLong(0L);
+  final AtomicLong lastDurableRefreshMillis = new AtomicLong(0L);
   volatile MutationBatch inflightBatch;
+
+  boolean tryClaimLagRefresh(long nowMillis, long minIntervalMillis) {
+    long prev = lastDurableRefreshMillis.get();
+    if (prev != 0L && (nowMillis - prev) < minIntervalMillis) {
+      return false;
+    }
+    return lastDurableRefreshMillis.compareAndSet(prev, nowMillis);
+  }
+
+  long refreshDurableLag(
+      LaneKey laneKey, InventoryJournalStorePort store, Instant now, long minIntervalMillis) {
+    long epoch = knownEpoch.get();
+    if (store == null || epoch <= 0L) {
+      return journalLag();
+    }
+    if (tryClaimLagRefresh(now.toEpochMilli(), minIntervalMillis)) {
+      try {
+        JournalCheckpoint cp = store.getOrInitCheckpoint(laneKey, epoch, now);
+        recordJournalApplied(cp.epoch(), cp.lastAppliedSeq());
+      } catch (RuntimeException ex) {
+        return journalLag();
+      }
+    }
+    return journalLag();
+  }
 
   void recordJournalApplied(long epoch, long appliedSeq) {
     long prevEpoch = observedJournalEpoch.get();

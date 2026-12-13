@@ -22,6 +22,8 @@ final class InMemoryReserveValidator {
       InMemoryLaneSlot slot,
       BasketDemandPolicy.AggregatedBasket basket,
       LaneLease lease,
+      UUID customerId,
+      UUID campaignId,
       Instant authLeaseExpiresAt,
       String permitBindingKey,
       Instant permitExpiresAt,
@@ -41,14 +43,48 @@ final class InMemoryReserveValidator {
       cutoff = authLeaseExpiresAt;
     }
     if (basket.requiresPermit()) {
-      if (permitExpiresAt == null || permitBindingKey == null || permitBindingKey.isBlank()) {
+      if (permitBindingKey == null || permitBindingKey.isBlank()) {
         throw new InventoryDomainException(
-            InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID, "Permit binding & expiry required");
+            InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID, "Permit binding key required");
       }
-      if (permitExpiresAt.isBefore(cutoff)) {
-        cutoff = permitExpiresAt;
+      String bindingState = slot.permitBindings.get(permitBindingKey);
+      if (bindingState == null) {
+        throw new InventoryDomainException(
+            InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID,
+            "Permit binding is missing, revoked, or already consumed");
       }
-      if (!"ACTIVE".equals(slot.permitBindings.get(permitBindingKey))) {
+      if (bindingState.startsWith("ACTIVE|")) {
+        String[] parts = bindingState.split("\\|");
+        if (parts.length != 4
+            || !customerId.toString().equals(parts[1])
+            || !campaignId.toString().equals(parts[2])) {
+          throw new InventoryDomainException(
+              InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID,
+              "Permit binding does not match customer or campaign");
+        }
+        Instant boundExp;
+        try {
+          boundExp = Instant.ofEpochMilli(Long.parseLong(parts[3]));
+        } catch (NumberFormatException ex) {
+          throw new InventoryDomainException(
+              InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID, "Permit binding expiry malformed");
+        }
+        if (!now.isBefore(boundExp)) {
+          throw new InventoryDomainException(
+              InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID, "Permit binding has expired");
+        }
+        if (boundExp.isBefore(cutoff)) {
+          cutoff = boundExp;
+        }
+      } else if ("ACTIVE".equals(bindingState)) {
+        if (permitExpiresAt == null) {
+          throw new InventoryDomainException(
+              InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID, "Permit expiry required");
+        }
+        if (permitExpiresAt.isBefore(cutoff)) {
+          cutoff = permitExpiresAt;
+        }
+      } else {
         throw new InventoryDomainException(
             InventoryErrorCode.PERMIT_REQUIRED_OR_INVALID,
             "Permit binding is missing, revoked, or already consumed");

@@ -167,7 +167,8 @@ public final class DynamoDbLeaseStore {
               .tableName(TBL_CONTROL)
               .item(toLeaseItem(extended))
               .conditionExpression(
-                  "epoch = :e AND lease_state = :active AND owner_instance_id = :owner "
+                  "epoch = :e AND lease_state = :active AND lease_state <> :cancelled "
+                      + "AND owner_instance_id = :owner "
                       + "AND lease_version = :ver AND lease_not_after_ms > :nowMs")
               .expressionAttributeValues(
                   Map.of(
@@ -175,6 +176,8 @@ public final class DynamoDbLeaseStore {
                       n(currentLease.epoch()),
                       ":active",
                       s(LaneLifecycleState.ACTIVE.name()),
+                      ":cancelled",
+                      s(LaneLifecycleState.CANCELLED.name()),
                       ":owner",
                       s(currentLease.ownerInstanceId()),
                       ":ver",
@@ -200,6 +203,9 @@ public final class DynamoDbLeaseStore {
       return false;
     }
     LaneLease cur = existingOpt.get();
+    if (cur.state() == LaneLifecycleState.CANCELLED) {
+      return nextState == LaneLifecycleState.CANCELLED;
+    }
     if (cur.epoch() != expectedEpoch
         || cur.state() != expectedCurrentState
         || (expectedVersion > 0 && cur.version() != expectedVersion)) {
@@ -220,15 +226,85 @@ public final class DynamoDbLeaseStore {
               .tableName(TBL_CONTROL)
               .item(toLeaseItem(updated))
               .conditionExpression(
-                  "epoch = :e AND lease_state = :curState AND lease_version = :ver")
+                  "epoch = :e AND lease_state = :curState AND lease_state <> :cancelled "
+                      + "AND lease_version = :ver")
               .expressionAttributeValues(
                   Map.of(
                       ":e",
                       n(cur.epoch()),
                       ":curState",
                       s(expectedCurrentState.name()),
+                      ":cancelled",
+                      s(LaneLifecycleState.CANCELLED.name()),
                       ":ver",
                       n(cur.version())))
+              .build());
+      return true;
+    } catch (ConditionalCheckFailedException ex) {
+      return false;
+    }
+  }
+
+  public boolean claimOrAdvanceRecoveryState(
+      LaneKey laneKey,
+      long expectedEpoch,
+      long expectedVersion,
+      LaneLifecycleState expectedCurrentState,
+      LaneLifecycleState nextState,
+      String recoveryOwnerInstanceId,
+      String recoveryOwnerEndpoint,
+      Instant now,
+      int recoveryLeaseSeconds) {
+    Optional<LaneLease> existingOpt = findLeaseFresh(laneKey);
+    if (existingOpt.isEmpty()) {
+      return false;
+    }
+    LaneLease cur = existingOpt.get();
+    if (cur.state() == LaneLifecycleState.CANCELLED
+        || cur.epoch() != expectedEpoch
+        || cur.state() != expectedCurrentState
+        || (expectedVersion > 0 && cur.version() != expectedVersion)) {
+      return false;
+    }
+    boolean isInitialClaim =
+        expectedCurrentState == LaneLifecycleState.FENCING
+            && nextState == LaneLifecycleState.SEALING;
+    boolean ownerMatches = recoveryOwnerInstanceId.equals(cur.ownerInstanceId());
+    boolean takeoverExpiredRecovery =
+        !isInitialClaim && !ownerMatches && !now.isBefore(cur.leaseNotAfter());
+    if (!isInitialClaim && !ownerMatches && !takeoverExpiredRecovery) {
+      return false;
+    }
+    Instant nextExpiry = now.plusSeconds(Math.max(15, recoveryLeaseSeconds));
+    LaneLease updated =
+        new LaneLease(
+            cur.laneKey(),
+            cur.epoch(),
+            recoveryOwnerInstanceId,
+            nextState,
+            nextExpiry,
+            cur.version() + 1L,
+            recoveryOwnerEndpoint == null ? "" : recoveryOwnerEndpoint);
+    Map<String, AttributeValue> exprVals = new LinkedHashMap<>();
+    exprVals.put(":e", n(cur.epoch()));
+    exprVals.put(":curState", s(expectedCurrentState.name()));
+    exprVals.put(":cancelled", s(LaneLifecycleState.CANCELLED.name()));
+    exprVals.put(":ver", n(cur.version()));
+    String cond =
+        "epoch = :e AND lease_state = :curState AND lease_state <> :cancelled "
+            + "AND lease_version = :ver";
+    if (!isInitialClaim) {
+      exprVals.put(":owner", s(recoveryOwnerInstanceId));
+      exprVals.put(":nowMs", n(now.toEpochMilli()));
+      cond += " AND (owner_instance_id = :owner OR lease_not_after_ms <= :nowMs)";
+    }
+    try {
+      dynamoDb.putItem(
+          PutItemRequest.builder()
+              .tableName(TBL_CONTROL)
+              .item(toLeaseItem(updated))
+              .conditionExpression(cond)
+              .expressionAttributeValues(exprVals)
               .build());
       return true;
     } catch (ConditionalCheckFailedException ex) {
@@ -264,13 +340,18 @@ public final class DynamoDbLeaseStore {
                         "Missing lease for epoch activation on " + laneKey.fifoGroupId()));
     if (cur.epoch() != oldEpoch
         || cur.state() != LaneLifecycleState.VERIFYING
+        || !newOwnerInstanceId.equals(cur.ownerInstanceId())
         || (expectedVersion > 0 && cur.version() != expectedVersion)) {
       throw new InventoryDomainException(
           InventoryErrorCode.LANE_FENCED_OR_STALE_EPOCH,
-          "Conditional epoch activation requires VERIFYING state at epoch "
+          "Conditional epoch activation requires VERIFYING state owned by "
+              + newOwnerInstanceId
+              + " at epoch "
               + oldEpoch
               + " (found state="
               + cur.state()
+              + " owner="
+              + cur.ownerInstanceId()
               + " epoch="
               + cur.epoch()
               + ")");
@@ -290,13 +371,18 @@ public final class DynamoDbLeaseStore {
               .tableName(TBL_CONTROL)
               .item(toLeaseItem(next))
               .conditionExpression(
-                  "epoch = :oldEpoch AND lease_state = :verifying AND lease_version = :ver")
+                  "epoch = :oldEpoch AND lease_state = :verifying AND lease_state <> :cancelled "
+                      + "AND owner_instance_id = :owner AND lease_version = :ver")
               .expressionAttributeValues(
                   Map.of(
                       ":oldEpoch",
                       n(oldEpoch),
                       ":verifying",
                       s(LaneLifecycleState.VERIFYING.name()),
+                      ":cancelled",
+                      s(LaneLifecycleState.CANCELLED.name()),
+                      ":owner",
+                      s(newOwnerInstanceId),
                       ":ver",
                       n(cur.version())))
               .build());

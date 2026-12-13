@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
@@ -85,7 +86,8 @@ public final class ReserveInventoryHandler {
   public ReserveInventoryResult execute(ReserveInventoryCommand command) {
     Objects.requireNonNull(command, "command required");
     Instant opNow = clock.instant();
-    Instant authoritativeAuthExpiry = resolveAuthoritativeAuthExpiry(command, opNow);
+    ResolvedAuth resolvedAuth = resolveAuthoritativeAuth(command, opNow);
+    Instant authoritativeAuthExpiry = resolvedAuth.expiresAt();
     int laneCount = laneEngine.configuredLaneCount(command.performanceId());
     if (laneCount <= 0) {
       throw new InventoryDomainException(
@@ -116,6 +118,7 @@ public final class ReserveInventoryHandler {
             authoritativeAuthExpiry,
             command.permitBindingKey(),
             command.permitExpiresAt(),
+            resolvedAuth.verifiedGroups(),
             opNow);
 
     ReservationSnapshot reservation = exec.reservation();
@@ -137,23 +140,28 @@ public final class ReserveInventoryHandler {
     return toResult(ReserveOutcome.PROCESSING, exec.replayed(), reservation);
   }
 
-  private Instant resolveAuthoritativeAuthExpiry(ReserveInventoryCommand command, Instant now) {
+  private record ResolvedAuth(Instant expiresAt, Set<String> verifiedGroups) {}
+
+  private ResolvedAuth resolveAuthoritativeAuth(ReserveInventoryCommand command, Instant now) {
     if (command.authorizationLeaseJwt() != null && !command.authorizationLeaseJwt().isBlank()) {
       if (leaseVerifier == null) {
         throw new InventoryDomainException(
             InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
             "Authorization lease verifier is not configured");
       }
-      var lease =
+      var leaseOpt =
           leaseVerifier.verifyAuthorizationLease(command.authorizationLeaseJwt().trim(), now);
-      if (lease.isEmpty() || !command.customerId().equals(lease.get().userId())) {
+      if (leaseOpt.isEmpty() || !command.customerId().equals(leaseOpt.get().userId())) {
         throw new InventoryDomainException(
             InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
             "Invalid, expired, or mismatched RS256 authorization lease");
       }
-      Instant leaseExp = lease.get().tokenExpiresAt();
+      AuthenticatedCaller lease = leaseOpt.get();
+      validateLeaseClaims(lease, command.campaignId());
+      Instant leaseExp = lease.tokenExpiresAt();
       Instant maxAllowed = now.plusSeconds(MAX_SERVER_AUTH_LEASE_SECONDS);
-      return (leaseExp != null && leaseExp.isBefore(maxAllowed)) ? leaseExp : maxAllowed;
+      Instant bound = (leaseExp != null && leaseExp.isBefore(maxAllowed)) ? leaseExp : maxAllowed;
+      return new ResolvedAuth(bound, lease.groups());
     }
 
     AuthenticatedCaller caller =
@@ -161,8 +169,9 @@ public final class ReserveInventoryHandler {
             ? command.caller()
             : (callerContext != null ? callerContext.currentCaller().orElse(null) : null);
     if (caller == null) {
-      return command.authLeaseExpiresAt();
+      return new ResolvedAuth(command.authLeaseExpiresAt(), Set.of());
     }
+    validateLeaseClaims(caller, command.campaignId());
     // Never trust arbitrary client-supplied future deadlines: bound strictly to server-verified
     // token expiry and max 15s ADR-005 authorization lease ceiling.
     Instant serverBound = now.plusSeconds(MAX_SERVER_AUTH_LEASE_SECONDS);
@@ -173,9 +182,26 @@ public final class ReserveInventoryHandler {
     }
     if (command.authLeaseExpiresAt() != null
         && command.authLeaseExpiresAt().isBefore(serverBound)) {
-      return command.authLeaseExpiresAt();
+      return new ResolvedAuth(command.authLeaseExpiresAt(), caller.groups());
     }
-    return serverBound;
+    return new ResolvedAuth(serverBound, caller.groups());
+  }
+
+  private static void validateLeaseClaims(AuthenticatedCaller caller, UUID campaignId) {
+    if (caller.leaseCampaignId() != null && !campaignId.equals(caller.leaseCampaignId())) {
+      throw new InventoryDomainException(
+          InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+          "Authorization lease campaign mismatch for campaign " + campaignId);
+    }
+    if (caller.leaseScope() != null
+        && !caller.leaseScope().isBlank()
+        && !"RESERVE".equalsIgnoreCase(caller.leaseScope())
+        && !"INVENTORY_RESERVE".equalsIgnoreCase(caller.leaseScope())
+        && !"reserve:write".equalsIgnoreCase(caller.leaseScope())) {
+      throw new InventoryDomainException(
+          InventoryErrorCode.UNAUTHORIZED_OR_INELIGIBLE,
+          "Authorization lease scope does not permit inventory reservation");
+    }
   }
 
   private String canonicalFingerprint(ReserveInventoryCommand command) {

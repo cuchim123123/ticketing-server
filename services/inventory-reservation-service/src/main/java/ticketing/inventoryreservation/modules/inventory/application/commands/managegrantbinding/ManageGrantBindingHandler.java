@@ -50,6 +50,9 @@ public final class ManageGrantBindingHandler {
             command.operationId(),
             command.revoke(),
             command.bindingKey(),
+            command.customerId(),
+            command.campaignId(),
+            command.expiresAt(),
             now);
     if (!receipt.alreadyAcked()) {
       DurablePublishOutcome outcome =

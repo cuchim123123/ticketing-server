@@ -1,8 +1,11 @@
 package ticketing.inventoryreservation.configuration;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import ticketing.inventoryreservation.modules.inventory.application.commands.commitreservation.CommitReservationHandler;
@@ -28,13 +31,16 @@ import ticketing.inventoryreservation.modules.inventory.application.ports.outbou
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneGroupParallelRunnerPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneOwnershipPort;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.LaneStateReconstructorPort;
+import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.PeerLaneGatewayPort;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getperformanceinventory.GetPerformanceInventoryHandler;
 import ticketing.inventoryreservation.modules.inventory.application.queries.getreservationoperation.GetReservationOperationHandler;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.metrics.InventoryGaugeRefresher;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.metrics.MicrometerInventoryMetricsAdapter;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.ownership.HttpPeerLaneGateway;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.ownership.LeaseOwnershipCoordinator;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.publisher.OrderedLaneMutationPublisher;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.BoundedLaneGroupParallelRunner;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.InventoryRuntimeWorkers;
 
 /** Application-layer wiring for ownership, ordered publisher telemetry, and use-case handlers. */
 @Configuration
@@ -83,10 +89,41 @@ public class InventoryModuleConfiguration {
   }
 
   @Bean
+  PeerLaneGatewayPort peerLaneGatewayPort(
+      ObjectMapper objectMapper, InventoryInfrastructureProperties props) {
+    return new HttpPeerLaneGateway(objectMapper, props.effectiveGrpcInternalAuthToken());
+  }
+
+  @Bean
+  FilterRegistrationBean<PeerLaneRpcFilter> peerLaneRpcFilterRegistration(
+      InventoryInfrastructureProperties props,
+      ObjectMapper objectMapper,
+      ConfigurePolicyHandler configurePolicyHandler,
+      ManageGrantBindingHandler manageGrantBindingHandler,
+      ExecuteEscrowTransferHandler executeEscrowTransferHandler,
+      ObjectProvider<InventoryRuntimeWorkers> runtimeWorkersProvider) {
+    PeerLaneRpcFilter filter =
+        new PeerLaneRpcFilter(
+            props.effectiveGrpcInternalAuthToken(),
+            objectMapper,
+            configurePolicyHandler,
+            manageGrantBindingHandler,
+            executeEscrowTransferHandler,
+            rawBody -> {
+              InventoryRuntimeWorkers workers = runtimeWorkersProvider.getIfAvailable();
+              return workers != null && workers.dispatchPeerCommand(rawBody);
+            });
+    FilterRegistrationBean<PeerLaneRpcFilter> reg = new FilterRegistrationBean<>(filter);
+    reg.setOrder(0);
+    return reg;
+  }
+
+  @Bean
   OrderedLaneMutationPublisher orderedLaneMutationPublisher(
       InventoryLaneEnginePort laneEngine,
       FifoHandoffQueuePort fifoQueue,
       LaneOwnershipPort ownership,
+      InventoryJournalStorePort journalStore,
       HashPort hashPort,
       InventoryInfrastructureProperties props,
       Clock clock,
@@ -103,6 +140,7 @@ public class InventoryModuleConfiguration {
             OrderedLaneMutationPublisher.DEFAULT_MAX_PENDING_PER_LANE,
             props.effectiveMaxJournalLagPerLane(),
             OrderedLaneMutationPublisher.DEFAULT_WAIT_TIMEOUT_MS);
+    publisher.attachJournalStore(journalStore);
     Gauge.builder(
             "ticketing_inventory_publisher_avg_batch_size",
             publisher,
@@ -141,10 +179,11 @@ public class InventoryModuleConfiguration {
       InventoryLaneEnginePort laneEngine,
       DurableMutationPublisherPort publisher,
       LaneOwnershipPort ownership,
+      InventoryJournalStorePort journalStore,
       InventoryInfrastructureProperties props,
       Clock clock) {
     return new InitializeInventoryHandler(
-        laneEngine, publisher, ownership, props.effectiveLeaseSeconds(), clock);
+        laneEngine, publisher, ownership, journalStore, props.effectiveLeaseSeconds(), clock);
   }
 
   @Bean
@@ -152,8 +191,11 @@ public class InventoryModuleConfiguration {
       InventoryLaneEnginePort laneEngine,
       DurableMutationPublisherPort publisher,
       LaneOwnershipPort ownership,
+      InventoryJournalStorePort journalStore,
+      PeerLaneGatewayPort peerGateway,
       Clock clock) {
-    return new ConfigurePolicyHandler(laneEngine, publisher, ownership, clock);
+    return new ConfigurePolicyHandler(
+        laneEngine, publisher, ownership, journalStore, peerGateway, clock);
   }
 
   @Bean
@@ -219,8 +261,10 @@ public class InventoryModuleConfiguration {
       DurableMutationPublisherPort publisher,
       LaneOwnershipPort ownership,
       InventoryJournalStorePort journalStore,
+      PeerLaneGatewayPort peerGateway,
       Clock clock) {
-    return new ExecuteEscrowTransferHandler(laneEngine, publisher, ownership, journalStore, clock);
+    return new ExecuteEscrowTransferHandler(
+        laneEngine, publisher, ownership, journalStore, peerGateway, clock);
   }
 
   @Bean
@@ -241,6 +285,7 @@ public class InventoryModuleConfiguration {
       DurableMutationPublisherPort publisher,
       LaneGroupParallelRunnerPort laneGroupParallelRunner,
       InventoryMetricsPort inventoryMetrics,
+      InventoryLaneEnginePort laneEngine,
       Clock clock) {
     return new ProcessHandoffHandler(
         fifoQueue,
@@ -251,7 +296,8 @@ public class InventoryModuleConfiguration {
         ProcessHandoffHandler.DEFAULT_SNAPSHOT_INTERVAL,
         publisher,
         laneGroupParallelRunner,
-        inventoryMetrics);
+        inventoryMetrics,
+        laneEngine);
   }
 
   @Bean

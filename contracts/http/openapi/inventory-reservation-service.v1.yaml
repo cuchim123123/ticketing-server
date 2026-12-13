@@ -782,14 +782,8 @@ components:
           type: "array"
           items:
             type: "object"
-        authLeaseExpiresAt:
-          type: "string"
-          format: "date-time"
         permitBindingKey:
           type: "string"
-        permitExpiresAt:
-          type: "string"
-          format: "date-time"
       required:
         - "campaignId"
         - "performanceId"

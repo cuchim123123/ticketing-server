@@ -80,7 +80,18 @@ public final class PublishPerformanceHandler {
                     + saved.eventId().value()
                     + "\",\"activeCategories\":"
                     + activeCount
-                    + ",\"laneCount\":4,\"configuredCapacityByCategory\":"
+                    + ",\"laneCount\":4,\"lastSellableAt\":\""
+                    + saved.policy().lastSellableAt()
+                    + "\",\"checkInClosesAt\":\""
+                    + saved.policy().checkInClosesAt()
+                    + "\",\"cancellationEnabled\":"
+                    + saved.policy().cancellationEnabled()
+                    + (saved.policy().cancellationDeadline() != null
+                        ? ",\"cancellationDeadline\":\""
+                            + saved.policy().cancellationDeadline()
+                            + "\""
+                        : "")
+                    + ",\"configuredCapacityByCategory\":"
                     + capJson
                     + "}";
             lifecyclePort.enqueueOutbox(
