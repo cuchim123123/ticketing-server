@@ -12,6 +12,7 @@ import ticketing.identity.modules.account.application.ports.outbound.AccountRead
 import ticketing.identity.modules.account.application.ports.outbound.RefreshSessionStore;
 import ticketing.identity.modules.account.application.ports.outbound.UserRepository;
 import ticketing.identity.modules.account.domain.aggregates.User;
+import ticketing.identity.modules.account.domain.valueobjects.UserStatus;
 import ticketing.identity.sharedkernel.transaction.TransactionRunner;
 
 public final class RefreshSessionHandler {
@@ -64,12 +65,14 @@ public final class RefreshSessionHandler {
                 return Optional.empty();
               }
               RefreshSessionStore.RotatedSession rotated = rotatedOpt.get();
-              User user =
-                  users
-                      .findById(rotated.userId())
-                      .orElseThrow(
-                          () -> new InvalidSessionException("Session user no longer exists"));
-              user.ensureActive();
+              Optional<User> userOpt = users.findById(rotated.userId());
+              if (userOpt.isEmpty() || userOpt.get().status() != UserStatus.ACTIVE) {
+                // Commit revocation of all sessions for suspended/deleted user before returning
+                // 401.
+                refreshSessions.revokeAllForUser(rotated.userId(), now);
+                return Optional.empty();
+              }
+              User user = userOpt.get();
               Set<UUID> activeGroups =
                   accountReadPort == null
                       ? Set.of()

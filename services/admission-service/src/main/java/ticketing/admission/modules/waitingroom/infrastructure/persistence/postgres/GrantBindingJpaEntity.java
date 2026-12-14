@@ -33,6 +33,9 @@ public class GrantBindingJpaEntity {
   @Column(name = "signed_evidence")
   private String signedEvidence;
 
+  @Column(name = "revoke_pending", nullable = false)
+  private boolean revokePending;
+
   @Column(name = "created_at", nullable = false)
   private Instant createdAt;
 
@@ -53,6 +56,7 @@ public class GrantBindingJpaEntity {
       long bindingGeneration,
       String status,
       String signedEvidence,
+      boolean revokePending,
       Instant createdAt,
       Instant updatedAt,
       long version) {
@@ -63,9 +67,18 @@ public class GrantBindingJpaEntity {
     this.bindingGeneration = bindingGeneration;
     this.status = status;
     this.signedEvidence = signedEvidence;
+    this.revokePending = revokePending;
     this.createdAt = createdAt;
     this.updatedAt = updatedAt;
     this.version = version;
+  }
+
+  public boolean isRevokePending() {
+    return revokePending;
+  }
+
+  public void setRevokePending(boolean revokePending) {
+    this.revokePending = revokePending;
   }
 
   public UUID getId() {

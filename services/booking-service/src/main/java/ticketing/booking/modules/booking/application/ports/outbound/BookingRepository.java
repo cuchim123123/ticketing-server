@@ -27,4 +27,16 @@ public interface BookingRepository {
   Optional<CancellationIntent> findCancellationIntent(UUID bookingId);
 
   CancellationIntent saveCancellationIntent(CancellationIntent intent);
+
+  default void deleteCancellationIntent(UUID bookingId) {}
+
+  default int updateActivePerformanceDeadlines(
+      UUID performanceId,
+      Instant lastSellableAt,
+      Instant checkInClosesAt,
+      Boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant now) {
+    return 0;
+  }
 }

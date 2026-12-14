@@ -107,6 +107,7 @@ public final class JpaBookingRepository implements BookingRepository {
                   booking.cancellationEnabled(),
                   booking.cancellationDeadline(),
                   booking.checkInClosesAt(),
+                  booking.lastSellableAt(),
                   booking.paymentSessionId(),
                   booking.releaseAuthorizationId(),
                   booking.availableVerifiedAt(),
@@ -135,6 +136,10 @@ public final class JpaBookingRepository implements BookingRepository {
       existing.setBookingStatus(booking.bookingStatus().name());
       existing.setPaymentStatus(booking.paymentStatus().name());
       existing.setFulfillmentStatus(booking.fulfillmentStatus().name());
+      existing.setCancellationEnabled(booking.cancellationEnabled());
+      existing.setCancellationDeadline(booking.cancellationDeadline());
+      existing.setCheckInClosesAt(booking.checkInClosesAt());
+      existing.setLastSellableAt(booking.lastSellableAt());
       existing.setPaymentSessionId(booking.paymentSessionId());
       existing.setReleaseAuthorizationId(booking.releaseAuthorizationId());
       existing.setAvailableVerifiedAt(booking.availableVerifiedAt());
@@ -187,6 +192,28 @@ public final class JpaBookingRepository implements BookingRepository {
         saved.isHonored());
   }
 
+  @Override
+  public void deleteCancellationIntent(UUID bookingId) {
+    intentRepo.deleteByBookingId(bookingId);
+  }
+
+  @Override
+  public int updateActivePerformanceDeadlines(
+      UUID performanceId,
+      Instant lastSellableAt,
+      Instant checkInClosesAt,
+      Boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant now) {
+    return bookingRepo.updateActivePerformanceDeadlines(
+        performanceId,
+        lastSellableAt,
+        checkInClosesAt,
+        cancellationEnabled,
+        cancellationDeadline,
+        now);
+  }
+
   private Booking toDomain(BookingJpaEntity e) {
     List<BookingLine> lines =
         lineRepo.findByBookingIdOrderByLineIndexAsc(e.getId()).stream()
@@ -221,6 +248,7 @@ public final class JpaBookingRepository implements BookingRepository {
         e.isCancellationEnabled(),
         e.getCancellationDeadline(),
         e.getCheckInClosesAt(),
+        e.getLastSellableAt(),
         e.getPaymentSessionId(),
         e.getReleaseAuthorizationId(),
         e.getAvailableVerifiedAt(),

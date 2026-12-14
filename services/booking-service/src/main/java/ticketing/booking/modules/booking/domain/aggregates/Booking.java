@@ -35,9 +35,10 @@ public final class Booking {
   private PaymentStatus paymentStatus;
   private FulfillmentStatus fulfillmentStatus;
   private final Instant checkoutDeadline;
-  private final boolean cancellationEnabled;
-  private final Instant cancellationDeadline;
-  private final Instant checkInClosesAt;
+  private boolean cancellationEnabled;
+  private Instant cancellationDeadline;
+  private Instant checkInClosesAt;
+  private Instant lastSellableAt;
   private UUID paymentSessionId;
   private UUID releaseAuthorizationId;
   private Instant availableVerifiedAt;
@@ -66,6 +67,7 @@ public final class Booking {
       boolean cancellationEnabled,
       Instant cancellationDeadline,
       Instant checkInClosesAt,
+      Instant lastSellableAt,
       UUID paymentSessionId,
       UUID releaseAuthorizationId,
       Instant availableVerifiedAt,
@@ -102,6 +104,7 @@ public final class Booking {
     this.cancellationEnabled = cancellationEnabled;
     this.cancellationDeadline = cancellationDeadline;
     this.checkInClosesAt = Objects.requireNonNull(checkInClosesAt, "checkInClosesAt required");
+    this.lastSellableAt = lastSellableAt;
     this.paymentSessionId = paymentSessionId;
     this.releaseAuthorizationId = releaseAuthorizationId;
     this.availableVerifiedAt = availableVerifiedAt;
@@ -157,6 +160,36 @@ public final class Booking {
       Instant cancellationDeadline,
       Instant checkInClosesAt,
       Instant now) {
+    return materializeWithLines(
+        id,
+        reservationId,
+        customerId,
+        eventId,
+        performanceId,
+        campaignId,
+        lines,
+        checkoutDeadline,
+        cancellationEnabled,
+        cancellationDeadline,
+        checkInClosesAt,
+        null,
+        now);
+  }
+
+  public static Booking materializeWithLines(
+      UUID id,
+      UUID reservationId,
+      UUID customerId,
+      UUID eventId,
+      UUID performanceId,
+      UUID campaignId,
+      List<BookingLine> lines,
+      Instant checkoutDeadline,
+      boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant checkInClosesAt,
+      Instant lastSellableAt,
+      Instant now) {
     if (lines == null || lines.isEmpty()) {
       throw new BookingDomainException("EMPTY_BOOKING_LINES", "At least one booking line required");
     }
@@ -193,6 +226,7 @@ public final class Booking {
         cancellationEnabled,
         cancellationDeadline,
         checkInClosesAt,
+        lastSellableAt,
         null,
         null,
         null,
@@ -228,6 +262,64 @@ public final class Booking {
       long version,
       Instant createdAt,
       Instant updatedAt) {
+    return reconstitute(
+        id,
+        reservationId,
+        customerId,
+        eventId,
+        performanceId,
+        campaignId,
+        offerId,
+        categoryId,
+        quantity,
+        unitPriceMinor,
+        totalAmountMinor,
+        currency,
+        lines,
+        bookingStatus,
+        paymentStatus,
+        fulfillmentStatus,
+        checkoutDeadline,
+        cancellationEnabled,
+        cancellationDeadline,
+        checkInClosesAt,
+        null,
+        paymentSessionId,
+        releaseAuthorizationId,
+        availableVerifiedAt,
+        version,
+        createdAt,
+        updatedAt);
+  }
+
+  public static Booking reconstitute(
+      UUID id,
+      UUID reservationId,
+      UUID customerId,
+      UUID eventId,
+      UUID performanceId,
+      UUID campaignId,
+      UUID offerId,
+      UUID categoryId,
+      int quantity,
+      long unitPriceMinor,
+      long totalAmountMinor,
+      String currency,
+      List<BookingLine> lines,
+      BookingStatus bookingStatus,
+      PaymentStatus paymentStatus,
+      FulfillmentStatus fulfillmentStatus,
+      Instant checkoutDeadline,
+      boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant checkInClosesAt,
+      Instant lastSellableAt,
+      UUID paymentSessionId,
+      UUID releaseAuthorizationId,
+      Instant availableVerifiedAt,
+      long version,
+      Instant createdAt,
+      Instant updatedAt) {
     return new Booking(
         id,
         reservationId,
@@ -249,6 +341,7 @@ public final class Booking {
         cancellationEnabled,
         cancellationDeadline,
         checkInClosesAt,
+        lastSellableAt,
         paymentSessionId,
         releaseAuthorizationId,
         availableVerifiedAt,
@@ -399,6 +492,67 @@ public final class Booking {
   }
 
   /**
+   * AUD-15 / CV-10: Transitions an unfulfilled CONFIRMED booking at check-in close K into
+   * CANCELLATION_PENDING so Ticketing irreversibly blocks entitlement BEFORE any refund or
+   * inventory retirement is emitted.
+   */
+  public void beginExceptionalCloseCancellation(Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (fulfillmentStatus == FulfillmentStatus.AVAILABLE && availableVerifiedAt != null) {
+      throw new BookingDomainException(
+          "NO_SHOW_NON_REFUNDABLE",
+          "Usable tickets were verified AVAILABLE before check-in close; no-show refund denied (CV-22)");
+    }
+    if (paymentStatus != PaymentStatus.COLLECTED) {
+      throw new BookingDomainException(
+          "PAYMENT_NOT_COLLECTED", "Exceptional refund requires collected payment");
+    }
+    if (bookingStatus == BookingStatus.CANCELLATION_PENDING
+        || bookingStatus == BookingStatus.REFUND_PENDING
+        || bookingStatus == BookingStatus.REFUNDED) {
+      return;
+    }
+    this.bookingStatus = BookingStatus.CANCELLATION_PENDING;
+    this.updatedAt = now;
+  }
+
+  /**
+   * AUD-16: Compensates an ordinary paid cancellation rejected by Ticketing (e.g., deadline passed
+   * or ticket already redeemed), returning CANCELLATION_PENDING cleanly back to CONFIRMED.
+   */
+  public boolean revertRejectedPaidCancellation(Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (bookingStatus != BookingStatus.CANCELLATION_PENDING) {
+      return false;
+    }
+    this.bookingStatus = BookingStatus.CONFIRMED;
+    this.updatedAt = now;
+    return true;
+  }
+
+  public void updatePerformanceDeadlines(
+      Instant newLastSellableAt,
+      Instant newCheckInClosesAt,
+      Boolean newCancellationEnabled,
+      Instant newCancellationDeadline,
+      Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (newLastSellableAt != null) {
+      this.lastSellableAt = newLastSellableAt;
+    }
+    if (newCheckInClosesAt != null) {
+      this.checkInClosesAt = newCheckInClosesAt;
+    }
+    if (newCancellationEnabled != null) {
+      this.cancellationEnabled = newCancellationEnabled;
+      this.cancellationDeadline = newCancellationEnabled ? newCancellationDeadline : null;
+    } else if (newCancellationDeadline != null) {
+      this.cancellationDeadline = newCancellationDeadline;
+    }
+    this.updatedAt = now;
+  }
+
+  /**
    * CV-21 / CV-22: Exceptional refund at check-in close K is ONLY permitted when no usable
    * accessible ticket entitlement existed before K. If tickets were ALREADY verified AVAILABLE
    * before K, an unused no-show is strictly non-refundable!
@@ -515,6 +669,10 @@ public final class Booking {
 
   public Instant checkInClosesAt() {
     return checkInClosesAt;
+  }
+
+  public Instant lastSellableAt() {
+    return lastSellableAt;
   }
 
   public UUID paymentSessionId() {

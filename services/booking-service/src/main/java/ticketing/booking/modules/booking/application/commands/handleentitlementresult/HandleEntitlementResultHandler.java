@@ -113,17 +113,22 @@ public final class HandleEntitlementResultHandler {
                 saved.updatedAt());
           }
           if ("BLOCKED".equals(type)) {
+            CancellationIntent intent =
+                repository.findCancellationIntent(booking.id()).orElse(null);
             booking.markEntitlementBlocked(now);
             Booking saved = repository.save(booking);
             metrics.recordBookingTransition(saved.bookingStatus().name());
+            boolean eligibleForResale = computeEligibleForResale(saved, intent, now);
             messaging.appendTimeline(
                 idGenerator.nextId(),
                 saved.id(),
                 "ENTITLEMENT_BLOCKED_REFUND_TRIGGERED",
-                "Ticketing irreversibly BLOCKED entitlement; triggering full refund and inventory restore/retire",
+                "Ticketing irreversibly BLOCKED entitlement; triggering full refund and inventory restore/retire (eligibleForResale="
+                    + eligibleForResale
+                    + ")",
                 now);
             writeRefundAndInventoryOutbox(
-                messaging, idGenerator, saved, opId, "ENTITLEMENT_BLOCKED", now);
+                messaging, idGenerator, saved, opId, "ENTITLEMENT_BLOCKED", eligibleForResale, now);
             messaging.enqueueOutbox(
                 idGenerator.nextId(),
                 "Booking",
@@ -138,6 +143,55 @@ public final class HandleEntitlementResultHandler {
                 BookingEventPayloadFactory.buildCanonicalBookingEvent(
                     saved, now, false, null, null, null, "ENTITLEMENT_BLOCKED"),
                 now);
+            return new HandleEntitlementResultResult(
+                saved.id(),
+                saved.bookingStatus().name(),
+                saved.paymentStatus().name(),
+                saved.fulfillmentStatus().name(),
+                false,
+                saved.updatedAt());
+          }
+          if ("CANCELLATION_REJECTED".equals(type) || "REJECTED".equals(type)) {
+            String rejectReason =
+                command.reason() != null && !command.reason().isBlank()
+                    ? command.reason().trim()
+                    : "CANCELLATION_REJECTED_BY_TICKETING";
+            CancellationIntent intent =
+                repository.findCancellationIntent(booking.id()).orElse(null);
+            boolean reverted = false;
+            if (intent == null
+                || intent.intentType() == CancellationIntentType.PAID_CUSTOMER_CANCELLATION) {
+              reverted = booking.revertRejectedPaidCancellation(now);
+              if (reverted && intent != null) {
+                repository.deleteCancellationIntent(booking.id());
+              }
+            }
+            Booking saved = reverted ? repository.save(booking) : booking;
+            if (reverted) {
+              metrics.recordBookingTransition("PAID_CANCELLATION_REJECTED");
+              messaging.appendTimeline(
+                  idGenerator.nextId(),
+                  saved.id(),
+                  "PAID_CANCELLATION_REJECTED",
+                  "Ticketing rejected ordinary paid cancellation ("
+                      + rejectReason
+                      + "); booking restored to CONFIRMED",
+                  now);
+              messaging.enqueueOutbox(
+                  idGenerator.nextId(),
+                  "Booking",
+                  saved.id(),
+                  saved.version(),
+                  "BookingCancellationRejected",
+                  "KAFKA",
+                  "ticketing.booking.events.v1",
+                  saved.id().toString(),
+                  idGenerator.nextId(),
+                  opId,
+                  BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                      saved, now, false, null, null, null, rejectReason),
+                  now);
+            }
             return new HandleEntitlementResultResult(
                 saved.id(),
                 saved.bookingStatus().name(),
@@ -168,7 +222,7 @@ public final class HandleEntitlementResultHandler {
                 "No usable accessible ticket entitlement existed before check-in close K; triggering full refund (CV-21)",
                 now);
             writeRefundAndInventoryOutbox(
-                messaging, idGenerator, saved, opId, "UNAVAILABLE_BEFORE_K", now);
+                messaging, idGenerator, saved, opId, "UNAVAILABLE_BEFORE_K", false, now);
             messaging.enqueueOutbox(
                 idGenerator.nextId(),
                 "Booking",
@@ -197,12 +251,28 @@ public final class HandleEntitlementResultHandler {
         });
   }
 
+  private static boolean computeEligibleForResale(
+      Booking saved, CancellationIntent intent, Instant now) {
+    if (intent == null) {
+      return false;
+    }
+    if (intent.intentType() == CancellationIntentType.ORGANIZER_CANCELLATION
+        || intent.intentType() == CancellationIntentType.EXCEPTIONAL_UNAVAILABLE_REFUND) {
+      return false;
+    }
+    if (saved.lastSellableAt() != null) {
+      return now.isBefore(saved.lastSellableAt());
+    }
+    return now.isBefore(saved.checkInClosesAt());
+  }
+
   private static void writeRefundAndInventoryOutbox(
       BookingMessagingPort messaging,
       BookingIdGenerator idGenerator,
       Booking saved,
       UUID correlationId,
       String reason,
+      boolean eligibleForResale,
       Instant now) {
     String payload =
         "{\"bookingId\":\""
@@ -217,7 +287,9 @@ public final class HandleEntitlementResultHandler {
             + saved.totalAmountMinor()
             + ",\"currency\":\""
             + BookingEventPayloadFactory.escapeJson(saved.currency())
-            + "\",\"reason\":\""
+            + "\",\"eligibleForResale\":"
+            + eligibleForResale
+            + ",\"reason\":\""
             + BookingEventPayloadFactory.escapeJson(reason)
             + "\"}";
     messaging.enqueueOutbox(

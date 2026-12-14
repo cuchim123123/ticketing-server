@@ -16,7 +16,7 @@ public final class ProblemDetailsExceptionHandler {
     HttpStatus status =
         switch (ex.code()) {
           case "ROOM_NOT_FOUND", "QUEUE_ENTRY_NOT_FOUND", "GRANT_NOT_FOUND" -> HttpStatus.NOT_FOUND;
-          case "FORBIDDEN_GRANT" -> HttpStatus.FORBIDDEN;
+          case "FORBIDDEN_GRANT", "RESTRICTED_CAMPAIGN_FORBIDDEN" -> HttpStatus.FORBIDDEN;
           default -> HttpStatus.CONFLICT;
         };
     ProblemDetail pd = ProblemDetail.forStatusAndDetail(status, ex.getMessage());

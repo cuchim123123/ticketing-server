@@ -33,6 +33,11 @@ public class JpaIdentityOutboxAdapter implements IdentityOutboxPort {
     enqueueUserEvent(user, "UserAccessChanged", occurredAt);
   }
 
+  @Override
+  public void recordUserSuspended(User user, Instant occurredAt) {
+    enqueueUserEvent(user, "UserSuspended", occurredAt);
+  }
+
   private void enqueueUserEvent(User user, String eventType, Instant occurredAt) {
     String rolesJson =
         user.roles().stream()

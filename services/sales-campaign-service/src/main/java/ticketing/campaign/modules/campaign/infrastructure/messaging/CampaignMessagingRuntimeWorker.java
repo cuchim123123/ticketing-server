@@ -42,6 +42,8 @@ import ticketing.campaign.modules.campaign.application.commands.closecampaign.Cl
 import ticketing.campaign.modules.campaign.application.commands.closecampaign.CloseCampaignHandler;
 import ticketing.campaign.modules.campaign.application.commands.completecampaignactivation.CompleteCampaignActivationCommand;
 import ticketing.campaign.modules.campaign.application.commands.completecampaignactivation.CompleteCampaignActivationHandler;
+import ticketing.campaign.modules.campaign.application.commands.deactivateperformanceoffers.DeactivatePerformanceOffersCommand;
+import ticketing.campaign.modules.campaign.application.commands.deactivateperformanceoffers.DeactivatePerformanceOffersHandler;
 import ticketing.campaign.modules.campaign.domain.exceptions.CampaignDomainException;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.CampaignInboxDeadLetterJpaEntity;
 import ticketing.campaign.modules.campaign.infrastructure.persistence.postgres.CampaignKafkaOutboxCursorJpaEntity;
@@ -107,6 +109,7 @@ public final class CampaignMessagingRuntimeWorker {
   private final TransactionRunner transactions;
   private final CompleteCampaignActivationHandler completeActivationHandler;
   private final CloseCampaignHandler closeCampaignHandler;
+  private final Optional<DeactivatePerformanceOffersHandler> deactivatePerformanceOffersHandler;
   private final SqsClient sqsClient;
   private final KafkaTemplate<String, String> kafkaTemplate;
   private final ObjectMapper objectMapper;
@@ -167,6 +170,60 @@ public final class CampaignMessagingRuntimeWorker {
       String repliesQueueName,
       String catalogRepliesQueueName,
       String eventsTopic) {
+    this(
+        enabled,
+        kafkaRelayEnabled,
+        outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        inboxRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
+        leaseRepository,
+        campaignRepository,
+        offerRepository,
+        transactions,
+        completeActivationHandler,
+        closeCampaignHandler,
+        null,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        commandsQueueName,
+        repliesQueueName,
+        catalogRepliesQueueName,
+        eventsTopic);
+  }
+
+  public CampaignMessagingRuntimeWorker(
+      boolean enabled,
+      boolean kafkaRelayEnabled,
+      SpringDataCampaignOutboxRepository outboxRepository,
+      SpringDataCampaignOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCampaignKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCampaignKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataCampaignInboxRepository inboxRepository,
+      SpringDataCampaignInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataCampaignInboxRetryStateRepository retryStateRepository,
+      SpringDataCampaignInboxDeadLetterRepository deadLetterRepository,
+      SpringDataCampaignSchedulerLeaseRepository leaseRepository,
+      SpringDataSalesCampaignRepository campaignRepository,
+      SpringDataCampaignOfferRepository offerRepository,
+      TransactionRunner transactions,
+      CompleteCampaignActivationHandler completeActivationHandler,
+      CloseCampaignHandler closeCampaignHandler,
+      DeactivatePerformanceOffersHandler deactivatePerformanceOffersHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock,
+      String commandsQueueName,
+      String repliesQueueName,
+      String catalogRepliesQueueName,
+      String eventsTopic) {
     this.enabled = enabled;
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
@@ -192,6 +249,8 @@ public final class CampaignMessagingRuntimeWorker {
         Objects.requireNonNull(completeActivationHandler, "completeActivationHandler required");
     this.closeCampaignHandler =
         Objects.requireNonNull(closeCampaignHandler, "closeCampaignHandler required");
+    this.deactivatePerformanceOffersHandler =
+        Optional.ofNullable(deactivatePerformanceOffersHandler);
     this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient required");
     this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "kafkaTemplate required");
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
@@ -616,10 +675,6 @@ public final class CampaignMessagingRuntimeWorker {
           || "PerformanceCancellationBarrier".equals(type)) {
         UUID perfId = UUID.fromString(payload.path("performanceId").asText());
         String reason = payload.path("reason").asText("PERFORMANCE_CANCELLED");
-        if (Boolean.TRUE.equals(
-            transactions.execute(() -> inboxRepository.existsById(finalMsgId)))) {
-          return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
-        }
         Set<UUID> campaignIds =
             transactions.execute(
                 () -> {
@@ -629,13 +684,33 @@ public final class CampaignMessagingRuntimeWorker {
                   }
                   return ids;
                 });
-        for (UUID campId : campaignIds) {
-          SalesCampaignJpaEntity entity =
-              transactions.execute(() -> campaignRepository.findById(campId).orElse(null));
-          if (entity != null
-              && ("ACTIVATING".equals(entity.getStatus()) || "ACTIVE".equals(entity.getStatus()))) {
-            closeCampaignHandler.handle(new CloseCampaignCommand(campId, reason, opId));
+        if (deactivatePerformanceOffersHandler.isPresent()) {
+          // AUD-22: Atomic inbox + selective per-performance offer deactivation!
+          deactivatePerformanceOffersHandler
+              .get()
+              .handle(
+                  new DeactivatePerformanceOffersCommand(
+                      perfId, campaignIds, reason, finalMsgId, opId));
+        } else {
+          if (Boolean.TRUE.equals(
+              transactions.execute(() -> inboxRepository.existsById(finalMsgId)))) {
+            return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
           }
+          for (UUID campId : campaignIds) {
+            SalesCampaignJpaEntity entity =
+                transactions.execute(() -> campaignRepository.findById(campId).orElse(null));
+            if (entity != null
+                && ("ACTIVATING".equals(entity.getStatus())
+                    || "ACTIVE".equals(entity.getStatus()))) {
+              closeCampaignHandler.handle(new CloseCampaignCommand(campId, reason, opId));
+            }
+          }
+          transactions.execute(
+              () -> {
+                inboxRepository.insertIgnore(
+                    finalMsgId, "event-catalog-service", opId, finalType, clock.instant());
+                return null;
+              });
         }
         Map<String, Object> ack = new LinkedHashMap<>();
         ack.put("replyType", "CancellationBarrierAck");
@@ -650,12 +725,6 @@ public final class CampaignMessagingRuntimeWorker {
                 .messageDeduplicationId("cancel-ack-camp-" + perfId + "-" + opId)
                 .messageBody(objectMapper.writeValueAsString(ack))
                 .build());
-        transactions.execute(
-            () -> {
-              inboxRepository.insertIgnore(
-                  finalMsgId, "event-catalog-service", opId, finalType, clock.instant());
-              return null;
-            });
         return new InboundOutcome(InboundDisposition.SUCCEEDED, finalMsgId, finalType, null);
       }
       LOGGER.error(

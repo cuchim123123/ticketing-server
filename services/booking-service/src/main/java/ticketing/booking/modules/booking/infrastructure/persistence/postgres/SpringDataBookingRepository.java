@@ -8,6 +8,7 @@ import java.util.UUID;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -49,4 +50,22 @@ public interface SpringDataBookingRepository extends JpaRepository<BookingJpaEnt
       @Param("now") Instant now, Pageable pageable);
 
   List<BookingJpaEntity> findByCustomerIdOrderByCreatedAtDesc(UUID customerId);
+
+  @Modifying
+  @Query(
+      "UPDATE BookingJpaEntity b SET"
+          + " b.lastSellableAt = COALESCE(:lastSellableAt, b.lastSellableAt),"
+          + " b.checkInClosesAt = COALESCE(:checkInClosesAt, b.checkInClosesAt),"
+          + " b.cancellationEnabled = COALESCE(:cancellationEnabled, b.cancellationEnabled),"
+          + " b.cancellationDeadline = :cancellationDeadline,"
+          + " b.updatedAt = :now"
+          + " WHERE b.performanceId = :performanceId"
+          + " AND b.bookingStatus IN ('PREPARING', 'CHECKOUT_OPEN', 'CONFIRMED', 'CANCELLATION_PENDING')")
+  int updateActivePerformanceDeadlines(
+      @Param("performanceId") UUID performanceId,
+      @Param("lastSellableAt") Instant lastSellableAt,
+      @Param("checkInClosesAt") Instant checkInClosesAt,
+      @Param("cancellationEnabled") Boolean cancellationEnabled,
+      @Param("cancellationDeadline") Instant cancellationDeadline,
+      @Param("now") Instant now);
 }

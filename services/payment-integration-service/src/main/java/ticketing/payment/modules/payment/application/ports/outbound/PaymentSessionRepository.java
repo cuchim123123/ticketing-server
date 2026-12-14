@@ -42,7 +42,15 @@ public interface PaymentSessionRepository {
 
   Optional<RefundOperation> findRefundById(UUID refundId);
 
+  default Optional<RefundOperation> findRefundByIdForUpdate(UUID refundId) {
+    return findRefundById(refundId);
+  }
+
   Optional<RefundOperation> findRefundByIdempotencyKey(String idempotencyKey);
+
+  default Optional<RefundOperation> findRefundByIdempotencyKeyForUpdate(String idempotencyKey) {
+    return findRefundByIdempotencyKey(idempotencyKey);
+  }
 
   List<RefundOperation> findRefundsBySessionId(UUID paymentSessionId);
 

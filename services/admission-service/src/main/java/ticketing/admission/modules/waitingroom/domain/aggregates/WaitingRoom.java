@@ -2,6 +2,7 @@ package ticketing.admission.modules.waitingroom.domain.aggregates;
 
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import ticketing.admission.modules.waitingroom.domain.exceptions.AdmissionDomainException;
 import ticketing.admission.modules.waitingroom.domain.valueobjects.QueueOrderPolicy;
@@ -21,6 +22,8 @@ public final class WaitingRoom {
   private long servedPosition;
   private long nextRank;
   private long effectiveRevision;
+  private final String visibility;
+  private final Set<String> eligibleGroupIds;
   private final long version;
   private final Instant createdAt;
   private Instant updatedAt;
@@ -42,6 +45,46 @@ public final class WaitingRoom {
       long version,
       Instant createdAt,
       Instant updatedAt) {
+    this(
+        campaignId,
+        queueOrderPolicy,
+        prequeueOpensAt,
+        salesStartsAt,
+        salesEndsAt,
+        permitTtlSeconds,
+        status,
+        cohortFrozen,
+        freezeSeedHex,
+        frozenAt,
+        servedPosition,
+        nextRank,
+        effectiveRevision,
+        "PUBLIC",
+        Set.of(),
+        version,
+        createdAt,
+        updatedAt);
+  }
+
+  public WaitingRoom(
+      UUID campaignId,
+      QueueOrderPolicy queueOrderPolicy,
+      Instant prequeueOpensAt,
+      Instant salesStartsAt,
+      Instant salesEndsAt,
+      int permitTtlSeconds,
+      RoomStatus status,
+      boolean cohortFrozen,
+      String freezeSeedHex,
+      Instant frozenAt,
+      long servedPosition,
+      long nextRank,
+      long effectiveRevision,
+      String visibility,
+      Set<String> eligibleGroupIds,
+      long version,
+      Instant createdAt,
+      Instant updatedAt) {
     this.campaignId = Objects.requireNonNull(campaignId, "campaignId required");
     this.queueOrderPolicy = Objects.requireNonNull(queueOrderPolicy, "queueOrderPolicy required");
     this.prequeueOpensAt = prequeueOpensAt;
@@ -55,6 +98,11 @@ public final class WaitingRoom {
     this.servedPosition = servedPosition;
     this.nextRank = Math.max(0L, nextRank);
     this.effectiveRevision = effectiveRevision;
+    this.visibility =
+        (visibility == null || visibility.isBlank())
+            ? "PUBLIC"
+            : visibility.trim().toUpperCase(java.util.Locale.ROOT);
+    this.eligibleGroupIds = eligibleGroupIds == null ? Set.of() : Set.copyOf(eligibleGroupIds);
     this.version = version;
     this.createdAt = Objects.requireNonNull(createdAt, "createdAt required");
     this.updatedAt = Objects.requireNonNull(updatedAt, "updatedAt required");
@@ -67,6 +115,28 @@ public final class WaitingRoom {
       Instant salesStartsAt,
       Instant salesEndsAt,
       int permitTtlSeconds,
+      Instant now) {
+    return createOpen(
+        campaignId,
+        policy,
+        prequeueOpensAt,
+        salesStartsAt,
+        salesEndsAt,
+        permitTtlSeconds,
+        "PUBLIC",
+        Set.of(),
+        now);
+  }
+
+  public static WaitingRoom createOpen(
+      UUID campaignId,
+      QueueOrderPolicy policy,
+      Instant prequeueOpensAt,
+      Instant salesStartsAt,
+      Instant salesEndsAt,
+      int permitTtlSeconds,
+      String visibility,
+      Set<String> eligibleGroupIds,
       Instant now) {
     if (!salesStartsAt.isBefore(salesEndsAt)) {
       throw new AdmissionDomainException(
@@ -86,9 +156,34 @@ public final class WaitingRoom {
         0L,
         0L,
         1L,
+        visibility,
+        eligibleGroupIds,
         0L,
         now,
         now);
+  }
+
+  public String visibility() {
+    return visibility;
+  }
+
+  public Set<String> eligibleGroupIds() {
+    return eligibleGroupIds;
+  }
+
+  public boolean isCustomerEligible(Set<String> callerGroupIds) {
+    if (!"RESTRICTED".equalsIgnoreCase(visibility)) {
+      return true;
+    }
+    if (eligibleGroupIds.isEmpty() || callerGroupIds == null || callerGroupIds.isEmpty()) {
+      return false;
+    }
+    for (String g : callerGroupIds) {
+      if (eligibleGroupIds.contains(g)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

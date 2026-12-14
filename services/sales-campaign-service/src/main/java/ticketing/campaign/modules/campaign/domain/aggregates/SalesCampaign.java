@@ -249,6 +249,35 @@ public final class SalesCampaign {
     this.updatedAt = now;
   }
 
+  /**
+   * AUD-22: Deactivates ONLY offers targeting a cancelled performance, transitioning the campaign
+   * to CLOSED strictly when zero ACTIVE offers remain for any other performance.
+   */
+  public List<UUID> deactivateOffersForPerformance(UUID performanceId, Instant now) {
+    Objects.requireNonNull(performanceId, "performanceId required");
+    Objects.requireNonNull(now, "now required");
+    List<UUID> deactivated = new ArrayList<>();
+    for (CampaignOffer offer : offers) {
+      if (offer.performanceId().equals(performanceId) && offer.deactivate(now)) {
+        deactivated.add(offer.id().value());
+      }
+    }
+    if (!deactivated.isEmpty()) {
+      this.revision = this.revision + 1L;
+      this.updatedAt = now;
+    }
+    boolean anyActiveRemaining = offers.stream().anyMatch(o -> o.status() == OfferStatus.ACTIVE);
+    if (!anyActiveRemaining
+        && (status == CampaignStatus.ACTIVATING || status == CampaignStatus.ACTIVE)) {
+      this.status = CampaignStatus.CLOSED;
+      if (deactivated.isEmpty()) {
+        this.revision = this.revision + 1L;
+        this.updatedAt = now;
+      }
+    }
+    return List.copyOf(deactivated);
+  }
+
   public CampaignOffer adjustOfferAllocation(
       OfferId offerId,
       Integer newRequestedAllocationQuantity,

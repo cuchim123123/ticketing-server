@@ -56,6 +56,7 @@ import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.Red
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptExecutor;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.redis.RedisLuaScriptRegistry;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.sqs.AwsSqsFifoHandoffQueueAdapter;
+import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.InventoryIdentityRevocationWorker;
 import ticketing.inventoryreservation.modules.inventory.infrastructure.workers.InventoryRuntimeWorkers;
 
 /**
@@ -229,6 +230,20 @@ public class InventoryInfrastructureConfiguration {
         journalStore,
         ownership,
         peerGateway);
+  }
+
+  @Bean
+  InventoryIdentityRevocationWorker inventoryIdentityRevocationWorker(
+      InventoryInfrastructureProperties props,
+      String processIncarnationToken,
+      IdentityRevocationTracker revocationTracker,
+      Clock clock) {
+    return new InventoryIdentityRevocationWorker(
+        props.workersEnabled(),
+        props.kafkaBootstrapServers(),
+        props.effectiveInstanceId(processIncarnationToken),
+        revocationTracker::applyEventJson,
+        clock);
   }
 
   @Bean

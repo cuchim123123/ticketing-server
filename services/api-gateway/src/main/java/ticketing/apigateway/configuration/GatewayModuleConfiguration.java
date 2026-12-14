@@ -8,16 +8,20 @@ import java.util.Locale;
 import java.util.Map;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import ticketing.apigateway.modules.routing.application.commands.proxyrequest.ProxyRequestHandler;
+import ticketing.apigateway.modules.routing.application.ports.outbound.IdentityRevocationPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.RateLimiterPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.TokenVerifierPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.UpstreamProxyPort;
 import ticketing.apigateway.modules.routing.domain.policies.RoutePolicy;
 import ticketing.apigateway.modules.routing.domain.valueobjects.RouteTarget;
 import ticketing.apigateway.modules.routing.infrastructure.http.HttpClientUpstreamProxyAdapter;
+import ticketing.apigateway.modules.routing.infrastructure.messaging.GatewayIdentityRevocationWorker;
 import ticketing.apigateway.modules.routing.infrastructure.ratelimit.ConcurrentEdgeRateLimiter;
+import ticketing.apigateway.modules.routing.infrastructure.security.IdentityRevocationTracker;
 import ticketing.apigateway.modules.routing.infrastructure.security.RsaJwksTokenVerifier;
 
 @Configuration
@@ -62,11 +66,30 @@ public class GatewayModuleConfiguration {
   }
 
   @Bean
+  IdentityRevocationTracker identityRevocationTracker(ObjectMapper objectMapper) {
+    return new IdentityRevocationTracker(objectMapper);
+  }
+
+  @Bean
+  @Profile("!test")
+  GatewayIdentityRevocationWorker gatewayIdentityRevocationWorker(
+      GatewayProperties props, IdentityRevocationTracker tracker, Clock clock) {
+    return new GatewayIdentityRevocationWorker(
+        props.effectiveKafkaRevocationEnabled(),
+        props.kafkaBootstrapServers(),
+        props.effectiveIdentityEventsTopic(),
+        props.instanceId(),
+        tracker,
+        clock);
+  }
+
+  @Bean
   ProxyRequestHandler proxyRequestHandler(
       RoutePolicy routePolicy,
       RateLimiterPort rateLimiter,
       TokenVerifierPort tokenVerifier,
       UpstreamProxyPort upstreamProxy,
+      IdentityRevocationPort revocationPort,
       GatewayProperties props,
       Clock clock) {
     return new ProxyRequestHandler(
@@ -74,6 +97,7 @@ public class GatewayModuleConfiguration {
         rateLimiter,
         tokenVerifier,
         upstreamProxy,
+        revocationPort,
         props.maxBodyBytes(),
         props.maxWebhookBodyBytes(),
         clock);
@@ -84,6 +108,8 @@ public class GatewayModuleConfiguration {
       ProxyRequestHandler handler,
       RoutePolicy routePolicy,
       TokenVerifierPort tokenVerifier,
+      RateLimiterPort rateLimiter,
+      IdentityRevocationPort revocationPort,
       GatewayProperties props,
       Clock clock) {
     String projectionUrl = props.upstreams().getOrDefault("projection", "");
@@ -91,8 +117,11 @@ public class GatewayModuleConfiguration {
         handler,
         routePolicy,
         tokenVerifier,
+        rateLimiter,
+        revocationPort,
         projectionUrl,
         props.allowedOrigins(),
+        props.effectiveTrustedProxies(),
         props.maxBodyBytes(),
         props.maxWebhookBodyBytes(),
         clock);

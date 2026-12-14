@@ -38,24 +38,32 @@ public class InventoryCoreConfiguration {
   }
 
   @Bean
-  AuthorizationLeaseVerifierPort authorizationLeaseVerifierPort(RsaJwtVerifier jwtVerifier) {
+  IdentityRevocationTracker identityRevocationTracker(ObjectMapper objectMapper) {
+    return new IdentityRevocationTracker(objectMapper);
+  }
+
+  @Bean
+  AuthorizationLeaseVerifierPort authorizationLeaseVerifierPort(
+      RsaJwtVerifier jwtVerifier, IdentityRevocationTracker revocationTracker) {
     return (leaseToken, now) ->
         jwtVerifier
             .verifyWithAudience(leaseToken, "ticketing-inventory", now)
+            .filter(p -> !revocationTracker.isUserRevoked(p.userId(), p.eligibilityVersion(), now))
             .map(
                 p ->
                     new AuthenticatedCaller(
                         p.userId(),
                         p.roles(),
                         p.expiresAt(),
-                        p.groups(),
+                        revocationTracker.filterActiveGroups(p.userId(), p.groups(), now),
                         p.campaignId(),
                         p.scope()));
   }
 
   @Bean
-  BearerAuthFilter bearerAuthFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
-    return new BearerAuthFilter(jwtVerifier, clock);
+  BearerAuthFilter bearerAuthFilter(
+      RsaJwtVerifier jwtVerifier, IdentityRevocationTracker revocationTracker, Clock clock) {
+    return new BearerAuthFilter(jwtVerifier, revocationTracker, clock);
   }
 
   @Bean

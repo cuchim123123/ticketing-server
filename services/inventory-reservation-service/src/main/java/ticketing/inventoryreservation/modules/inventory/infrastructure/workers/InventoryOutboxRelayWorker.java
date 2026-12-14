@@ -346,6 +346,20 @@ final class InventoryOutboxRelayWorker {
     }
     flat.put("totalAmountMinorUnits", totalAmountMinorUnits);
     flat.put("currency", currency);
+    if (node.hasNonNull("performanceId")) {
+      try {
+        UUID perfId = UUID.fromString(node.get("performanceId").asText());
+        journalStore
+            .findPerformanceCutoffs(perfId)
+            .ifPresent(
+                cutoffs -> {
+                  flat.putIfAbsent("lastSellableAt", cutoffs.lastSellableAt().toString());
+                  flat.putIfAbsent("checkInClosesAt", cutoffs.checkInClosesAt().toString());
+                });
+      } catch (IllegalArgumentException ignored) {
+        LOGGER.debug("Non-UUID performanceId in materialize snapshot");
+      }
+    }
     return objectMapper.writeValueAsString(flat);
   }
 }

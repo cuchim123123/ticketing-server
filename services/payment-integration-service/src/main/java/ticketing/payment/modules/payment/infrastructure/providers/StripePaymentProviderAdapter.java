@@ -451,7 +451,7 @@ public final class StripePaymentProviderAdapter implements PaymentProviderPort {
       envelope.put("timeoutMs", (int) TIMEOUT.toMillis());
       HttpRequest.Builder reqBuilder =
           HttpRequest.newBuilder(URI.create(egressGatewayUrl + "/api/v1/internal/egress/forward"))
-              .timeout(TIMEOUT)
+              .timeout(TIMEOUT.plusSeconds(3))
               .header("Content-Type", "application/json");
       if (!egressAuthToken.isBlank()) {
         reqBuilder.header("X-Internal-Egress-Token", egressAuthToken);

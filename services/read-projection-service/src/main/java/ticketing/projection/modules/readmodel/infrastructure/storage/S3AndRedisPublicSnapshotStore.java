@@ -5,13 +5,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.ScriptOutputType;
+import io.lettuce.core.SetArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
@@ -29,15 +30,16 @@ import ticketing.projection.modules.readmodel.application.ports.outbound.PublicS
 import ticketing.projection.modules.readmodel.domain.valueobjects.PublicSnapshotDocument;
 
 /**
- * Production S3 + isolated Projection Redis generation-fenced public snapshot store (O-11).
+ * Production S3 + isolated Projection Redis generation-fenced public snapshot store (O-11, AUD-25).
  *
  * <p>Guarantees:
  *
  * <ul>
- *   <li>Stale lower-generation publishers NEVER overwrite a higher visible generation.
- *   <li>{@code PUBLIC -> RESTRICTED} purges delete the live public S3 object, evict Redis cache,
- *       and write a durable privacy tombstone marker blocking delayed public resurrection.
- *   <li>Higher-generation re-publication clears superseded tombstones cleanly.
+ *   <li>Bounded 256-stripe lock array (zero unbounded per-key lock memory growth).
+ *   <li>Fail-closed S3 reads/writes: transient S3 failures propagate for durable outbox retry
+ *       instead of masquerading as missing keys or tombstones.
+ *   <li>Atomic Redis Lua generation-CAS cache writes preventing stale public snapshots from
+ *       overwriting newer generations or same-generation privacy tombstones.
  * </ul>
  */
 public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStorePort, AutoCloseable {
@@ -45,6 +47,24 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   private static final String NEGATIVE_MISS_SENTINEL = "__ABSENT__";
   private static final long POSITIVE_CACHE_TTL_SECONDS = 30L;
   private static final long NEGATIVE_CACHE_TTL_SECONDS = 5L;
+  private static final int LOCK_STRIPE_COUNT = 256;
+
+  private static final String LUA_GENERATION_CAS_SET =
+      "local meta = redis.call('GET', KEYS[2]) "
+          + "local newGen = tonumber(ARGV[3]) "
+          + "local newPurged = tonumber(ARGV[4]) "
+          + "if meta then "
+          + "  local sep = string.find(meta, ':', 1, true) "
+          + "  if sep then "
+          + "    local oldGen = tonumber(string.sub(meta, 1, sep - 1)) or -1 "
+          + "    local oldPurged = tonumber(string.sub(meta, sep + 1)) or 0 "
+          + "    if newGen < oldGen then return 0 end "
+          + "    if newGen == oldGen and oldPurged == 1 and newPurged == 0 then return 0 end "
+          + "  end "
+          + "end "
+          + "redis.call('SETEX', KEYS[1], tonumber(ARGV[1]), ARGV[2]) "
+          + "redis.call('SETEX', KEYS[2], tonumber(ARGV[1]), ARGV[3] .. ':' .. ARGV[4]) "
+          + "return 1";
 
   private final S3Client s3Client;
   private final String bucketName;
@@ -53,7 +73,7 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
   private final AtomicReference<StatefulRedisConnection<String, String>> connection =
       new AtomicReference<>();
   private final ReentrantLock connectLock = new ReentrantLock();
-  private final ConcurrentHashMap<String, ReentrantLock> missFillLocks = new ConcurrentHashMap<>();
+  private final ReentrantLock[] lockStripes = createStripes();
 
   public S3AndRedisPublicSnapshotStore(
       S3Client s3Client,
@@ -78,11 +98,22 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
     this.redisClient = RedisClient.create(uri.build());
   }
 
+  private static ReentrantLock[] createStripes() {
+    ReentrantLock[] stripes = new ReentrantLock[LOCK_STRIPE_COUNT];
+    for (int i = 0; i < LOCK_STRIPE_COUNT; i++) {
+      stripes[i] = new ReentrantLock();
+    }
+    return stripes;
+  }
+
+  private ReentrantLock lockFor(String snapshotKey) {
+    return lockStripes[Math.floorMod(snapshotKey.hashCode(), LOCK_STRIPE_COUNT)];
+  }
+
   @Override
   public boolean publishWithGenerationFence(
       String snapshotKey, long generation, String payloadJson, Instant publishedAt) {
-    ReentrantLock keyLock =
-        missFillLocks.computeIfAbsent(snapshotKey, ignored -> new ReentrantLock());
+    ReentrantLock keyLock = lockFor(snapshotKey);
     keyLock.lock();
     try {
       Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
@@ -120,9 +151,12 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
         }
         writeCache(snapshotKey, doc);
         return true;
-      } catch (SdkException | JsonProcessingException ex) {
+      } catch (JsonProcessingException ex) {
+        throw new IllegalStateException(
+            "Failed serializing S3 public snapshot key=" + snapshotKey, ex);
+      } catch (SdkException ex) {
         LOGGER.warn("Failed publishing S3 snapshot key={}: {}", snapshotKey, ex.getMessage());
-        return false;
+        throw ex;
       }
     } finally {
       keyLock.unlock();
@@ -131,8 +165,7 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
 
   @Override
   public boolean purgeWithPrivacyTombstone(String snapshotKey, long generation, Instant purgedAt) {
-    ReentrantLock keyLock =
-        missFillLocks.computeIfAbsent(snapshotKey, ignored -> new ReentrantLock());
+    ReentrantLock keyLock = lockFor(snapshotKey);
     keyLock.lock();
     try {
       Optional<PublicSnapshotDocument> current = readAuthoritativeFromS3(snapshotKey);
@@ -155,9 +188,12 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
                 objectMapper.writeValueAsString(tombstone), StandardCharsets.UTF_8));
         writeCache(snapshotKey, tombstone);
         return true;
-      } catch (SdkException | JsonProcessingException ex) {
+      } catch (JsonProcessingException ex) {
+        throw new IllegalStateException(
+            "Failed serializing S3 privacy tombstone key=" + snapshotKey, ex);
+      } catch (SdkException ex) {
         LOGGER.warn("Failed purging S3 snapshot key={}: {}", snapshotKey, ex.getMessage());
-        return false;
+        throw ex;
       }
     } finally {
       keyLock.unlock();
@@ -171,8 +207,7 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
       return fastHit.get();
     }
     // Single-flight S3 fill prevents cache-penetration thundering herds on missing or expired keys.
-    ReentrantLock keyLock =
-        missFillLocks.computeIfAbsent(snapshotKey, ignored -> new ReentrantLock());
+    ReentrantLock keyLock = lockFor(snapshotKey);
     keyLock.lock();
     try {
       Optional<Optional<PublicSnapshotDocument>> secondHit = readCache(snapshotKey);
@@ -217,9 +252,11 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
           objectMapper.readValue(bytes.asUtf8String(), PublicSnapshotDocument.class));
     } catch (NoSuchKeyException ex) {
       return Optional.empty();
-    } catch (SdkException | JsonProcessingException ex) {
-      LOGGER.debug("S3 read miss key={}: {}", key, ex.getMessage());
-      return Optional.empty();
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Corrupt S3 public snapshot JSON at key=" + key, ex);
+    } catch (SdkException ex) {
+      LOGGER.warn("Authoritative S3 read failed for key={}: {}", key, ex.getMessage());
+      throw ex;
     }
   }
 
@@ -241,14 +278,20 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
 
   private void writeCache(String snapshotKey, PublicSnapshotDocument doc) {
     try {
+      String payload = objectMapper.writeValueAsString(doc);
+      String key = cacheKey(snapshotKey);
       conn()
           .sync()
-          .setex(
-              cacheKey(snapshotKey),
-              POSITIVE_CACHE_TTL_SECONDS,
-              objectMapper.writeValueAsString(doc));
+          .eval(
+              LUA_GENERATION_CAS_SET,
+              ScriptOutputType.INTEGER,
+              new String[] {key, key + ":meta"},
+              Long.toString(POSITIVE_CACHE_TTL_SECONDS),
+              payload,
+              Long.toString(doc.generation()),
+              doc.purged() ? "1" : "0");
     } catch (RedisException | JsonProcessingException ex) {
-      LOGGER.debug("Projection Redis cache write skipped: {}", ex.getMessage());
+      LOGGER.debug("Projection Redis cache CAS write skipped: {}", ex.getMessage());
     }
   }
 
@@ -256,7 +299,10 @@ public final class S3AndRedisPublicSnapshotStore implements PublicSnapshotStoreP
     try {
       conn()
           .sync()
-          .setex(cacheKey(snapshotKey), NEGATIVE_CACHE_TTL_SECONDS, NEGATIVE_MISS_SENTINEL);
+          .set(
+              cacheKey(snapshotKey),
+              NEGATIVE_MISS_SENTINEL,
+              SetArgs.Builder.nx().ex(NEGATIVE_CACHE_TTL_SECONDS));
     } catch (RedisException ex) {
       LOGGER.debug("Projection Redis negative cache write skipped: {}", ex.getMessage());
     }

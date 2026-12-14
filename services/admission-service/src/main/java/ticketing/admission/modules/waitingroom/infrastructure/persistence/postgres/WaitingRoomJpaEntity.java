@@ -51,6 +51,12 @@ public class WaitingRoomJpaEntity {
   @Column(name = "effective_revision", nullable = false)
   private long effectiveRevision;
 
+  @Column(name = "visibility", nullable = false, length = 24)
+  private String visibility = "PUBLIC";
+
+  @Column(name = "eligible_group_ids", nullable = false)
+  private String eligibleGroupIds = "";
+
   @Version
   @Column(name = "version", nullable = false)
   private long version;
@@ -77,6 +83,8 @@ public class WaitingRoomJpaEntity {
       long servedPosition,
       long nextRank,
       long effectiveRevision,
+      String visibility,
+      String eligibleGroupIds,
       long version,
       Instant createdAt,
       Instant updatedAt) {
@@ -93,9 +101,19 @@ public class WaitingRoomJpaEntity {
     this.servedPosition = servedPosition;
     this.nextRank = nextRank;
     this.effectiveRevision = effectiveRevision;
+    this.visibility = visibility == null || visibility.isBlank() ? "PUBLIC" : visibility;
+    this.eligibleGroupIds = eligibleGroupIds == null ? "" : eligibleGroupIds;
     this.version = version;
     this.createdAt = createdAt;
     this.updatedAt = updatedAt;
+  }
+
+  public String getVisibility() {
+    return visibility == null ? "PUBLIC" : visibility;
+  }
+
+  public String getEligibleGroupIds() {
+    return eligibleGroupIds == null ? "" : eligibleGroupIds;
   }
 
   public UUID getCampaignId() {

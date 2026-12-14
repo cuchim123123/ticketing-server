@@ -3,6 +3,7 @@ package ticketing.ticketing.modules.ticket.application.commands.registerperforma
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import ticketing.ticketing.modules.ticket.application.ports.outbound.TicketingRepository;
 import ticketing.ticketing.modules.ticket.domain.aggregates.PerformanceGate;
 import ticketing.ticketing.modules.ticket.domain.valueobjects.GateStatus;
@@ -45,9 +46,19 @@ public final class RegisterPerformanceGateHandler {
               }
             }
           }
+          Optional<PerformanceGate> existingGate =
+              repository.findGateForUpdate(command.performanceId());
+          if (existingGate.isPresent() && existingGate.get().gateStatus() == GateStatus.CLOSED) {
+            PerformanceGate closed = existingGate.get();
+            return new RegisterPerformanceGateResult(
+                closed.performanceId(),
+                closed.gateStatus().name(),
+                closed.checkInOpensAt(),
+                closed.checkInClosesAt(),
+                closed.updatedAt());
+          }
           PerformanceGate gate =
-              repository
-                  .findGateForUpdate(command.performanceId())
+              existingGate
                   .map(
                       existing -> {
                         existing.updatePolicy(

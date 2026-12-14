@@ -50,6 +50,11 @@ ticketing:
     max-webhook-body-bytes: 524288
     rate-limit-per-minute: ${GATEWAY_RATE_LIMIT_PER_MIN:600}
     upstream-timeout-ms: 10000
+    kafka-bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:19092}
+    identity-events-topic: ${IDENTITY_EVENTS_TOPIC:ticketing.identity.events.v1}
+    kafka-revocation-enabled: ${GATEWAY_KAFKA_REVOCATION_ENABLED:true}
+    instance-id: ${GATEWAY_INSTANCE_ID:}
+    trusted-proxies: ${GATEWAY_TRUSTED_PROXIES:}
     upstreams:
       identity: ${IDENTITY_SERVICE_URL:http://127.0.0.1:8082}
       catalog: ${CATALOG_SERVICE_URL:http://127.0.0.1:8083}

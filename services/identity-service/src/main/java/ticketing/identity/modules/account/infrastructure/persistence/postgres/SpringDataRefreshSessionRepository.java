@@ -36,4 +36,12 @@ public interface SpringDataRefreshSessionRepository
               + " WHERE session_family_id = :familyId AND revoked_at IS NULL",
       nativeQuery = true)
   int revokeFamily(@Param("familyId") UUID familyId, @Param("now") Instant now);
+
+  @Modifying
+  @Query(
+      value =
+          "UPDATE refresh_sessions SET revoked_at = :now"
+              + " WHERE user_id = :userId AND revoked_at IS NULL",
+      nativeQuery = true)
+  int revokeAllForUser(@Param("userId") UUID userId, @Param("now") Instant now);
 }

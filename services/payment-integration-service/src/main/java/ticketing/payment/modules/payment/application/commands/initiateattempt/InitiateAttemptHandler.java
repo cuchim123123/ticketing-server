@@ -122,6 +122,27 @@ public final class InitiateAttemptHandler {
                           null,
                           null));
                 }
+                boolean deadlineExpired =
+                    session.checkoutDeadline() != null && !now.isBefore(session.checkoutDeadline());
+                boolean gateClosed =
+                    session.initiationGateStatus() != InitiationGateStatus.OPEN
+                        || repository.isPerformanceGateClosed(session.performanceId());
+                if (deadlineExpired || gateClosed) {
+                  session.closeInitiationGate(now);
+                  session.recordProviderOutcome(
+                      existing.id(),
+                      existing.providerCode(),
+                      ProviderOutcomeClassification.DEFINITIVELY_CANCELLED,
+                      null,
+                      deadlineExpired
+                          ? "CHECKOUT_DEADLINE_EXPIRED_ON_REPLAY"
+                          : "INITIATION_GATE_CLOSED_ON_REPLAY",
+                      false,
+                      now);
+                  repository.save(session);
+                  throw new PaymentDomainException(
+                      "Cannot replay payment attempt: initiation gate or checkout deadline closed");
+                }
                 PaymentProviderPort replayAdapter =
                     providerRegistry
                         .findRegisteredForReconciliation(existing.providerCode())
@@ -165,6 +186,8 @@ public final class InitiateAttemptHandler {
     }
 
     // Remote Step 1 (STRICTLY OUTSIDE DB TX): create unconfirmed provider intent (confirm=false)
+    // AUD-17: Scope provider Idempotency-Key to sessionId so distinct bookings never collide.
+    String providerIdemKey = ctx.sessionId() + ":" + idemKey;
     PaymentProviderPort.ProviderInitiationOutcome initOutcome =
         ctx.provider()
             .initiateCharge(
@@ -173,7 +196,7 @@ public final class InitiateAttemptHandler {
                     ctx.attemptId().value(),
                     command.bookingId(),
                     ctx.amount(),
-                    idemKey,
+                    providerIdemKey,
                     command.returnUrl()));
 
     Instant afterInit = clock.instant();
@@ -243,7 +266,7 @@ public final class InitiateAttemptHandler {
     PaymentProviderPort.ProviderStatusOutcome confirmOutcome =
         ctx.provider()
             .confirmCharge(
-                bound.providerReference(), command.paymentMethodId(), idemKey + ":confirm");
+                bound.providerReference(), command.paymentMethodId(), providerIdemKey + ":confirm");
 
     Instant afterConfirm = clock.instant();
     // Tx3: Commit final verified confirmation outcome with single unambiguous outbox event

@@ -47,6 +47,21 @@ public final class ApplyBookingEventHandler {
                       command.eventType(),
                       command.payloadJson() == null ? "{}" : command.payloadJson(),
                       now);
+              store
+                  .activeShadowGeneration()
+                  .filter(shadowGen -> shadowGen != gen)
+                  .ifPresent(
+                      shadowGen ->
+                          store.mirrorBookingProjection(
+                              shadowGen,
+                              command.bookingId(),
+                              command.customerId(),
+                              command.bookingStatus(),
+                              command.paymentStatus(),
+                              command.fulfillmentStatus(),
+                              streamEvent.sequence(),
+                              command.sourceVersion(),
+                              now));
               ProjectionOutboxTask task =
                   ProjectionOutboxTask.publishBookingEvent(
                       "pub-bk:" + command.bookingId() + ":" + streamEvent.sequence(), streamEvent);

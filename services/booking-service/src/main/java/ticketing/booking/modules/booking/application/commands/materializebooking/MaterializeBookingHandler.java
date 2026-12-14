@@ -81,6 +81,7 @@ public final class MaterializeBookingHandler {
                   command.cancellationEnabled(),
                   command.cancellationDeadline(),
                   command.checkInClosesAt(),
+                  command.lastSellableAt(),
                   now);
           Booking saved = repository.save(created);
           metrics.recordBookingTransition(saved.bookingStatus().name());

@@ -282,6 +282,11 @@ final class InventoryCommandDispatcherWorker {
       case "ReleaseReservation" -> {
         UUID perfId = UUID.fromString(payload.path("performanceId").asText());
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
+        if (!payload.has("stillSellable") || !payload.get("stillSellable").isBoolean()) {
+          throw new IllegalArgumentException(
+              "ReleaseReservation requires explicit boolean stillSellable (AUD-15)");
+        }
+        boolean stillSellable = payload.get("stillSellable").asBoolean();
         int laneId = peerRouter.resolveLaneId(payload, perfId, resId);
         if (peerRouter.forwardIfOwnedByPeer(new LaneKey(perfId, laneId), rawBody)) {
           return true;
@@ -293,13 +298,17 @@ final class InventoryCommandDispatcherWorker {
                 laneId,
                 resId,
                 payload.path("releaseAuthorizationId").asText(),
-                payload.path("stillSellable").asBoolean(true)));
+                stillSellable));
         return true;
       }
       case "RestoreOrRetire", "RestoreOrRetireInventory" -> {
         UUID perfId = UUID.fromString(payload.path("performanceId").asText());
         UUID resId = UUID.fromString(payload.path("reservationId").asText());
-        boolean eligibleForResale = payload.path("eligibleForResale").asBoolean(false);
+        if (!payload.has("eligibleForResale") || !payload.get("eligibleForResale").isBoolean()) {
+          throw new IllegalArgumentException(
+              "RestoreOrRetireInventory requires explicit boolean eligibleForResale (AUD-15)");
+        }
+        boolean eligibleForResale = payload.get("eligibleForResale").asBoolean();
         int laneId = peerRouter.resolveLaneId(payload, perfId, resId);
         LaneKey laneKey = new LaneKey(perfId, laneId);
         if (!eligibleForResale

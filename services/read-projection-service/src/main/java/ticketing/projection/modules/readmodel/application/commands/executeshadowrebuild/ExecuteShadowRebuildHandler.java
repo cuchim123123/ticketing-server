@@ -32,48 +32,55 @@ public final class ExecuteShadowRebuildHandler {
     Instant now = clock.instant();
     long previousGen = store.activeGeneration();
     long shadowGen = store.allocateShadowGeneration();
-
-    for (EventListingView e : command.baselineEvents()) {
-      store.upsertEventListing(shadowGen, e);
-    }
-    int purged = 0;
-    for (CampaignProjectionView c : command.baselineCampaigns()) {
-      if ("RESTRICTED".equalsIgnoreCase(c.visibility())) {
-        store.recordPrivacyTombstone(c.campaignId(), c.revision(), now);
-        snapshotStore.purgeWithPrivacyTombstone("campaign:" + c.campaignId(), c.revision(), now);
-        purged++;
+    boolean cutoverCompleted = false;
+    try {
+      for (EventListingView e : command.baselineEvents()) {
+        store.upsertEventListing(shadowGen, e);
       }
-      store.upsertCampaign(shadowGen, c);
-    }
-    // Replay concurrent delta events captured while shadow generation was populating!
-    for (CampaignProjectionView delta : command.concurrentDeltaCampaigns()) {
-      if ("RESTRICTED".equalsIgnoreCase(delta.visibility())) {
-        store.recordPrivacyTombstone(delta.campaignId(), delta.revision(), now);
-        snapshotStore.purgeWithPrivacyTombstone(
-            "campaign:" + delta.campaignId(), delta.revision(), now);
-        purged++;
+      int purged = 0;
+      for (CampaignProjectionView c : command.baselineCampaigns()) {
+        if ("RESTRICTED".equalsIgnoreCase(c.visibility())) {
+          store.recordPrivacyTombstone(c.campaignId(), c.revision(), now);
+          snapshotStore.purgeWithPrivacyTombstone("campaign:" + c.campaignId(), c.revision(), now);
+          purged++;
+        }
+        store.upsertCampaign(shadowGen, c);
       }
-      store.upsertCampaign(shadowGen, delta);
+      // Replay concurrent delta events captured while shadow generation was populating!
+      for (CampaignProjectionView delta : command.concurrentDeltaCampaigns()) {
+        if ("RESTRICTED".equalsIgnoreCase(delta.visibility())) {
+          store.recordPrivacyTombstone(delta.campaignId(), delta.revision(), now);
+          snapshotStore.purgeWithPrivacyTombstone(
+              "campaign:" + delta.campaignId(), delta.revision(), now);
+          purged++;
+        }
+        store.upsertCampaign(shadowGen, delta);
+      }
+
+      // Carry forward live availability & customer booking projections so cutover never drops them!
+      store.copyUnrebuiltCollections(previousGen, shadowGen);
+
+      store.cutoverActiveGeneration(shadowGen);
+      cutoverCompleted = true;
+      int publicEvents = store.listPublicEvents(shadowGen).size();
+      int publicCampaigns = store.listPublicCampaigns(shadowGen).size();
+      snapshotStore.publishWithGenerationFence(
+          "catalog:public",
+          shadowGen,
+          "{\"generation\":"
+              + shadowGen
+              + ",\"publicEvents\":"
+              + publicEvents
+              + ",\"publicCampaigns\":"
+              + publicCampaigns
+              + "}",
+          now);
+      return new ExecuteShadowRebuildResult(
+          previousGen, shadowGen, publicEvents, publicCampaigns, purged);
+    } finally {
+      if (!cutoverCompleted) {
+        store.abortShadowGeneration(shadowGen);
+      }
     }
-
-    // Carry forward live availability & customer booking projections so cutover never drops them!
-    store.copyUnrebuiltCollections(previousGen, shadowGen);
-
-    store.cutoverActiveGeneration(shadowGen);
-    int publicEvents = store.listPublicEvents(shadowGen).size();
-    int publicCampaigns = store.listPublicCampaigns(shadowGen).size();
-    snapshotStore.publishWithGenerationFence(
-        "catalog:public",
-        shadowGen,
-        "{\"generation\":"
-            + shadowGen
-            + ",\"publicEvents\":"
-            + publicEvents
-            + ",\"publicCampaigns\":"
-            + publicCampaigns
-            + "}",
-        now);
-    return new ExecuteShadowRebuildResult(
-        previousGen, shadowGen, publicEvents, publicCampaigns, purged);
   }
 }

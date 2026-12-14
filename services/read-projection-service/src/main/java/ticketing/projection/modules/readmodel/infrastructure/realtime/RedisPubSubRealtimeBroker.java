@@ -2,7 +2,9 @@ package ticketing.projection.modules.readmodel.infrastructure.realtime;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.lettuce.core.RedisChannelHandler;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisConnectionStateAdapter;
 import io.lettuce.core.RedisException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -10,6 +12,7 @@ import io.lettuce.core.pubsub.RedisPubSubAdapter;
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.net.SocketAddress;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -52,6 +55,33 @@ public final class RedisPubSubRealtimeBroker implements RealtimeBrokerPort {
       uri.withPassword(password.toCharArray());
     }
     this.redisClient = RedisClient.create(uri.build());
+    this.redisClient.addListener(
+        new RedisConnectionStateAdapter() {
+          @Override
+          public void onRedisConnected(
+              RedisChannelHandler<?, ?> connection, SocketAddress socketAddress) {
+            StatefulRedisPubSubConnection<String, String> current = subscribeConnection.get();
+            if (current != null
+                && connection instanceof StatefulRedisPubSubConnection<?, ?> pubSubConn
+                && pubSubConn == current) {
+              current
+                  .async()
+                  .psubscribe(CHANNEL_PREFIX + "*")
+                  .whenComplete(
+                      (ignored, err) -> {
+                        if (err != null) {
+                          LOGGER.warn(
+                              "Failed to re-subscribe Projection Redis PubSub after reconnect: {}",
+                              err.getMessage());
+                        } else {
+                          LOGGER.info(
+                              "Re-subscribed Projection Redis PubSub to {}* after reconnect",
+                              CHANNEL_PREFIX);
+                        }
+                      });
+            }
+          }
+        });
   }
 
   @PostConstruct

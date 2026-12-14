@@ -20,6 +20,11 @@ import ticketing.projection.modules.readmodel.application.models.ProjectionOutbo
 public interface ProjectionStorePort {
   long activeGeneration();
 
+  /** Returns the currently rebuilding shadow generation (if any) for live dual-writes (AUD-25). */
+  default Optional<Long> activeShadowGeneration() {
+    return Optional.empty();
+  }
+
   /**
    * Executes inbox deduplication, projection mutations, tombstones, and outbox-task staging inside
    * a single atomic store transaction (MongoDB replica-set multi-document transaction; AUD-03).
@@ -74,6 +79,18 @@ public interface ProjectionStorePort {
       String payloadJson,
       Instant occurredAt);
 
+  /** Mirrors a booking projection into a rebuilding shadow generation without re-sequencing. */
+  default void mirrorBookingProjection(
+      long generation,
+      UUID bookingId,
+      UUID customerId,
+      String bookingStatus,
+      String paymentStatus,
+      String fulfillmentStatus,
+      long latestSequence,
+      long sourceVersion,
+      Instant occurredAt) {}
+
   Optional<BookingProjectionView> findBookingProjection(long generation, UUID bookingId);
 
   List<BookingStreamEvent> listBookingEventsAfter(UUID bookingId, long afterSequence);
@@ -83,4 +100,6 @@ public interface ProjectionStorePort {
   void copyUnrebuiltCollections(long fromGeneration, long toGeneration);
 
   void cutoverActiveGeneration(long shadowGeneration);
+
+  default void abortShadowGeneration(long shadowGeneration) {}
 }

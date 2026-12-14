@@ -525,6 +525,9 @@ public final class PaymentMessagingRuntimeWorker {
     Instant cutoff = acquiredAt.minusSeconds(RECONCILE_AGE_SECONDS);
     reconcileUnresolvedAttempts(cutoff, leaseDeadline);
     if (clock.instant().isBefore(leaseDeadline)) {
+      reconcileExpiredOpenSessions(acquiredAt, leaseDeadline);
+    }
+    if (clock.instant().isBefore(leaseDeadline)) {
       reconcilePendingRefunds(cutoff, leaseDeadline);
     }
   }
@@ -562,11 +565,17 @@ public final class PaymentMessagingRuntimeWorker {
       if (sess == null) {
         continue;
       }
-      boolean gateClosed =
-          "CLOSED".equals(sess.getInitiationGateStatus())
-              || (sess.getCheckoutDeadline() != null
-                  && !clock.instant().isBefore(sess.getCheckoutDeadline()));
+      boolean deadlineExpired =
+          sess.getCheckoutDeadline() != null
+              && !clock.instant().isBefore(sess.getCheckoutDeadline());
+      boolean gateClosed = "CLOSED".equals(sess.getInitiationGateStatus()) || deadlineExpired;
       try {
+        // AUD-17: Auto-close expired session initiation gate so AuthorizeSafeRelease never
+        // deadlocks waiting for a delayed ClosePaymentInitiation command.
+        if (deadlineExpired && !"CLOSED".equals(sess.getInitiationGateStatus())) {
+          closeGateHandler.handle(
+              new CloseInitiationGateCommand(sess.getBookingId(), "CHECKOUT_DEADLINE_EXPIRED"));
+        }
         reconcileAttemptHandler.handle(
             new ReconcileAttemptCommand(sess.getBookingId(), att.getId(), gateClosed));
         if (gateClosed) {
@@ -578,6 +587,34 @@ public final class PaymentMessagingRuntimeWorker {
             "Reconciliation attempt deferred booking={} attempt={}: {}",
             sess.getBookingId(),
             att.getId(),
+            ex.getMessage());
+      }
+    }
+  }
+
+  private void reconcileExpiredOpenSessions(Instant now, Instant leaseDeadline) {
+    List<PaymentSessionJpaEntity> expiredOpen =
+        transactions.execute(
+            () ->
+                sessionRepository
+                    .findTop50ByInitiationGateStatusAndCollectionStatusNotAndCheckoutDeadlineBeforeOrderByCheckoutDeadlineAsc(
+                        "OPEN", "COLLECTED", now));
+    for (PaymentSessionJpaEntity sess : expiredOpen) {
+      if (!clock.instant().isBefore(leaseDeadline)) {
+        return;
+      }
+      try {
+        CloseInitiationGateResult res =
+            closeGateHandler.handle(
+                new CloseInitiationGateCommand(sess.getBookingId(), "CHECKOUT_DEADLINE_EXPIRED"));
+        if (res.safeForUnpaidRelease()) {
+          safeReleaseHandler.handle(
+              new AuthorizeSafeReleaseCommand(sess.getBookingId(), "CHECKOUT_DEADLINE_EXPIRED"));
+        }
+      } catch (RuntimeException ex) {
+        LOGGER.debug(
+            "Expired session gate-close deferred booking={}: {}",
+            sess.getBookingId(),
             ex.getMessage());
       }
     }

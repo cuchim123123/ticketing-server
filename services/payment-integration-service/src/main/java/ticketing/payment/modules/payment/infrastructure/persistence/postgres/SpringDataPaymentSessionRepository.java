@@ -1,6 +1,7 @@
 package ticketing.payment.modules.payment.infrastructure.persistence.postgres;
 
 import jakarta.persistence.LockModeType;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -22,4 +23,8 @@ public interface SpringDataPaymentSessionRepository
   Optional<PaymentSessionJpaEntity> findByIdForUpdate(@Param("id") UUID id);
 
   List<PaymentSessionJpaEntity> findByPerformanceId(UUID performanceId);
+
+  List<PaymentSessionJpaEntity>
+      findTop50ByInitiationGateStatusAndCollectionStatusNotAndCheckoutDeadlineBeforeOrderByCheckoutDeadlineAsc(
+          String initiationGateStatus, String excludedCollectionStatus, Instant cutoff);
 }

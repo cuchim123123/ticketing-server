@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import ticketing.identity.modules.customergroup.application.exceptions.GroupMemberUserNotFoundException;
 import ticketing.identity.modules.customergroup.application.ports.outbound.CustomerGroupRepository;
 import ticketing.identity.modules.customergroup.domain.aggregates.CustomerGroup;
 import ticketing.identity.modules.customergroup.domain.valueobjects.GroupId;
@@ -57,10 +58,13 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
 
   @Override
   public boolean addMembership(GroupId groupId, UUID customerId, Instant joinedAt) {
-    if (membershipOps.countMembership(groupId.value(), customerId) > 0) {
+    if (membershipOps.userExists(customerId) == 0) {
+      throw new GroupMemberUserNotFoundException(customerId);
+    }
+    int inserted = membershipOps.insertMembership(groupId.value(), customerId, joinedAt);
+    if (inserted == 0) {
       return false;
     }
-    membershipOps.insertMembership(groupId.value(), customerId, joinedAt);
     membershipOps.incrementEligibilityVersion(customerId, joinedAt);
     Long version = membershipOps.findEligibilityVersion(customerId);
     long nextVersion = version == null ? 1L : version;
@@ -104,25 +108,9 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
 
   @Override
   public void onGroupArchived(GroupId groupId, Instant archivedAt) {
-    List<String> memberIds = membershipOps.findMemberIdsByGroupId(groupId.value());
-    for (String memberRaw : memberIds) {
-      UUID customerId = UUID.fromString(memberRaw);
-      membershipOps.incrementEligibilityVersion(customerId, archivedAt);
-      Long version = membershipOps.findEligibilityVersion(customerId);
-      long nextVersion = version == null ? 1L : version;
-      String partitionKey = customerId.toString();
-      long seq = membershipOps.allocateKafkaOutboxSequence(partitionKey, archivedAt);
-      membershipOps.insertOutbox(
-          GroupUuidGenerator.nextUuidV7(),
-          "CustomerGroupMembership",
-          customerId,
-          nextVersion,
-          "CustomerGroupMembershipChanged",
-          partitionKey,
-          seq,
-          buildPayload(groupId.value(), customerId, "GROUP_ARCHIVED", nextVersion, archivedAt),
-          archivedAt);
-    }
+    // Set-based bulk update avoids O(N) per-member lock/outbox blowup when archiving large groups.
+    int affectedMemberCount =
+        membershipOps.incrementEligibilityVersionForGroupMembers(groupId.value(), archivedAt);
     String groupKey = groupId.value().toString();
     long seq = membershipOps.allocateKafkaOutboxSequence(groupKey, archivedAt);
     membershipOps.insertOutbox(
@@ -136,7 +124,7 @@ public class JpaCustomerGroupRepository implements CustomerGroupRepository {
         "{\"eventType\":\"CustomerGroupArchived\",\"groupId\":\""
             + groupId.value()
             + "\",\"affectedMemberCount\":"
-            + memberIds.size()
+            + affectedMemberCount
             + ",\"occurredAt\":\""
             + archivedAt
             + "\"}",

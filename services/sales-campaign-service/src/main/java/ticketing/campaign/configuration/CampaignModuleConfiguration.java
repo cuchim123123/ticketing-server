@@ -29,6 +29,7 @@ import ticketing.campaign.modules.campaign.application.commands.closecampaign.Cl
 import ticketing.campaign.modules.campaign.application.commands.completecampaignactivation.CompleteCampaignActivationHandler;
 import ticketing.campaign.modules.campaign.application.commands.configurecampaignoffer.ConfigureCampaignOfferHandler;
 import ticketing.campaign.modules.campaign.application.commands.createcampaign.CreateCampaignHandler;
+import ticketing.campaign.modules.campaign.application.commands.deactivateperformanceoffers.DeactivatePerformanceOffersHandler;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignIdGenerator;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignLifecyclePort;
 import ticketing.campaign.modules.campaign.application.ports.outbound.CampaignReadPort;
@@ -218,6 +219,17 @@ public class CampaignModuleConfiguration {
   }
 
   @Bean
+  DeactivatePerformanceOffersHandler deactivatePerformanceOffersHandler(
+      SalesCampaignRepository repository,
+      CampaignLifecyclePort lifecyclePort,
+      CampaignIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new DeactivatePerformanceOffersHandler(
+        repository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
   AdjustOfferAllocationHandler adjustOfferAllocationHandler(
       SalesCampaignRepository repository,
       CampaignLifecyclePort lifecyclePort,
@@ -316,6 +328,7 @@ public class CampaignModuleConfiguration {
       TransactionRunner transactions,
       CompleteCampaignActivationHandler completeActivationHandler,
       CloseCampaignHandler closeCampaignHandler,
+      DeactivatePerformanceOffersHandler deactivatePerformanceOffersHandler,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
@@ -337,6 +350,7 @@ public class CampaignModuleConfiguration {
         transactions,
         completeActivationHandler,
         closeCampaignHandler,
+        deactivatePerformanceOffersHandler,
         sqsClient,
         kafkaTemplate,
         objectMapper,

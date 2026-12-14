@@ -71,10 +71,6 @@ public final class RequestRefundHandler {
     PreparedRefund prep =
         transactions.execute(
             () -> {
-              Optional<RefundOperation> existing = repository.findRefundByIdempotencyKey(idemKey);
-              if (existing.isPresent()) {
-                return new PreparedRefund(null, existing.get(), null, null, true);
-              }
               PaymentSession session =
                   repository
                       .findByBookingIdForUpdate(command.bookingId())
@@ -82,6 +78,40 @@ public final class RequestRefundHandler {
                           () ->
                               new PaymentSessionNotFoundException(
                                   "Payment session not found for booking " + command.bookingId()));
+              Optional<RefundOperation> existing =
+                  repository.findRefundByIdempotencyKeyForUpdate(idemKey);
+              if (existing.isPresent()) {
+                RefundOperation prior = existing.get();
+                boolean needsRedrive =
+                    (prior.status() == RefundStatus.REQUESTED
+                            || prior.status() == RefundStatus.PENDING)
+                        && (prior.providerRefundReference() == null
+                            || prior.providerRefundReference().isBlank());
+                if (!needsRedrive) {
+                  return new PreparedRefund(session.id().value(), prior, null, null, true);
+                }
+                PaymentProviderPort replayAdapter =
+                    providerRegistry
+                        .findRegisteredForReconciliation(prior.providerCode())
+                        .orElseThrow(
+                            () ->
+                                new PaymentProviderUnavailableException(
+                                    "Collected provider adapter unavailable for refund: "
+                                        + prior.providerCode().value()));
+                String collectedRef =
+                    session.attempts().stream()
+                        .filter(a -> a.status() == AttemptStatus.CONFIRMED_COLLECTED)
+                        .map(PaymentAttempt::providerReference)
+                        .filter(ref -> ref != null && !ref.isBlank())
+                        .findFirst()
+                        .orElseThrow(
+                            () ->
+                                new PaymentDomainException(
+                                    "Collected payment attempt is missing authoritative"
+                                        + " providerReference"));
+                return new PreparedRefund(
+                    session.id().value(), prior, collectedRef, replayAdapter, false);
+              }
               ProviderCode collectedProvider = session.collectedProviderCode();
               if (collectedProvider == null) {
                 throw new PaymentDomainException(
@@ -159,7 +189,8 @@ public final class RequestRefundHandler {
     Instant afterCall = clock.instant();
     return transactions.execute(
         () -> {
-          RefundOperation loaded = repository.findRefundByIdempotencyKey(idemKey).orElseThrow();
+          RefundOperation loaded =
+              repository.findRefundByIdempotencyKeyForUpdate(idemKey).orElseThrow();
           loaded.recordProviderResult(
               outcome.confirmed(), outcome.pending(), outcome.providerRefundReference(), afterCall);
           RefundOperation saved =
@@ -250,12 +281,12 @@ public final class RequestRefundHandler {
     Instant afterCall = clock.instant();
     return transactions.execute(
         () -> {
-          Optional<RefundOperation> latestOpt = repository.findRefundById(refundId);
+          Optional<RefundOperation> latestOpt = repository.findRefundByIdForUpdate(refundId);
           if (latestOpt.isEmpty()) {
             return Optional.empty();
           }
           RefundOperation latest = latestOpt.get();
-          if (latest.status() == RefundStatus.CONFIRMED) {
+          if (latest.status() == RefundStatus.CONFIRMED || latest.status() == RefundStatus.FAILED) {
             return Optional.empty();
           }
           latest.recordProviderResult(

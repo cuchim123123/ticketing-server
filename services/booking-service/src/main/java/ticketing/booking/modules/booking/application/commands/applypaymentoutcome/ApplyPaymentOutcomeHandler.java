@@ -134,6 +134,21 @@ public final class ApplyPaymentOutcomeHandler {
                   opId,
                   payload,
                   now);
+              // AUD-15: Always clear the customer's reservation guard even when a withdrawal or
+              // organizer cancellation wins over late payment collection.
+              messaging.enqueueOutbox(
+                  idGenerator.nextId(),
+                  "Booking",
+                  saved.id(),
+                  saved.version(),
+                  "FinalizeReservationGuard",
+                  "SQS",
+                  "inventory.commands.fifo",
+                  reservationGroup,
+                  idGenerator.nextId(),
+                  opId,
+                  payload,
+                  now);
               messaging.enqueueOutbox(
                   idGenerator.nextId(),
                   "Booking",
@@ -243,9 +258,26 @@ public final class ApplyPaymentOutcomeHandler {
                 "SAFE_RELEASE_AUTHORIZED",
                 "Durable ReleaseAuthorization " + command.releaseAuthorizationId() + " applied",
                 now);
+            CancellationIntent releaseIntent =
+                repository.findCancellationIntent(saved.id()).orElse(null);
+            boolean organizerCancelled =
+                releaseIntent != null
+                    && releaseIntent.intentType() == CancellationIntentType.ORGANIZER_CANCELLATION;
+            boolean beforeCutoff =
+                saved.lastSellableAt() != null
+                    ? now.isBefore(saved.lastSellableAt())
+                    : now.isBefore(saved.checkInClosesAt());
+            boolean stillSellable = !organizerCancelled && beforeCutoff;
             String canonicalPayload =
                 BookingEventPayloadFactory.buildCanonicalBookingEvent(
-                    saved, now, false, null, command.releaseAuthorizationId(), null, null);
+                    saved,
+                    now,
+                    false,
+                    null,
+                    command.releaseAuthorizationId(),
+                    null,
+                    null,
+                    stillSellable);
             messaging.enqueueOutbox(
                 idGenerator.nextId(),
                 "Booking",

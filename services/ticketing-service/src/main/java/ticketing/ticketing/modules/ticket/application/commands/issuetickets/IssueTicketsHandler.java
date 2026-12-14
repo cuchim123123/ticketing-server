@@ -177,12 +177,13 @@ public final class IssueTicketsHandler {
       }
     }
 
-    // Tx2: Re-verify under gate + entitlement lock that no concurrent BLOCKED tombstone landed!
+    // Tx2: Re-verify under shared gate lock (AUD-19) + exclusive entitlement lock so concurrent
+    // issuance and check-in do not serialize on performance_gates while still fencing gate close!
     IssueTicketsResult createdOrBlocked =
         transactions.execute(
             () -> {
               PerformanceGate gate =
-                  repository.findGateForUpdate(command.performanceId()).orElseThrow();
+                  repository.findGateForShare(command.performanceId()).orElseThrow();
               Optional<BookingEntitlement> existing =
                   repository.findEntitlementForUpdate(command.bookingId());
               if (existing.isPresent()

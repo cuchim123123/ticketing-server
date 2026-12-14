@@ -42,6 +42,8 @@ public final class OpenWaitingRoomHandler {
                         command.salesStartsAt(),
                         command.salesEndsAt(),
                         ttl,
+                        command.visibility(),
+                        command.eligibleGroupIds(),
                         now));
             repository.enqueueKafkaEvent(
                 room.campaignId(),

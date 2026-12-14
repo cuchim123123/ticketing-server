@@ -56,6 +56,13 @@ public interface SpringDataWaitingRoomRepository extends JpaRepository<WaitingRo
       @Param("campaignId") UUID campaignId, @Param("performanceId") UUID performanceId);
 
   @Query(
+      value =
+          "UPDATE waiting_rooms SET next_rank = next_rank + 1, updated_at = :now"
+              + " WHERE campaign_id = :campaignId RETURNING next_rank",
+      nativeQuery = true)
+  long allocateNextRankAtomically(@Param("campaignId") UUID campaignId, @Param("now") Instant now);
+
+  @Query(
       value = "SELECT MIN(occurred_at) FROM outbox_events WHERE status = 'PENDING'",
       nativeQuery = true)
   Instant findOldestPendingOutboxAt();

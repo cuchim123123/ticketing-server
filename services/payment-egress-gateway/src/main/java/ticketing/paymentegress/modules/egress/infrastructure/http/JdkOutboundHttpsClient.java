@@ -102,7 +102,13 @@ public final class JdkOutboundHttpsClient implements OutboundHttpsClient {
         throw new EgressPolicyViolationException("Outbound redirects are forbidden");
       }
       InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-      String responseBody = readBoundedUtf8(stream, maxResponseBytes);
+      String responseBody;
+      try {
+        responseBody = readBoundedUtf8(stream, maxResponseBytes);
+      } catch (ResponseTooLargeException ex) {
+        return new OutboundProviderResponse(
+            502, Map.of(), "{\"error\":\"EGRESS_RESPONSE_TOO_LARGE\"}");
+      }
 
       Map<String, String> respHeaders = new LinkedHashMap<>();
       for (Map.Entry<String, List<String>> entry : conn.getHeaderFields().entrySet()) {
@@ -206,6 +212,14 @@ public final class JdkOutboundHttpsClient implements OutboundHttpsClient {
     }
   }
 
+  private static final class ResponseTooLargeException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    ResponseTooLargeException(int maxBytes) {
+      super("Provider response exceeded max allowed bytes (" + maxBytes + ")");
+    }
+  }
+
   private static String readBoundedUtf8(InputStream stream, int maxBytes) throws IOException {
     if (stream == null) {
       return "";
@@ -218,8 +232,7 @@ public final class JdkOutboundHttpsClient implements OutboundHttpsClient {
       while ((read = in.read(buf)) != -1) {
         total += read;
         if (total > maxBytes) {
-          throw new EgressPolicyViolationException(
-              "Provider response exceeded max allowed bytes (" + maxBytes + ")");
+          throw new ResponseTooLargeException(maxBytes);
         }
         out.write(buf, 0, read);
       }

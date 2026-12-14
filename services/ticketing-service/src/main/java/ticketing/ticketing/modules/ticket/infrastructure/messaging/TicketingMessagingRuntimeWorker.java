@@ -585,9 +585,86 @@ public final class TicketingMessagingRuntimeWorker {
           UUID customerId = requireUuid(payload, "customerId");
           String cancelType = payload.path("cancellationType").asText("ORDINARY");
           String reason = payload.path("reason").asText(cancelType);
-          blockEntitlementHandler.handle(
-              new BlockBookingEntitlementCommand(
-                  bookingId, perfId, customerId, cancelType, reason, opId, msgId));
+          try {
+            blockEntitlementHandler.handle(
+                new BlockBookingEntitlementCommand(
+                    bookingId, perfId, customerId, cancelType, reason, opId, msgId));
+          } catch (TicketingDomainException ex) {
+            if ("ORDINARY".equalsIgnoreCase(cancelType)
+                && ("CANCELLATION_DEADLINE_PASSED".equals(ex.errorCode())
+                    || "TICKET_ALREADY_USED".equals(ex.errorCode()))) {
+              // AUD-16: Ordinary paid cancellation rejection is a valid business outcome, NOT a
+              // poison message! Record inbox atomically and notify booking-service so the booking
+              // transitions CANCELLATION_PENDING -> CONFIRMED without stalling the SQS FIFO group.
+              final UUID finalMsgId = msgId;
+              Instant now = clock.instant();
+              transactions.execute(
+                  () -> {
+                    boolean fresh =
+                        ticketingRepository.recordInboxOnce(
+                            finalMsgId, "booking-service", opId, "BlockBookingEntitlement", now);
+                    if (!fresh) {
+                      return null;
+                    }
+                    String safeReason = ex.errorCode().replace("\\", "\\\\").replace("\"", "\\\"");
+                    String rejectPayload =
+                        "{\"bookingId\":\""
+                            + bookingId
+                            + "\",\"performanceId\":\""
+                            + perfId
+                            + "\",\"customerId\":\""
+                            + customerId
+                            + "\",\"resultType\":\"CANCELLATION_REJECTED\",\"reason\":\""
+                            + safeReason
+                            + "\",\"occurredAt\":\""
+                            + now
+                            + "\"}";
+                    ticketingRepository.enqueueOutbox(
+                        UuidTicketingIdGenerator.nextUuidV7(),
+                        "BookingEntitlement",
+                        bookingId,
+                        0L,
+                        "BookingCancellationRejected",
+                        "SQS",
+                        "booking.commands.fifo",
+                        "booking:" + bookingId,
+                        opId,
+                        rejectPayload,
+                        now);
+                    ticketingRepository.enqueueOutbox(
+                        UuidTicketingIdGenerator.nextUuidV7(),
+                        "BookingEntitlement",
+                        bookingId,
+                        0L,
+                        "BookingCancellationRejected",
+                        "KAFKA",
+                        "ticketing.entitlement.events.v1",
+                        bookingId.toString(),
+                        opId,
+                        rejectPayload,
+                        now);
+                    return null;
+                  });
+              return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, null);
+            }
+            throw ex;
+          }
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, null);
+        }
+        case "UpdatePerformanceGateWindow" -> {
+          UUID perfId = requireUuid(payload, "performanceId");
+          Instant opensAt = requireInstant(payload, "checkInOpensAt");
+          Instant closesAt = requireInstant(payload, "checkInClosesAt");
+          boolean cancelEnabled = payload.path("cancellationEnabled").asBoolean(true);
+          Instant cancelDeadline =
+              payload.hasNonNull("cancellationDeadline")
+                      && !payload.get("cancellationDeadline").asText().isBlank()
+                  ? Instant.parse(payload.get("cancellationDeadline").asText())
+                  : null;
+          registerGateHandler.handle(
+              new RegisterPerformanceGateCommand(
+                  perfId, opensAt, closesAt, cancelEnabled, cancelDeadline, msgId, opId));
+          sendCatalogReply("RescheduleBarrierAck", perfId, opId, "resched-ack-tkt-");
           return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, null);
         }
         case "ClosePerformanceCheckInGate", "PerformanceCancellationBarrier" -> {

@@ -22,6 +22,7 @@ public record MaterializeBookingCommand(
     boolean cancellationEnabled,
     Instant cancellationDeadline,
     Instant checkInClosesAt,
+    Instant lastSellableAt,
     List<BookingLine> lines) {
 
   public MaterializeBookingCommand {
@@ -29,6 +30,45 @@ public record MaterializeBookingCommand(
         (lines == null || lines.isEmpty())
             ? List.of(new BookingLine(0, offerId, categoryId, quantity, unitPriceMinor, currency))
             : List.copyOf(lines);
+  }
+
+  public MaterializeBookingCommand(
+      UUID messageId,
+      UUID operationId,
+      UUID reservationId,
+      UUID customerId,
+      UUID eventId,
+      UUID performanceId,
+      UUID campaignId,
+      UUID offerId,
+      UUID categoryId,
+      int quantity,
+      long unitPriceMinor,
+      String currency,
+      Instant checkoutDeadline,
+      boolean cancellationEnabled,
+      Instant cancellationDeadline,
+      Instant checkInClosesAt,
+      List<BookingLine> lines) {
+    this(
+        messageId,
+        operationId,
+        reservationId,
+        customerId,
+        eventId,
+        performanceId,
+        campaignId,
+        offerId,
+        categoryId,
+        quantity,
+        unitPriceMinor,
+        currency,
+        checkoutDeadline,
+        cancellationEnabled,
+        cancellationDeadline,
+        checkInClosesAt,
+        null,
+        lines);
   }
 
   public MaterializeBookingCommand(
@@ -65,6 +105,7 @@ public record MaterializeBookingCommand(
         cancellationEnabled,
         cancellationDeadline,
         checkInClosesAt,
+        null,
         List.of(new BookingLine(0, offerId, categoryId, quantity, unitPriceMinor, currency)));
   }
 }

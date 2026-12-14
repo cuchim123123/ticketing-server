@@ -14,6 +14,7 @@ import ticketing.identity.modules.account.application.exceptions.UserNotFoundExc
 import ticketing.identity.modules.account.domain.exceptions.IdentityDomainException;
 import ticketing.identity.modules.customergroup.application.exceptions.CustomerGroupNotFoundException;
 import ticketing.identity.modules.customergroup.application.exceptions.DuplicateCustomerGroupNameException;
+import ticketing.identity.modules.customergroup.application.exceptions.GroupMemberUserNotFoundException;
 import ticketing.identity.modules.customergroup.domain.exceptions.CustomerGroupDomainException;
 
 @RestControllerAdvice
@@ -37,7 +38,11 @@ public final class ProblemDetailsExceptionHandler {
     return problem(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED", ex.getMessage());
   }
 
-  @ExceptionHandler({UserNotFoundException.class, CustomerGroupNotFoundException.class})
+  @ExceptionHandler({
+    UserNotFoundException.class,
+    CustomerGroupNotFoundException.class,
+    GroupMemberUserNotFoundException.class
+  })
   public ProblemDetail handleNotFound(RuntimeException ex) {
     return problem(HttpStatus.NOT_FOUND, "NOT_FOUND", ex.getMessage());
   }

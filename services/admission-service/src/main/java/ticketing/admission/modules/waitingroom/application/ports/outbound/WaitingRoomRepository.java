@@ -23,7 +23,20 @@ public interface WaitingRoomRepository {
 
   void linkRoomPerformances(UUID campaignId, Collection<UUID> performanceIds);
 
+  default List<UUID> findPerformanceIdsByCampaignId(UUID campaignId) {
+    return List.of();
+  }
+
   List<UUID> findCampaignIdsByPerformanceId(UUID performanceId);
+
+  default long allocateNextRankAtomically(UUID campaignId, Instant now) {
+    WaitingRoom room = findRoomForUpdate(campaignId).orElseThrow();
+    long currentMax = findMaxAssignedRank(campaignId);
+    room.syncNextRankAtLeast(currentMax, now);
+    long next = room.allocateNextRank(now);
+    saveRoom(room);
+    return next;
+  }
 
   Optional<QueueEntry> findActiveEntry(UUID campaignId, UUID customerId);
 
@@ -56,6 +69,12 @@ public interface WaitingRoomRepository {
   long findMaxBindingGeneration(UUID grantId);
 
   GrantBinding saveBinding(GrantBinding binding);
+
+  default List<GrantBinding> findPendingRevocationBindings(int limit) {
+    return List.of();
+  }
+
+  default void clearBindingRevokePending(UUID bindingId, Instant now) {}
 
   default void enqueueKafkaEvent(
       UUID aggregateId, long aggregateVersion, String eventType, String payloadJson, Instant now) {}

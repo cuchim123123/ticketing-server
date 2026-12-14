@@ -11,5 +11,7 @@ public interface RefreshSessionStore {
 
   void revoke(String rawRefreshToken, Instant now);
 
+  int revokeAllForUser(UserId userId, Instant now);
+
   record RotatedSession(UserId userId, String newRefreshToken) {}
 }

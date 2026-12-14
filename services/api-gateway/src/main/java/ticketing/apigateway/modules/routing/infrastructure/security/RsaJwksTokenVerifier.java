@@ -40,6 +40,7 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
   private static final String SIGNATURE_ALGORITHM = "SHA256withRSA";
   private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
   private static final long UNKNOWN_KID_COOLDOWN_MS = Duration.ofSeconds(15).toMillis();
+  private static final long COLD_START_RETRY_COOLDOWN_MS = 250L;
   private static final long SNAPSHOT_TTL_MS = Duration.ofMinutes(5).toMillis();
   private static final TypeReference<Map<String, Object>> JSON_MAP = new JsonMapTypeReference();
 
@@ -53,6 +54,7 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
   private final HttpClient httpClient;
   private final ReentrantLock refreshLock = new ReentrantLock();
   private final AtomicLong lastRefreshEpochMs = new AtomicLong(Long.MIN_VALUE);
+  private final AtomicLong lastAttemptEpochMs = new AtomicLong(Long.MIN_VALUE);
   private volatile Map<String, RSAPublicKey> jwksSnapshot = Map.of();
 
   public RsaJwksTokenVerifier(
@@ -116,7 +118,8 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
           claims.get("roles") instanceof List<?> list
               ? list.stream().map(String::valueOf).collect(Collectors.toSet())
               : Set.of();
-      return Optional.of(new VerifiedActor(userId, roles));
+      long eligibilityVersion = claims.get("ev") instanceof Number evNum ? evNum.longValue() : 0L;
+      return Optional.of(new VerifiedActor(userId, roles, eligibilityVersion));
     } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
       return Optional.empty();
     }
@@ -140,15 +143,19 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
       return null;
     }
     long nowMs = now.toEpochMilli();
-    long last = lastRefreshEpochMs.get();
+    long lastSuccess = lastRefreshEpochMs.get();
+    long lastAttempt = lastAttemptEpochMs.get();
     Map<String, RSAPublicKey> snap = jwksSnapshot;
     RSAPublicKey cached = snap.get(kid);
-    boolean neverLoaded = last == Long.MIN_VALUE;
-    boolean expired = neverLoaded || (nowMs - last) >= SNAPSHOT_TTL_MS;
+    boolean neverLoaded = lastSuccess == Long.MIN_VALUE || snap.isEmpty();
+    boolean expired = neverLoaded || (nowMs - lastSuccess) >= SNAPSHOT_TTL_MS;
     if (cached != null && !expired) {
       return cached;
     }
-    if (cached == null && !neverLoaded && (nowMs - last) < UNKNOWN_KID_COOLDOWN_MS) {
+    long activeCooldownMs = snap.isEmpty() ? COLD_START_RETRY_COOLDOWN_MS : UNKNOWN_KID_COOLDOWN_MS;
+    if (cached == null
+        && lastAttempt != Long.MIN_VALUE
+        && (nowMs - lastAttempt) < activeCooldownMs) {
       return null;
     }
     refreshJwksSingleFlight(nowMs);
@@ -158,11 +165,13 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
   private void refreshJwksSingleFlight(long nowMs) {
     refreshLock.lock();
     try {
-      long last = lastRefreshEpochMs.get();
-      if (last != Long.MIN_VALUE && (nowMs - last) < UNKNOWN_KID_COOLDOWN_MS) {
+      long lastAttempt = lastAttemptEpochMs.get();
+      long activeCooldownMs =
+          jwksSnapshot.isEmpty() ? COLD_START_RETRY_COOLDOWN_MS : UNKNOWN_KID_COOLDOWN_MS;
+      if (lastAttempt != Long.MIN_VALUE && (nowMs - lastAttempt) < activeCooldownMs) {
         return;
       }
-      lastRefreshEpochMs.set(nowMs);
+      lastAttemptEpochMs.set(nowMs);
       HttpRequest request =
           HttpRequest.newBuilder(jwksUri).timeout(Duration.ofSeconds(2)).GET().build();
       HttpResponse<byte[]> response =
@@ -191,7 +200,10 @@ public final class RsaJwksTokenVerifier implements TokenVerifierPort {
           next.put(k, pub);
         }
       }
-      jwksSnapshot = Map.copyOf(next);
+      if (!next.isEmpty()) {
+        jwksSnapshot = Map.copyOf(next);
+        lastRefreshEpochMs.set(nowMs);
+      }
     } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
       return;
     } catch (InterruptedException ex) {

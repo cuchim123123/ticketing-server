@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.Set;
 import ticketing.apigateway.modules.routing.application.models.UpstreamResponse;
 import ticketing.apigateway.modules.routing.application.models.VerifiedActor;
+import ticketing.apigateway.modules.routing.application.ports.outbound.IdentityRevocationPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.RateLimiterPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.TokenVerifierPort;
 import ticketing.apigateway.modules.routing.application.ports.outbound.UpstreamProxyPort;
@@ -39,6 +40,7 @@ public final class ProxyRequestHandler {
   private final RateLimiterPort rateLimiter;
   private final TokenVerifierPort tokenVerifier;
   private final UpstreamProxyPort upstreamProxy;
+  private final IdentityRevocationPort revocationPort;
   private final int maxBodyBytes;
   private final int maxWebhookBodyBytes;
   private final Clock clock;
@@ -51,10 +53,31 @@ public final class ProxyRequestHandler {
       int maxBodyBytes,
       int maxWebhookBodyBytes,
       Clock clock) {
+    this(
+        routePolicy,
+        rateLimiter,
+        tokenVerifier,
+        upstreamProxy,
+        IdentityRevocationPort.NOOP,
+        maxBodyBytes,
+        maxWebhookBodyBytes,
+        clock);
+  }
+
+  public ProxyRequestHandler(
+      RoutePolicy routePolicy,
+      RateLimiterPort rateLimiter,
+      TokenVerifierPort tokenVerifier,
+      UpstreamProxyPort upstreamProxy,
+      IdentityRevocationPort revocationPort,
+      int maxBodyBytes,
+      int maxWebhookBodyBytes,
+      Clock clock) {
     this.routePolicy = Objects.requireNonNull(routePolicy, "routePolicy required");
     this.rateLimiter = Objects.requireNonNull(rateLimiter, "rateLimiter required");
     this.tokenVerifier = Objects.requireNonNull(tokenVerifier, "tokenVerifier required");
     this.upstreamProxy = Objects.requireNonNull(upstreamProxy, "upstreamProxy required");
+    this.revocationPort = revocationPort == null ? IdentityRevocationPort.NOOP : revocationPort;
     this.maxBodyBytes = maxBodyBytes;
     this.maxWebhookBodyBytes = maxWebhookBodyBytes;
     this.clock = Objects.requireNonNull(clock, "clock required");
@@ -87,6 +110,14 @@ public final class ProxyRequestHandler {
       verified = tokenVerifier.verify(bearer, now);
       if (decision.authRequired() && verified.isEmpty()) {
         return problem(401, "UNAUTHORIZED", "Invalid or expired bearer token");
+      }
+      if (verified.isPresent()
+          && revocationPort.isRevoked(
+              verified.get().userId(), verified.get().eligibilityVersion(), now)) {
+        return problem(
+            403,
+            "ACCOUNT_REVOKED_OR_STALE",
+            "User session has been revoked or eligibility superseded");
       }
     } else if (decision.authRequired()) {
       return problem(401, "UNAUTHORIZED", "Bearer token required");

@@ -42,6 +42,7 @@ import ticketing.catalog.modules.performance.application.commands.createperforma
 import ticketing.catalog.modules.performance.application.commands.initiateperformancecancellation.InitiatePerformanceCancellationHandler;
 import ticketing.catalog.modules.performance.application.commands.publishperformance.PublishPerformanceHandler;
 import ticketing.catalog.modules.performance.application.commands.recordcancellationbarrierack.RecordCancellationBarrierAckHandler;
+import ticketing.catalog.modules.performance.application.commands.recordreschedulebarrierack.RecordRescheduleBarrierAckHandler;
 import ticketing.catalog.modules.performance.application.commands.rescheduleperformance.ReschedulePerformanceHandler;
 import ticketing.catalog.modules.performance.application.commands.updateperformancedraft.UpdatePerformanceDraftHandler;
 import ticketing.catalog.modules.performance.application.ports.outbound.CatalogReferenceReader;
@@ -345,6 +346,17 @@ public class CatalogModuleConfiguration {
   }
 
   @Bean
+  RecordRescheduleBarrierAckHandler recordRescheduleBarrierAckHandler(
+      PerformanceRepository performanceRepository,
+      PerformanceLifecyclePort lifecyclePort,
+      PerformanceIdGenerator idGenerator,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new RecordRescheduleBarrierAckHandler(
+        performanceRepository, lifecyclePort, idGenerator, transactions, clock);
+  }
+
+  @Bean
   ValidateCatalogTargetHandler validateCatalogTargetHandler(
       PerformanceReadPort performanceReadPort) {
     return new ValidateCatalogTargetHandler(performanceReadPort);
@@ -406,6 +418,7 @@ public class CatalogModuleConfiguration {
       TransactionRunner transactions,
       CompletePerformancePublicationHandler completePublicationHandler,
       RecordCancellationBarrierAckHandler recordBarrierAckHandler,
+      RecordRescheduleBarrierAckHandler recordRescheduleBarrierAckHandler,
       SqsClient sqsClient,
       KafkaTemplate<String, String> kafkaTemplate,
       ObjectMapper objectMapper,
@@ -424,6 +437,7 @@ public class CatalogModuleConfiguration {
         transactions,
         completePublicationHandler,
         recordBarrierAckHandler,
+        recordRescheduleBarrierAckHandler,
         sqsClient,
         kafkaTemplate,
         objectMapper,

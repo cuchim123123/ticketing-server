@@ -93,6 +93,16 @@ public final class CampaignOffer {
     this.updatedAt = Objects.requireNonNull(now, "now required");
   }
 
+  public boolean deactivate(Instant now) {
+    Objects.requireNonNull(now, "now required");
+    if (this.status == OfferStatus.INACTIVE) {
+      return false;
+    }
+    this.status = OfferStatus.INACTIVE;
+    this.updatedAt = now;
+    return true;
+  }
+
   public OfferId id() {
     return id;
   }

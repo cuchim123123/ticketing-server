@@ -6,12 +6,17 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.stub.MetadataUtils;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.InventoryBindingGatewayPort;
+import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySignals;
+import ticketing.contracts.inventory.v1.GetCapacitySignalRequest;
+import ticketing.contracts.inventory.v1.GetCapacitySignalResponse;
 import ticketing.contracts.inventory.v1.InventoryInternalServiceGrpc;
 import ticketing.contracts.inventory.v1.ManageGrantBindingRequest;
 import ticketing.contracts.inventory.v1.ManageGrantBindingResponse;
@@ -105,6 +110,38 @@ public final class GrpcInventoryBindingGateway
           laneId,
           ex.getStatus());
       return "UNKNOWN";
+    }
+  }
+
+  @Override
+  public Optional<CapacitySignals> fetchCapacitySignals(
+      Collection<UUID> performanceIds, int activeUnusedGrants) {
+    if (performanceIds == null || performanceIds.isEmpty()) {
+      return Optional.empty();
+    }
+    try {
+      GetCapacitySignalRequest.Builder req = GetCapacitySignalRequest.newBuilder();
+      for (UUID perfId : performanceIds) {
+        if (perfId != null) {
+          req.addPerformanceIds(perfId.toString());
+        }
+      }
+      GetCapacitySignalResponse resp = newStub().getCapacitySignal(req.build());
+      Instant measuredAt =
+          resp.getMeasuredAtEpochMs() > 0L
+              ? Instant.ofEpochMilli(resp.getMeasuredAtEpochMs())
+              : Instant.EPOCH;
+      return Optional.of(
+          new CapacitySignals(
+              measuredAt,
+              resp.getP95ReserveLatencyMs(),
+              resp.getMaxJournalLag(),
+              resp.getAvailableStockEstimate(),
+              Math.max(0, activeUnusedGrants),
+              resp.getBackpressureActive() || resp.getAllFencedOrCancelled()));
+    } catch (StatusRuntimeException ex) {
+      LOGGER.warn("gRPC getCapacitySignal failed (fail closed): {}", ex.getStatus());
+      return Optional.empty();
     }
   }
 

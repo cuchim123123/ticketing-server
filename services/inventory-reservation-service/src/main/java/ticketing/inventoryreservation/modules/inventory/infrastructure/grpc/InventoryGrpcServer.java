@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
@@ -27,6 +28,8 @@ import ticketing.contracts.inventory.v1.EnumeratePerformanceReservationsRequest;
 import ticketing.contracts.inventory.v1.EnumeratePerformanceReservationsResponse;
 import ticketing.contracts.inventory.v1.ExportInventorySnapshotRequest;
 import ticketing.contracts.inventory.v1.ExportInventorySnapshotResponse;
+import ticketing.contracts.inventory.v1.GetCapacitySignalRequest;
+import ticketing.contracts.inventory.v1.GetCapacitySignalResponse;
 import ticketing.contracts.inventory.v1.GetPerformanceInventorySnapshotRequest;
 import ticketing.contracts.inventory.v1.GetPerformanceInventorySnapshotResponse;
 import ticketing.contracts.inventory.v1.GetReservationStatusRequest;
@@ -69,6 +72,7 @@ public final class InventoryGrpcServer {
   private final InventoryJournalStorePort journalStore;
   private final LaneOwnershipPort ownership;
   private final PeerLaneGatewayPort peerGateway;
+  private final InventoryCapacitySignalAggregator capacityAggregator;
   private Server server;
 
   public InventoryGrpcServer(
@@ -108,6 +112,9 @@ public final class InventoryGrpcServer {
     this.journalStore = Objects.requireNonNull(journalStore, "journalStore required");
     this.ownership = ownership;
     this.peerGateway = peerGateway;
+    this.capacityAggregator =
+        new InventoryCapacitySignalAggregator(
+            this.laneEngine, this.journalStore, 512L, Clock.systemUTC());
   }
 
   @PostConstruct
@@ -363,6 +370,19 @@ public final class InventoryGrpcServer {
             Status.FAILED_PRECONDITION
                 .withDescription(ex.code().name() + ":" + ex.getMessage())
                 .asRuntimeException());
+      } catch (IllegalArgumentException ex) {
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());
+      }
+    }
+
+    @Override
+    public void getCapacitySignal(
+        GetCapacitySignalRequest request,
+        StreamObserver<GetCapacitySignalResponse> responseObserver) {
+      try {
+        responseObserver.onNext(capacityAggregator.compute(request.getPerformanceIdsList()));
+        responseObserver.onCompleted();
       } catch (IllegalArgumentException ex) {
         responseObserver.onError(
             Status.INVALID_ARGUMENT.withDescription(ex.getMessage()).asRuntimeException());

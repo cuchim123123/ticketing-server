@@ -47,8 +47,10 @@ import ticketing.admission.modules.waitingroom.application.commands.issuegrants.
 import ticketing.admission.modules.waitingroom.application.commands.issuegrants.IssueGrantsHandler;
 import ticketing.admission.modules.waitingroom.application.commands.openwaitingroom.OpenWaitingRoomCommand;
 import ticketing.admission.modules.waitingroom.application.commands.openwaitingroom.OpenWaitingRoomHandler;
+import ticketing.admission.modules.waitingroom.application.ports.outbound.InventoryBindingGatewayPort;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.domain.aggregates.WaitingRoom;
+import ticketing.admission.modules.waitingroom.domain.entities.GrantBinding;
 import ticketing.admission.modules.waitingroom.domain.entities.QueueEntry;
 import ticketing.admission.modules.waitingroom.domain.exceptions.AdmissionDomainException;
 import ticketing.admission.modules.waitingroom.domain.valueobjects.CapacitySignals;
@@ -95,7 +97,9 @@ public final class AdmissionRuntimeWorkers {
   private static final String LEASE_FREEZE = "admission-cohort-freeze";
   private static final String LEASE_ISSUE = "admission-grant-issuer";
   private static final String LEASE_EXPIRE = "admission-grant-expiry";
+  private static final String LEASE_REVOKE_SWEEP = "admission-binding-revoke-sweep";
   private static final String LEASE_KAFKA_PRUNE = "admission-kafka-outbox-prune";
+  private static final long MAX_SIGNAL_STALENESS_SECONDS = 10L;
 
   private final boolean enabled;
   private final boolean kafkaRelayEnabled;
@@ -106,6 +110,7 @@ public final class AdmissionRuntimeWorkers {
   private final CloseWaitingRoomHandler closeWaitingRoomHandler;
   private final ExpireGrantsHandler expireGrantsHandler;
   private final WaitingRoomRepository waitingRoomRepository;
+  private final java.util.Optional<InventoryBindingGatewayPort> inventoryGateway;
   private final SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository;
   private final SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository;
   private final SpringDataSchedulerLeaseRepository leaseRepository;
@@ -169,6 +174,64 @@ public final class AdmissionRuntimeWorkers {
       String catalogRepliesQueueName,
       String campaignRepliesQueueName,
       String eventsTopic) {
+    this(
+        enabled,
+        kafkaRelayEnabled,
+        holderId,
+        openWaitingRoomHandler,
+        freezeCohortHandler,
+        issueGrantsHandler,
+        closeWaitingRoomHandler,
+        expireGrantsHandler,
+        waitingRoomRepository,
+        null,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        leaseRepository,
+        inboxRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
+        transactions,
+        redisReadPort,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        commandsQueueName,
+        catalogRepliesQueueName,
+        campaignRepliesQueueName,
+        eventsTopic);
+  }
+
+  public AdmissionRuntimeWorkers(
+      boolean enabled,
+      boolean kafkaRelayEnabled,
+      String holderId,
+      OpenWaitingRoomHandler openWaitingRoomHandler,
+      FreezeCohortHandler freezeCohortHandler,
+      IssueGrantsHandler issueGrantsHandler,
+      CloseWaitingRoomHandler closeWaitingRoomHandler,
+      ExpireGrantsHandler expireGrantsHandler,
+      WaitingRoomRepository waitingRoomRepository,
+      InventoryBindingGatewayPort inventoryGateway,
+      SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataSchedulerLeaseRepository leaseRepository,
+      SpringDataAdmissionInboxRepository inboxRepository,
+      SpringDataAdmissionInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataAdmissionInboxRetryStateRepository retryStateRepository,
+      SpringDataAdmissionInboxDeadLetterRepository deadLetterRepository,
+      TransactionRunner transactions,
+      RedisAdmissionAcceleratedReadPort redisReadPort,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock,
+      String commandsQueueName,
+      String catalogRepliesQueueName,
+      String campaignRepliesQueueName,
+      String eventsTopic) {
     this.enabled = enabled;
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.holderId =
@@ -187,6 +250,7 @@ public final class AdmissionRuntimeWorkers {
         Objects.requireNonNull(expireGrantsHandler, "expireGrantsHandler required");
     this.waitingRoomRepository =
         Objects.requireNonNull(waitingRoomRepository, "waitingRoomRepository required");
+    this.inventoryGateway = java.util.Optional.ofNullable(inventoryGateway);
     this.kafkaOutboxRepository =
         Objects.requireNonNull(kafkaOutboxRepository, "kafkaOutboxRepository required");
     this.kafkaCursorRepository =
@@ -223,6 +287,8 @@ public final class AdmissionRuntimeWorkers {
     executor.scheduleWithFixedDelay(this::runCohortFreezeSafe, 500, 1_000, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runGrantIssuanceSafe, 600, 1_000, TimeUnit.MILLISECONDS);
     executor.scheduleWithFixedDelay(this::runGrantExpirySafe, 1_500, 5_000, TimeUnit.MILLISECONDS);
+    executor.scheduleWithFixedDelay(
+        this::runBindingRevocationSweepSafe, 1_000, 2_000, TimeUnit.MILLISECONDS);
     if (kafkaRelayEnabled) {
       executor.scheduleWithFixedDelay(this::relayKafkaOutboxSafe, 300, 300, TimeUnit.MILLISECONDS);
     }
@@ -269,6 +335,14 @@ public final class AdmissionRuntimeWorkers {
       runGrantExpiryCycle();
     } catch (Throwable ex) {
       LOGGER.warn("Admission grant expiry cycle error: {}", ex.getMessage());
+    }
+  }
+
+  private void runBindingRevocationSweepSafe() {
+    try {
+      runBindingRevocationSweep();
+    } catch (Throwable ex) {
+      LOGGER.warn("Admission pending binding revocation sweep error: {}", ex.getMessage());
     }
   }
 
@@ -452,7 +526,31 @@ public final class AdmissionRuntimeWorkers {
                     transactions.execute(
                         () ->
                             waitingRoomRepository.countActiveUnusedGrants(room.campaignId(), now)));
-        CapacitySignals signals = new CapacitySignals(now, 25L, 0L, 1_000, activeUnused, false);
+        List<UUID> perfIds =
+            transactions.execute(
+                () -> waitingRoomRepository.findPerformanceIdsByCampaignId(room.campaignId()));
+        if (inventoryGateway.isEmpty() || perfIds.isEmpty()) {
+          LOGGER.debug(
+              "Skipping grant issuance for campaign={} (fail-closed: missing Inventory telemetry gateway or linked performances)",
+              room.campaignId());
+          continue;
+        }
+        var signalsOpt = inventoryGateway.get().fetchCapacitySignals(perfIds, activeUnused);
+        if (signalsOpt.isEmpty()) {
+          LOGGER.warn(
+              "Skipping grant issuance for campaign={} (fail-closed: Inventory capacity telemetry unavailable)",
+              room.campaignId());
+          continue;
+        }
+        CapacitySignals signals = signalsOpt.get();
+        long ageSeconds = Duration.between(signals.observedAt(), now).toSeconds();
+        if (ageSeconds > MAX_SIGNAL_STALENESS_SECONDS) {
+          LOGGER.warn(
+              "Skipping grant issuance for campaign={} (fail-closed: stale capacity telemetry age={}s)",
+              room.campaignId(),
+              ageSeconds);
+          continue;
+        }
         var result = issueGrantsHandler.handle(new IssueGrantsCommand(room.campaignId(), signals));
         if (result.issuedCount() > 0) {
           redisReadPort.evictCampaign(room.campaignId());
@@ -471,6 +569,33 @@ public final class AdmissionRuntimeWorkers {
     var result = expireGrantsHandler.handle(new ExpireGrantsCommand(500));
     if (result.expiredGrants() > 0) {
       LOGGER.info("Expired {} unused admission grants", result.expiredGrants());
+    }
+  }
+
+  public void runBindingRevocationSweep() {
+    if (inventoryGateway.isEmpty()) {
+      return;
+    }
+    Instant acquiredAt = clock.instant();
+    if (tryAcquireOrRenewLease(LEASE_REVOKE_SWEEP).isEmpty()) {
+      return;
+    }
+    Instant deadline = acquiredAt.plus(LEASE_DURATION).minusSeconds(3);
+    List<GrantBinding> pending =
+        transactions.execute(() -> waitingRoomRepository.findPendingRevocationBindings(100));
+    for (GrantBinding b : pending) {
+      if (!clock.instant().isBefore(deadline)) {
+        break;
+      }
+      String outcome =
+          inventoryGateway
+              .get()
+              .revokeBinding(
+                  b.performanceId(), b.laneId(), b.laneBindingKey(), "REV-SWEEP-" + b.id());
+      if ("UNUSED_REVOKED".equals(outcome) || "ALREADY_CONSUMED".equals(outcome)) {
+        transactions.executeVoid(
+            () -> waitingRoomRepository.clearBindingRevokePending(b.id(), clock.instant()));
+      }
     }
   }
 
@@ -566,6 +691,8 @@ public final class AdmissionRuntimeWorkers {
                 ? Instant.parse(payload.get("prequeueOpensAt").asText())
                 : startsAt.minusSeconds(300);
         int permitTtl = payload.path("permitTtlSeconds").asInt(600);
+        String visibility = payload.path("visibility").asText("PUBLIC");
+        Set<String> eligibleGroups = extractEligibleGroupIds(payload);
         Set<UUID> linkedPerfIds = extractPerformanceIds(payload);
         transactions.executeVoid(
             () -> {
@@ -574,7 +701,14 @@ public final class AdmissionRuntimeWorkers {
               }
               openWaitingRoomHandler.handle(
                   new OpenWaitingRoomCommand(
-                      campId, policy, prequeueAt, startsAt, endsAt, permitTtl));
+                      campId,
+                      policy,
+                      prequeueAt,
+                      startsAt,
+                      endsAt,
+                      permitTtl,
+                      visibility,
+                      eligibleGroups));
               if (!linkedPerfIds.isEmpty()) {
                 waitingRoomRepository.linkRoomPerformances(campId, linkedPerfIds);
               }
@@ -829,6 +963,22 @@ public final class AdmissionRuntimeWorkers {
       return "";
     }
     return raw.length() <= max ? raw : raw.substring(0, max);
+  }
+
+  private static Set<String> extractEligibleGroupIds(JsonNode payload) {
+    Set<String> groups = new LinkedHashSet<>();
+    for (String field : List.of("eligibleCustomerGroupIds", "eligibleGroupIds")) {
+      JsonNode arr = payload.get(field);
+      if (arr != null && arr.isArray()) {
+        for (JsonNode n : arr) {
+          String raw = n.asText("").trim();
+          if (!raw.isEmpty()) {
+            groups.add(raw);
+          }
+        }
+      }
+    }
+    return groups;
   }
 
   private static Set<UUID> extractPerformanceIds(JsonNode payload) {

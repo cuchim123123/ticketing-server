@@ -39,6 +39,7 @@ public final class RsaJwtVerifier {
   private static final String SIGNATURE_ALGORITHM = "SHA256withRSA";
   private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
   private static final long UNKNOWN_KID_COOLDOWN_MS = Duration.ofSeconds(15).toMillis();
+  private static final long COLD_START_RETRY_COOLDOWN_MS = 250L;
   private static final long SNAPSHOT_TTL_MS = Duration.ofMinutes(5).toMillis();
 
   private final String issuer;
@@ -49,6 +50,7 @@ public final class RsaJwtVerifier {
   private final HttpClient httpClient;
   private final ReentrantLock refreshLock = new ReentrantLock();
   private final AtomicLong lastRefreshEpochMs = new AtomicLong(Long.MIN_VALUE);
+  private final AtomicLong lastAttemptEpochMs = new AtomicLong(Long.MIN_VALUE);
   private volatile Map<String, RSAPublicKey> jwksSnapshot = Map.of();
 
   public RsaJwtVerifier(
@@ -131,8 +133,10 @@ public final class RsaJwtVerifier {
               ? UUID.fromString(cidStr)
               : null;
       String scope = claims.get("scope") instanceof String sc && !sc.isBlank() ? sc : null;
+      long eligibilityVersion = claims.get("ev") instanceof Number evNum ? evNum.longValue() : 0L;
       return Optional.of(
-          new VerifiedPrincipal(userId, roles, groups, expiresAt, campaignId, scope));
+          new VerifiedPrincipal(
+              userId, roles, groups, expiresAt, campaignId, scope, eligibilityVersion));
     } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
       return Optional.empty();
     }
@@ -167,15 +171,19 @@ public final class RsaJwtVerifier {
       return null;
     }
     long nowMs = now.toEpochMilli();
-    long last = lastRefreshEpochMs.get();
+    long lastSuccess = lastRefreshEpochMs.get();
+    long lastAttempt = lastAttemptEpochMs.get();
     Map<String, RSAPublicKey> snap = jwksSnapshot;
     RSAPublicKey cached = snap.get(kid);
-    boolean neverLoaded = last == Long.MIN_VALUE;
-    boolean expired = neverLoaded || (nowMs - last) >= SNAPSHOT_TTL_MS;
+    boolean neverLoaded = lastSuccess == Long.MIN_VALUE || snap.isEmpty();
+    boolean expired = neverLoaded || (nowMs - lastSuccess) >= SNAPSHOT_TTL_MS;
     if (cached != null && !expired) {
       return cached;
     }
-    if (cached == null && !neverLoaded && (nowMs - last) < UNKNOWN_KID_COOLDOWN_MS) {
+    long activeCooldownMs = snap.isEmpty() ? COLD_START_RETRY_COOLDOWN_MS : UNKNOWN_KID_COOLDOWN_MS;
+    if (cached == null
+        && lastAttempt != Long.MIN_VALUE
+        && (nowMs - lastAttempt) < activeCooldownMs) {
       return null;
     }
     refreshJwksSingleFlight(nowMs);
@@ -185,11 +193,13 @@ public final class RsaJwtVerifier {
   private void refreshJwksSingleFlight(long nowMs) {
     refreshLock.lock();
     try {
-      long last = lastRefreshEpochMs.get();
-      if (last != Long.MIN_VALUE && (nowMs - last) < UNKNOWN_KID_COOLDOWN_MS) {
+      long lastAttempt = lastAttemptEpochMs.get();
+      long activeCooldownMs =
+          jwksSnapshot.isEmpty() ? COLD_START_RETRY_COOLDOWN_MS : UNKNOWN_KID_COOLDOWN_MS;
+      if (lastAttempt != Long.MIN_VALUE && (nowMs - lastAttempt) < activeCooldownMs) {
         return;
       }
-      lastRefreshEpochMs.set(nowMs);
+      lastAttemptEpochMs.set(nowMs);
       HttpRequest request =
           HttpRequest.newBuilder(jwksUri).timeout(Duration.ofSeconds(2)).GET().build();
       HttpResponse<byte[]> response =
@@ -219,7 +229,10 @@ public final class RsaJwtVerifier {
         }
       }
       // Replace entire snapshot so removed/revoked keys are evicted immediately!
-      jwksSnapshot = Map.copyOf(next);
+      if (!next.isEmpty()) {
+        jwksSnapshot = Map.copyOf(next);
+        lastRefreshEpochMs.set(nowMs);
+      }
     } catch (IOException | GeneralSecurityException | IllegalArgumentException ex) {
       return;
     } catch (InterruptedException ex) {
@@ -249,19 +262,30 @@ public final class RsaJwtVerifier {
       Set<String> groups,
       Instant expiresAt,
       UUID campaignId,
-      String scope) {
+      String scope,
+      long eligibilityVersion) {
     public VerifiedPrincipal {
       roles = roles == null ? Set.of() : Set.copyOf(roles);
       groups = groups == null ? Set.of() : Set.copyOf(groups);
     }
 
     public VerifiedPrincipal(
+        UUID userId,
+        Set<String> roles,
+        Set<String> groups,
+        Instant expiresAt,
+        UUID campaignId,
+        String scope) {
+      this(userId, roles, groups, expiresAt, campaignId, scope, 0L);
+    }
+
+    public VerifiedPrincipal(
         UUID userId, Set<String> roles, Set<String> groups, Instant expiresAt) {
-      this(userId, roles, groups, expiresAt, null, null);
+      this(userId, roles, groups, expiresAt, null, null, 0L);
     }
 
     public VerifiedPrincipal(UUID userId, Set<String> roles) {
-      this(userId, roles, Set.of(), Instant.EPOCH, null, null);
+      this(userId, roles, Set.of(), Instant.EPOCH, null, null, 0L);
     }
   }
 }

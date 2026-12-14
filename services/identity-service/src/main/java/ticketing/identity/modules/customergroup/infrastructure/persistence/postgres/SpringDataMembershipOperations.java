@@ -9,6 +9,9 @@ import org.springframework.data.repository.Repository;
 import org.springframework.data.repository.query.Param;
 
 public interface SpringDataMembershipOperations extends Repository<CustomerGroupJpaEntity, UUID> {
+  @Query(value = "SELECT COUNT(*) FROM users WHERE id = :customerId", nativeQuery = true)
+  long userExists(@Param("customerId") UUID customerId);
+
   @Query(
       value =
           "SELECT COUNT(*) FROM customer_group_memberships "
@@ -27,9 +30,10 @@ public interface SpringDataMembershipOperations extends Repository<CustomerGroup
   @Query(
       value =
           "INSERT INTO customer_group_memberships (group_id, customer_id, joined_at) "
-              + "VALUES (:groupId, :customerId, :joinedAt)",
+              + "VALUES (:groupId, :customerId, :joinedAt) "
+              + "ON CONFLICT (group_id, customer_id) DO NOTHING",
       nativeQuery = true)
-  void insertMembership(
+  int insertMembership(
       @Param("groupId") UUID groupId,
       @Param("customerId") UUID customerId,
       @Param("joinedAt") Instant joinedAt);
@@ -50,6 +54,17 @@ public interface SpringDataMembershipOperations extends Repository<CustomerGroup
               + "WHERE id = :customerId",
       nativeQuery = true)
   void incrementEligibilityVersion(@Param("customerId") UUID customerId, @Param("now") Instant now);
+
+  @Modifying
+  @Query(
+      value =
+          "UPDATE users SET eligibility_version = eligibility_version + 1, "
+              + "version = version + 1, updated_at = :now "
+              + "WHERE id IN (SELECT customer_id FROM customer_group_memberships "
+              + "WHERE group_id = :groupId)",
+      nativeQuery = true)
+  int incrementEligibilityVersionForGroupMembers(
+      @Param("groupId") UUID groupId, @Param("now") Instant now);
 
   @Query(value = "SELECT eligibility_version FROM users WHERE id = :customerId", nativeQuery = true)
   Long findEligibilityVersion(@Param("customerId") UUID customerId);

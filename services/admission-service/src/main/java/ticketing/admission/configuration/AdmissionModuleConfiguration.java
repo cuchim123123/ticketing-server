@@ -61,6 +61,7 @@ import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgr
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataSchedulerLeaseRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.persistence.postgres.SpringDataWaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.infrastructure.redis.RedisAdmissionAcceleratedReadPort;
+import ticketing.admission.modules.waitingroom.infrastructure.workers.AdmissionIdentityRevocationWorker;
 import ticketing.admission.modules.waitingroom.infrastructure.workers.AdmissionRuntimeWorkers;
 import ticketing.admission.sharedkernel.transaction.TransactionRunner;
 
@@ -83,8 +84,28 @@ public class AdmissionModuleConfiguration {
   }
 
   @Bean
-  BearerTokenFilter bearerTokenFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
-    return new BearerTokenFilter(jwtVerifier, clock);
+  IdentityRevocationTracker identityRevocationTracker(ObjectMapper objectMapper) {
+    return new IdentityRevocationTracker(objectMapper);
+  }
+
+  @Bean
+  BearerTokenFilter bearerTokenFilter(
+      RsaJwtVerifier jwtVerifier, IdentityRevocationTracker revocationTracker, Clock clock) {
+    return new BearerTokenFilter(jwtVerifier, revocationTracker, clock);
+  }
+
+  @Bean
+  @Profile("!test")
+  AdmissionIdentityRevocationWorker admissionIdentityRevocationWorker(
+      AdmissionInfrastructureProperties props,
+      IdentityRevocationTracker revocationTracker,
+      Clock clock) {
+    return new AdmissionIdentityRevocationWorker(
+        props.workersEnabled(),
+        props.kafkaBootstrapServers(),
+        props.instanceId(),
+        revocationTracker::applyEventJson,
+        clock);
   }
 
   @Bean
@@ -253,6 +274,7 @@ public class AdmissionModuleConfiguration {
       CloseWaitingRoomHandler closeWaitingRoomHandler,
       ExpireGrantsHandler expireGrantsHandler,
       WaitingRoomRepository waitingRoomRepository,
+      InventoryBindingGatewayPort inventoryGateway,
       SpringDataAdmissionKafkaOutboxRepository kafkaOutboxRepository,
       SpringDataAdmissionKafkaOutboxCursorRepository kafkaCursorRepository,
       SpringDataSchedulerLeaseRepository leaseRepository,
@@ -276,6 +298,7 @@ public class AdmissionModuleConfiguration {
         closeWaitingRoomHandler,
         expireGrantsHandler,
         waitingRoomRepository,
+        inventoryGateway,
         kafkaOutboxRepository,
         kafkaCursorRepository,
         leaseRepository,

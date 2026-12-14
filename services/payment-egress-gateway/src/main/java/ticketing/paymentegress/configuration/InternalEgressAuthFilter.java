@@ -7,25 +7,35 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * Authenticates internal callers to the Payment Egress Gateway using a constant-time shared service
- * token (required outside test mode so the egress proxy is never an open SSRF surface).
+ * Authenticates internal callers to the Payment Egress Gateway using constant-time shared service
+ * tokens supporting comma-separated dual-token rotation (active,next) outside test mode so the
+ * egress proxy is never an open SSRF surface (ISS-021 / AUD-18).
  */
 public final class InternalEgressAuthFilter extends OncePerRequestFilter {
-  private final byte[] expectedTokenBytes;
+  private final List<byte[]> expectedTokens;
   private final boolean enforceAuth;
 
   public InternalEgressAuthFilter(String internalAuthToken, boolean allowInsecureLocalForTests) {
-    boolean hasToken = internalAuthToken != null && !internalAuthToken.isBlank();
-    if (!hasToken && !allowInsecureLocalForTests) {
+    List<byte[]> parsed = new ArrayList<>();
+    if (internalAuthToken != null && !internalAuthToken.isBlank()) {
+      for (String raw : internalAuthToken.split(",")) {
+        String trimmed = raw.trim();
+        if (!trimmed.isEmpty()) {
+          parsed.add(trimmed.getBytes(StandardCharsets.UTF_8));
+        }
+      }
+    }
+    if (parsed.isEmpty() && !allowInsecureLocalForTests) {
       throw new IllegalStateException(
           "ticketing.egress.internal-auth-token must be configured outside test mode (ISS-021)");
     }
-    this.enforceAuth = hasToken;
-    this.expectedTokenBytes =
-        hasToken ? internalAuthToken.trim().getBytes(StandardCharsets.UTF_8) : new byte[0];
+    this.enforceAuth = !parsed.isEmpty();
+    this.expectedTokens = List.copyOf(parsed);
   }
 
   @Override
@@ -49,9 +59,14 @@ public final class InternalEgressAuthFilter extends OncePerRequestFilter {
         presented = auth.substring(7).trim();
       }
     }
-    if (presented == null
-        || !MessageDigest.isEqual(
-            presented.trim().getBytes(StandardCharsets.UTF_8), expectedTokenBytes)) {
+    boolean matched = false;
+    if (presented != null) {
+      byte[] candidate = presented.trim().getBytes(StandardCharsets.UTF_8);
+      for (byte[] expected : expectedTokens) {
+        matched |= MessageDigest.isEqual(candidate, expected);
+      }
+    }
+    if (!matched) {
       response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
       response.setContentType("application/problem+json");
       response

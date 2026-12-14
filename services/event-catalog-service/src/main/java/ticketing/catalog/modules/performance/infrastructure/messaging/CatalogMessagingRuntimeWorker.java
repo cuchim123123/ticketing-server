@@ -41,6 +41,8 @@ import ticketing.catalog.modules.performance.application.commands.completeperfor
 import ticketing.catalog.modules.performance.application.commands.completeperformancepublication.CompletePerformancePublicationHandler;
 import ticketing.catalog.modules.performance.application.commands.recordcancellationbarrierack.RecordCancellationBarrierAckCommand;
 import ticketing.catalog.modules.performance.application.commands.recordcancellationbarrierack.RecordCancellationBarrierAckHandler;
+import ticketing.catalog.modules.performance.application.commands.recordreschedulebarrierack.RecordRescheduleBarrierAckCommand;
+import ticketing.catalog.modules.performance.application.commands.recordreschedulebarrierack.RecordRescheduleBarrierAckHandler;
 import ticketing.catalog.modules.performance.domain.exceptions.PerformanceDomainException;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.CatalogInboxDeadLetterJpaEntity;
 import ticketing.catalog.modules.performance.infrastructure.persistence.postgres.CatalogKafkaOutboxCursorJpaEntity;
@@ -95,6 +97,7 @@ public final class CatalogMessagingRuntimeWorker {
   private final TransactionRunner transactions;
   private final CompletePerformancePublicationHandler completePublicationHandler;
   private final RecordCancellationBarrierAckHandler recordBarrierAckHandler;
+  private final Optional<RecordRescheduleBarrierAckHandler> recordRescheduleBarrierAckHandler;
   private final SqsClient sqsClient;
   private final KafkaTemplate<String, String> kafkaTemplate;
   private final ObjectMapper objectMapper;
@@ -148,6 +151,50 @@ public final class CatalogMessagingRuntimeWorker {
       Clock clock,
       String repliesQueueName,
       String eventsTopic) {
+    this(
+        enabled,
+        kafkaRelayEnabled,
+        outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
+        leaseRepository,
+        transactions,
+        completePublicationHandler,
+        recordBarrierAckHandler,
+        null,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        repliesQueueName,
+        eventsTopic);
+  }
+
+  public CatalogMessagingRuntimeWorker(
+      boolean enabled,
+      boolean kafkaRelayEnabled,
+      SpringDataCatalogOutboxRepository outboxRepository,
+      SpringDataCatalogOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataCatalogKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataCatalogKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataCatalogInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataCatalogInboxRetryStateRepository retryStateRepository,
+      SpringDataCatalogInboxDeadLetterRepository deadLetterRepository,
+      SpringDataCatalogSchedulerLeaseRepository leaseRepository,
+      TransactionRunner transactions,
+      CompletePerformancePublicationHandler completePublicationHandler,
+      RecordCancellationBarrierAckHandler recordBarrierAckHandler,
+      RecordRescheduleBarrierAckHandler recordRescheduleBarrierAckHandler,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock,
+      String repliesQueueName,
+      String eventsTopic) {
     this.enabled = enabled;
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.outboxRepository = Objects.requireNonNull(outboxRepository, "outboxRepository required");
@@ -169,6 +216,7 @@ public final class CatalogMessagingRuntimeWorker {
         Objects.requireNonNull(completePublicationHandler, "completePublicationHandler required");
     this.recordBarrierAckHandler =
         Objects.requireNonNull(recordBarrierAckHandler, "recordBarrierAckHandler required");
+    this.recordRescheduleBarrierAckHandler = Optional.ofNullable(recordRescheduleBarrierAckHandler);
     this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient required");
     this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "kafkaTemplate required");
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
@@ -526,6 +574,13 @@ public final class CatalogMessagingRuntimeWorker {
         recordBarrierAckHandler.handle(
             new RecordCancellationBarrierAckCommand(
                 perfId, participant, msgId, opId, sealedCount, sealedIds));
+        return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, replyType, null);
+      } else if ("RescheduleBarrierAck".equals(replyType)) {
+        if (recordRescheduleBarrierAckHandler.isPresent()) {
+          recordRescheduleBarrierAckHandler
+              .get()
+              .handle(new RecordRescheduleBarrierAckCommand(perfId, participant, msgId, opId));
+        }
         return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, replyType, null);
       } else {
         LOGGER.error(

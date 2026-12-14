@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import ticketing.admission.modules.waitingroom.application.exceptions.DuplicateActiveQueueEntryException;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.AdmissionIdGenerator;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.domain.aggregates.WaitingRoom;
@@ -33,6 +34,30 @@ public final class JoinQueueHandler {
 
   public JoinQueueResult handle(JoinQueueCommand command) {
     Objects.requireNonNull(command, "command required");
+    try {
+      return joinTransactional(command);
+    } catch (DuplicateActiveQueueEntryException ex) {
+      // AUD-20: Concurrent duplicate join on uq_queue_entries_active returns existing active entry
+      // idempotently instead of surfacing HTTP 500!
+      Optional<QueueEntry> raced =
+          transactions.execute(
+              () -> repository.findActiveEntry(command.campaignId(), command.customerId()));
+      if (raced.isPresent()) {
+        QueueEntry e = raced.get();
+        return new JoinQueueResult(
+            e.id(),
+            e.campaignId(),
+            e.status().name(),
+            e.prequeueMember(),
+            e.assignedRank(),
+            true,
+            e.joinedAt());
+      }
+      throw ex;
+    }
+  }
+
+  private JoinQueueResult joinTransactional(JoinQueueCommand command) {
     return transactions.execute(
         () -> {
           WaitingRoom room =
@@ -45,6 +70,11 @@ public final class JoinQueueHandler {
           Instant now = clock.instant();
           if (room.status() == RoomStatus.CLOSED || !now.isBefore(room.salesEndsAt())) {
             throw new AdmissionDomainException("ROOM_CLOSED", "Waiting room is closed");
+          }
+          if (!room.isCustomerEligible(command.customerGroupIds())) {
+            throw new AdmissionDomainException(
+                "RESTRICTED_CAMPAIGN_FORBIDDEN",
+                "Customer is not a member of an eligible group for this restricted waiting room");
           }
           // Idempotent reconnect: return existing active entry without reranking!
           Optional<QueueEntry> existing =
@@ -73,28 +103,13 @@ public final class JoinQueueHandler {
           if (isPrequeue) {
             rank = null;
           } else {
-            WaitingRoom lockedRoom =
-                repository
-                    .findRoomForUpdate(command.campaignId())
-                    .orElseThrow(
-                        () ->
-                            new AdmissionDomainException(
-                                "ROOM_NOT_FOUND",
-                                "Waiting room not found: " + command.campaignId()));
-            if (lockedRoom.status() == RoomStatus.CLOSED
-                || !now.isBefore(lockedRoom.salesEndsAt())) {
-              throw new AdmissionDomainException("ROOM_CLOSED", "Waiting room is closed");
-            }
-            if (lockedRoom.queueOrderPolicy() == QueueOrderPolicy.RANDOMIZED_PREQUEUE_THEN_FIFO
-                && !lockedRoom.cohortFrozen()) {
+            if (room.queueOrderPolicy() == QueueOrderPolicy.RANDOMIZED_PREQUEUE_THEN_FIFO
+                && !room.cohortFrozen()) {
               throw new AdmissionDomainException(
                   "COHORT_FREEZE_PENDING",
                   "Prequeue cohort freeze is in progress; retry join shortly");
             }
-            long currentMax = repository.findMaxAssignedRank(command.campaignId());
-            lockedRoom.syncNextRankAtLeast(currentMax, now);
-            rank = lockedRoom.allocateNextRank(now);
-            repository.saveRoom(lockedRoom);
+            rank = repository.allocateNextRankAtomically(command.campaignId(), now);
           }
           QueueEntry created =
               repository.saveEntry(

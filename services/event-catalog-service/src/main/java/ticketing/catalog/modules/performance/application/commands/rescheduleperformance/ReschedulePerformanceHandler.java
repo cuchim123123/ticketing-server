@@ -98,16 +98,30 @@ public final class ReschedulePerformanceHandler {
           performance.reschedule(targetVenue, targetWindow, targetPolicy, now);
           Performance saved = repository.save(performance);
           if (saved.status() == PerformanceStatus.PUBLISHED) {
+            String cancelDeadlineJson =
+                saved.policy().cancellationDeadline() != null
+                    ? "\"" + saved.policy().cancellationDeadline() + "\""
+                    : "null";
             String payload =
                 "{\"performanceId\":\""
                     + saved.id().value()
+                    + "\",\"eventId\":\""
+                    + saved.eventId().value()
                     + "\",\"startsAt\":\""
                     + saved.window().startsAt()
+                    + "\",\"endsAt\":\""
+                    + saved.window().endsAt()
+                    + "\",\"lastSellableAt\":\""
+                    + saved.policy().lastSellableAt()
                     + "\",\"checkInOpensAt\":\""
                     + saved.policy().checkInOpensAt()
                     + "\",\"checkInClosesAt\":\""
                     + saved.policy().checkInClosesAt()
-                    + "\",\"version\":"
+                    + "\",\"cancellationEnabled\":"
+                    + saved.policy().cancellationEnabled()
+                    + ",\"cancellationDeadline\":"
+                    + cancelDeadlineJson
+                    + ",\"version\":"
                     + saved.version()
                     + "}";
             lifecyclePort.enqueueOutbox(
@@ -118,6 +132,32 @@ public final class ReschedulePerformanceHandler {
                 "PreparePerformancePolicyRevision",
                 "SQS",
                 "inventory.commands.fifo",
+                "performance:" + saved.id().value(),
+                opId,
+                opId,
+                payload,
+                now);
+            lifecyclePort.enqueueOutbox(
+                idGenerator.nextMessageId(),
+                "Performance",
+                saved.id().value(),
+                saved.version(),
+                "UpdatePerformanceGateWindow",
+                "SQS",
+                "ticketing.commands.fifo",
+                "performance:" + saved.id().value(),
+                opId,
+                opId,
+                payload,
+                now);
+            lifecyclePort.enqueueOutbox(
+                idGenerator.nextMessageId(),
+                "Performance",
+                saved.id().value(),
+                saved.version(),
+                "UpdatePerformanceDeadlines",
+                "SQS",
+                "booking.commands.fifo",
                 "performance:" + saved.id().value(),
                 opId,
                 opId,

@@ -388,6 +388,62 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetail"
+  "/api/v1/admin/users/{id}/suspend":
+    post:
+      operationId: "suspendUser"
+      summary: "POST /api/v1/admin/users/{id}/suspend"
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      security:
+        - bearerAuth: "[]"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SuspendUserRequest"
+      responses:
+        "200":
+          description: "Success"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuspendUserResponse"
+        "400":
+          description: "Validation or malformed request"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "401":
+          description: "Missing, malformed, duplicate, or invalid credentials"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "403":
+          description: "Insufficient role or object-level ownership violation"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "404":
+          description: "Resource not found"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
+        "409":
+          description: "State conflict, optimistic lock, or idempotency payload mismatch"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetail"
   "/api/v1/auth/login":
     post:
       operationId: "authenticateUser"
@@ -914,6 +970,22 @@ components:
           type: "string"
       required:
         - "refreshToken"
+    SuspendUserRequest:
+      type: "object"
+      properties:
+        reason:
+          type: "string"
+    SuspendUserResponse:
+      type: "object"
+      properties:
+        userId:
+          type: "string"
+          format: "uuid"
+        status:
+          type: "string"
+        eligibilityVersion:
+          type: "integer"
+          format: "int64"
     UpdateCustomerGroupRequest:
       type: "object"
       properties:

@@ -69,6 +69,13 @@ public class JpaRefreshSessionStore implements RefreshSessionStore {
         .ifPresent(session -> repository.revokeSingleIfActive(session.getId(), now));
   }
 
+  @Override
+  public int revokeAllForUser(UserId userId, Instant now) {
+    Objects.requireNonNull(userId, "userId must not be null");
+    Objects.requireNonNull(now, "now must not be null");
+    return repository.revokeAllForUser(userId.value(), now);
+  }
+
   private String issueInFamily(UUID sessionId, UserId userId, UUID familyId, Instant now) {
     String rawToken = generateOpaqueToken();
     repository.saveAndFlush(

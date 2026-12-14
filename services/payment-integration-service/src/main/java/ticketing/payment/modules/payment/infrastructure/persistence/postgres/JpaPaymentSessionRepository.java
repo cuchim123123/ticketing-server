@@ -328,8 +328,18 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
   }
 
   @Override
+  public Optional<RefundOperation> findRefundByIdForUpdate(UUID refundId) {
+    return refundRepository.findByIdForUpdate(refundId).map(this::toRefundDomain);
+  }
+
+  @Override
   public Optional<RefundOperation> findRefundByIdempotencyKey(String idempotencyKey) {
     return refundRepository.findByIdempotencyKey(idempotencyKey).map(this::toRefundDomain);
+  }
+
+  @Override
+  public Optional<RefundOperation> findRefundByIdempotencyKeyForUpdate(String idempotencyKey) {
+    return refundRepository.findByIdempotencyKeyForUpdate(idempotencyKey).map(this::toRefundDomain);
   }
 
   @Override
@@ -345,6 +355,9 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
     boolean newlyConfirmed =
         refund.status() == RefundStatus.CONFIRMED
             && (existing == null || !"CONFIRMED".equals(existing.getStatus()));
+    boolean newlyFailed =
+        refund.status() == RefundStatus.FAILED
+            && (existing == null || !"FAILED".equals(existing.getStatus()));
     RefundOperationJpaEntity saved;
     if (existing == null) {
       saved =
@@ -406,6 +419,12 @@ public class JpaPaymentSessionRepository implements PaymentSessionRepository {
           opId,
           payload,
           now);
+    } else if (newlyFailed) {
+      recordQuarantine(
+          paymentSessionId,
+          bookingId,
+          refund.providerCode(),
+          "REFUND_FAILED:" + (refund.reason() == null ? "PROVIDER_REJECTED" : refund.reason()));
     }
     return toRefundDomain(saved);
   }

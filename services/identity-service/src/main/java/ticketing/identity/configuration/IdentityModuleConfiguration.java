@@ -25,6 +25,7 @@ import ticketing.identity.modules.account.application.commands.refreshsession.Re
 import ticketing.identity.modules.account.application.commands.registeruser.RegisterUserHandler;
 import ticketing.identity.modules.account.application.commands.removerole.RemoveRoleHandler;
 import ticketing.identity.modules.account.application.commands.revokesession.RevokeSessionHandler;
+import ticketing.identity.modules.account.application.commands.suspenduser.SuspendUserHandler;
 import ticketing.identity.modules.account.application.commands.updateprofile.UpdateProfileHandler;
 import ticketing.identity.modules.account.application.ports.outbound.AccessTokenIssuer;
 import ticketing.identity.modules.account.application.ports.outbound.AccountReadPort;
@@ -258,6 +259,16 @@ public class IdentityModuleConfiguration {
       TransactionRunner transactions,
       Clock clock) {
     return new RemoveRoleHandler(users, outbox, transactions, clock);
+  }
+
+  @Bean
+  SuspendUserHandler suspendUserHandler(
+      UserRepository users,
+      RefreshSessionStore refreshSessions,
+      IdentityOutboxPort outbox,
+      TransactionRunner transactions,
+      Clock clock) {
+    return new SuspendUserHandler(users, refreshSessions, outbox, transactions, clock);
   }
 
   @Bean

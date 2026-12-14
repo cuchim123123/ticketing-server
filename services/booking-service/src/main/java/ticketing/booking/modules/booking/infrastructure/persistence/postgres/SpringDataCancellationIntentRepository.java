@@ -7,4 +7,6 @@ import org.springframework.data.jpa.repository.JpaRepository;
 public interface SpringDataCancellationIntentRepository
     extends JpaRepository<CancellationIntentJpaEntity, UUID> {
   Optional<CancellationIntentJpaEntity> findByBookingId(UUID bookingId);
+
+  void deleteByBookingId(UUID bookingId);
 }

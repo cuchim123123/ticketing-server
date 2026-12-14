@@ -7,4 +7,6 @@ public interface IdentityOutboxPort {
   void recordUserRegistered(User user, Instant occurredAt);
 
   void recordUserAccessChanged(User user, Instant occurredAt);
+
+  void recordUserSuspended(User user, Instant occurredAt);
 }

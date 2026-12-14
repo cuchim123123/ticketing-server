@@ -11,6 +11,7 @@ service InventoryInternalService {
   rpc EnumeratePerformanceReservations(EnumeratePerformanceReservationsRequest) returns (EnumeratePerformanceReservationsResponse);
   rpc ExportInventorySnapshot(ExportInventorySnapshotRequest) returns (ExportInventorySnapshotResponse);
   rpc ManageGrantBinding(ManageGrantBindingRequest) returns (ManageGrantBindingResponse);
+  rpc GetCapacitySignal(GetCapacitySignalRequest) returns (GetCapacitySignalResponse);
 }
 
 message GetReservationStatusRequest {
@@ -108,4 +109,17 @@ message ManageGrantBindingResponse {
   string outcome = 4;
   int64 epoch = 5;
   int64 sequence = 6;
+}
+
+message GetCapacitySignalRequest {
+  repeated string performance_ids = 1;
+}
+
+message GetCapacitySignalResponse {
+  int32 available_stock_estimate = 1;
+  int64 max_journal_lag = 2;
+  bool backpressure_active = 3;
+  int64 p95_reserve_latency_ms = 4;
+  int64 measured_at_epoch_ms = 5;
+  bool all_fenced_or_cancelled = 6;
 }

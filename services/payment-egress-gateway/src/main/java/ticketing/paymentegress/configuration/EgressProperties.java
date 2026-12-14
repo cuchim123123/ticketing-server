@@ -22,8 +22,14 @@ public record EgressProperties(
         providerAllowedHosts == null ? Map.of() : Map.copyOf(providerAllowedHosts);
   }
 
+  private static final int DEFAULT_MAX_RESPONSE_BYTES = 1_048_576;
+  private static final int HARD_MAX_RESPONSE_BYTES = 2_097_152;
+
   public int effectiveMaxResponseBytes() {
-    return (maxResponseBytes == null || maxResponseBytes < 1024) ? 1_048_576 : maxResponseBytes;
+    if (maxResponseBytes == null || maxResponseBytes < 1024) {
+      return DEFAULT_MAX_RESPONSE_BYTES;
+    }
+    return Math.min(HARD_MAX_RESPONSE_BYTES, maxResponseBytes);
   }
 
   @Override

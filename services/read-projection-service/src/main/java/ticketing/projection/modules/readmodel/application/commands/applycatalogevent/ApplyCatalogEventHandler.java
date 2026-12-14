@@ -24,16 +24,19 @@ public final class ApplyCatalogEventHandler {
           if (command.eventId() != null && !store.markEventProcessedOnce(command.eventId())) {
             return new ApplyCatalogEventResult(command.sourceEventId(), false, true, gen);
           }
-          boolean applied =
-              store.upsertEventListing(
-                  gen,
-                  new EventListingView(
-                      command.sourceEventId(),
-                      command.slug(),
-                      command.title(),
-                      command.status(),
-                      command.sourceVersion(),
-                      now));
+          EventListingView listing =
+              new EventListingView(
+                  command.sourceEventId(),
+                  command.slug(),
+                  command.title(),
+                  command.status(),
+                  command.sourceVersion(),
+                  now);
+          boolean applied = store.upsertEventListing(gen, listing);
+          store
+              .activeShadowGeneration()
+              .filter(shadowGen -> shadowGen != gen)
+              .ifPresent(shadowGen -> store.upsertEventListing(shadowGen, listing));
           return new ApplyCatalogEventResult(command.sourceEventId(), applied, false, gen);
         });
   }

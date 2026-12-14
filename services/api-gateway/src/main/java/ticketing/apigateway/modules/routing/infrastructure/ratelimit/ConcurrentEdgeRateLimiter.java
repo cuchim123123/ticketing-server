@@ -7,26 +7,47 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import ticketing.apigateway.modules.routing.application.ports.outbound.RateLimiterPort;
 
-/** Lock-free concurrent per-key edge rate limiter with bounded cardinality eviction. */
+/**
+ * Lock-free concurrent per-key edge rate limiter with bounded cardinality eviction and overflow
+ * bucket isolation (AUD-27: spoofed high-cardinality floods never wipe active hot-key counters).
+ */
 public final class ConcurrentEdgeRateLimiter implements RateLimiterPort {
-  private static final int MAX_TRACKED_KEYS = 16_384;
+  private static final int MAX_TRACKED_KEYS = 65_536;
 
   private final int permitsPerMinute;
+  private final int maxTrackedKeys;
   private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>(512);
+  private final Bucket overflowBucket = new Bucket(0L);
   private final AtomicLong lastSweepMinute = new AtomicLong(0L);
 
   public ConcurrentEdgeRateLimiter(int permitsPerMinute) {
+    this(permitsPerMinute, MAX_TRACKED_KEYS);
+  }
+
+  public ConcurrentEdgeRateLimiter(int permitsPerMinute, int maxTrackedKeys) {
     if (permitsPerMinute <= 0) {
       throw new IllegalArgumentException("permitsPerMinute must be positive");
     }
+    if (maxTrackedKeys <= 0) {
+      throw new IllegalArgumentException("maxTrackedKeys must be positive");
+    }
     this.permitsPerMinute = permitsPerMinute;
+    this.maxTrackedKeys = maxTrackedKeys;
   }
 
   @Override
   public boolean tryAcquire(String key, Instant now) {
     long minuteBucket = now.getEpochSecond() / 60L;
-    if (buckets.size() > MAX_TRACKED_KEYS) {
+    Bucket existing = buckets.get(key);
+    if (existing != null) {
+      return existing.tryAcquire(minuteBucket, permitsPerMinute);
+    }
+    if (buckets.size() >= maxTrackedKeys) {
       evictExpired(minuteBucket);
+      if (buckets.size() >= maxTrackedKeys) {
+        // Isolate unknown flood keys in a shared overflow bucket instead of clearing active keys.
+        return overflowBucket.tryAcquire(minuteBucket, permitsPerMinute);
+      }
     }
     Bucket bucket = buckets.computeIfAbsent(key, k -> new Bucket(minuteBucket));
     return bucket.tryAcquire(minuteBucket, permitsPerMinute);
@@ -41,9 +62,6 @@ public final class ConcurrentEdgeRateLimiter implements RateLimiterPort {
       if (entry.getValue().minute.get() < currentMinute) {
         buckets.remove(entry.getKey(), entry.getValue());
       }
-    }
-    if (buckets.size() > MAX_TRACKED_KEYS) {
-      buckets.clear();
     }
   }
 

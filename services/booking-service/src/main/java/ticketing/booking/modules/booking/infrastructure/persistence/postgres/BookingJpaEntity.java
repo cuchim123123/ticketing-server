@@ -69,6 +69,9 @@ public class BookingJpaEntity {
   @Column(name = "check_in_closes_at", nullable = false)
   private Instant checkInClosesAt;
 
+  @Column(name = "last_sellable_at")
+  private Instant lastSellableAt;
+
   @Column(name = "payment_session_id")
   private UUID paymentSessionId;
 
@@ -110,6 +113,7 @@ public class BookingJpaEntity {
       boolean cancellationEnabled,
       Instant cancellationDeadline,
       Instant checkInClosesAt,
+      Instant lastSellableAt,
       UUID paymentSessionId,
       UUID releaseAuthorizationId,
       Instant availableVerifiedAt,
@@ -135,6 +139,7 @@ public class BookingJpaEntity {
     this.cancellationEnabled = cancellationEnabled;
     this.cancellationDeadline = cancellationDeadline;
     this.checkInClosesAt = checkInClosesAt;
+    this.lastSellableAt = lastSellableAt;
     this.paymentSessionId = paymentSessionId;
     this.releaseAuthorizationId = releaseAuthorizationId;
     this.availableVerifiedAt = availableVerifiedAt;
@@ -223,12 +228,32 @@ public class BookingJpaEntity {
     return cancellationEnabled;
   }
 
+  public void setCancellationEnabled(boolean cancellationEnabled) {
+    this.cancellationEnabled = cancellationEnabled;
+  }
+
   public Instant getCancellationDeadline() {
     return cancellationDeadline;
   }
 
+  public void setCancellationDeadline(Instant cancellationDeadline) {
+    this.cancellationDeadline = cancellationDeadline;
+  }
+
   public Instant getCheckInClosesAt() {
     return checkInClosesAt;
+  }
+
+  public void setCheckInClosesAt(Instant checkInClosesAt) {
+    this.checkInClosesAt = checkInClosesAt;
+  }
+
+  public Instant getLastSellableAt() {
+    return lastSellableAt;
+  }
+
+  public void setLastSellableAt(Instant lastSellableAt) {
+    this.lastSellableAt = lastSellableAt;
   }
 
   public UUID getPaymentSessionId() {

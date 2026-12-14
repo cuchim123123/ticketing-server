@@ -22,6 +22,26 @@ public final class BookingEventPayloadFactory {
       UUID releaseAuthorizationId,
       String providerRefundReference,
       String reason) {
+    return buildCanonicalBookingEvent(
+        saved,
+        occurredAt,
+        includeLines,
+        availableVerifiedAt,
+        releaseAuthorizationId,
+        providerRefundReference,
+        reason,
+        null);
+  }
+
+  public static String buildCanonicalBookingEvent(
+      Booking saved,
+      Instant occurredAt,
+      boolean includeLines,
+      Instant availableVerifiedAt,
+      UUID releaseAuthorizationId,
+      String providerRefundReference,
+      String reason,
+      Boolean stillSellable) {
     StringBuilder sb = new StringBuilder(512);
     sb.append("{\"bookingId\":\"").append(saved.id()).append('"');
     sb.append(",\"reservationId\":\"").append(saved.reservationId()).append('"');
@@ -48,6 +68,9 @@ public final class BookingEventPayloadFactory {
     }
     if (releaseAuthorizationId != null) {
       sb.append(",\"releaseAuthorizationId\":\"").append(releaseAuthorizationId).append('"');
+    }
+    if (stillSellable != null) {
+      sb.append(",\"stillSellable\":").append(stillSellable);
     }
     if (providerRefundReference != null) {
       sb.append(",\"providerRefundReference\":\"")

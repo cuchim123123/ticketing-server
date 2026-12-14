@@ -99,6 +99,17 @@ public final class User {
     return true;
   }
 
+  public boolean suspend(Instant now) {
+    Objects.requireNonNull(now, "now must not be null");
+    if (status == UserStatus.SUSPENDED) {
+      return false;
+    }
+    this.status = UserStatus.SUSPENDED;
+    this.eligibilityVersion++;
+    this.updatedAt = now;
+    return true;
+  }
+
   public void ensureActive() {
     if (status != UserStatus.ACTIVE) {
       throw new IdentityDomainException("User account is not active");

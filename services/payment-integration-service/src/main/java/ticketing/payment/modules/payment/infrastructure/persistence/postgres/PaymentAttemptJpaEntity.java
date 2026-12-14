@@ -24,7 +24,7 @@ public class PaymentAttemptJpaEntity {
   @Column(name = "attempt_number", nullable = false)
   private int attemptNumber;
 
-  @Column(name = "idempotency_key", nullable = false, unique = true, length = 128)
+  @Column(name = "idempotency_key", nullable = false, length = 128)
   private String idempotencyKey;
 
   @Column(name = "provider_reference", length = 256)

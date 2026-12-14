@@ -21,6 +21,7 @@ import ticketing.projection.modules.readmodel.application.ports.outbound.Project
 public final class InMemoryGenerationProjectionStore implements ProjectionStorePort {
   private final AtomicLong activeGen = new AtomicLong(1L);
   private final AtomicLong maxAllocatedGen = new AtomicLong(1L);
+  private final AtomicLong activeShadowGen = new AtomicLong(0L);
   private final Set<UUID> processedEvents = ConcurrentHashMap.newKeySet();
   private final Map<Long, GenerationBucket> buckets = new ConcurrentHashMap<>();
   private final Map<UUID, Long> privacyTombstones = new ConcurrentHashMap<>();
@@ -38,6 +39,12 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
   @Override
   public long activeGeneration() {
     return activeGen.get();
+  }
+
+  @Override
+  public Optional<Long> activeShadowGeneration() {
+    long shadow = activeShadowGen.get();
+    return shadow > activeGen.get() ? Optional.of(shadow) : Optional.empty();
   }
 
   @Override
@@ -285,6 +292,40 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
   }
 
   @Override
+  public void mirrorBookingProjection(
+      long generation,
+      UUID bookingId,
+      UUID customerId,
+      String bookingStatus,
+      String paymentStatus,
+      String fulfillmentStatus,
+      long latestSequence,
+      long sourceVersion,
+      Instant occurredAt) {
+    List<BookingStreamEvent> recent =
+        listBookingEventsAfter(bookingId, Math.max(0L, latestSequence - 20L));
+    bucket(generation)
+        .bookings
+        .compute(
+            bookingId,
+            (k, existing) -> {
+              if (existing != null && sourceVersion < existing.sourceVersion()) {
+                return existing;
+              }
+              return new BookingProjectionView(
+                  bookingId,
+                  customerId,
+                  bookingStatus,
+                  paymentStatus,
+                  fulfillmentStatus,
+                  latestSequence,
+                  sourceVersion,
+                  occurredAt,
+                  recent);
+            });
+  }
+
+  @Override
   public Optional<BookingProjectionView> findBookingProjection(long generation, UUID bookingId) {
     return Optional.ofNullable(bucket(generation).bookings.get(bookingId));
   }
@@ -304,6 +345,7 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
   public long allocateShadowGeneration() {
     long next = maxAllocatedGen.incrementAndGet();
     buckets.put(next, new GenerationBucket());
+    activeShadowGen.set(next);
     return next;
   }
 
@@ -325,6 +367,12 @@ public final class InMemoryGenerationProjectionStore implements ProjectionStoreP
       throw new IllegalArgumentException("Unknown shadow generation: " + shadowGeneration);
     }
     activeGen.set(shadowGeneration);
+    activeShadowGen.compareAndSet(shadowGeneration, 0L);
+  }
+
+  @Override
+  public void abortShadowGeneration(long shadowGeneration) {
+    activeShadowGen.compareAndSet(shadowGeneration, 0L);
   }
 
   private GenerationBucket bucket(long generation) {

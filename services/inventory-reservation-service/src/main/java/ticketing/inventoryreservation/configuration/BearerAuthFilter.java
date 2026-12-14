@@ -9,10 +9,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.springframework.web.filter.OncePerRequestFilter;
 import ticketing.inventoryreservation.modules.inventory.application.models.AuthenticatedCaller;
 import ticketing.inventoryreservation.modules.inventory.application.ports.outbound.CallerContextPort;
@@ -21,10 +23,17 @@ public final class BearerAuthFilter extends OncePerRequestFilter implements Call
   private static final ThreadLocal<AuthenticatedCaller> CURRENT_CALLER = new ThreadLocal<>();
 
   private final RsaJwtVerifier jwtVerifier;
+  private final IdentityRevocationChecker revocationTracker;
   private final Clock clock;
 
   public BearerAuthFilter(RsaJwtVerifier jwtVerifier, Clock clock) {
+    this(jwtVerifier, null, clock);
+  }
+
+  public BearerAuthFilter(
+      RsaJwtVerifier jwtVerifier, IdentityRevocationChecker revocationTracker, Clock clock) {
     this.jwtVerifier = Objects.requireNonNull(jwtVerifier, "jwtVerifier required");
+    this.revocationTracker = revocationTracker;
     this.clock = Objects.requireNonNull(clock, "clock required");
   }
 
@@ -53,13 +62,23 @@ public final class BearerAuthFilter extends OncePerRequestFilter implements Call
       writeError(response, 401, "UNAUTHORIZED", "Bearer token required");
       return;
     }
+    Instant now = clock.instant();
     Optional<RsaJwtVerifier.VerifiedPrincipal> verified =
-        jwtVerifier.verify(header.substring(7).trim(), clock.instant());
+        jwtVerifier.verify(header.substring(7).trim(), now);
     if (verified.isEmpty()) {
       writeError(response, 401, "UNAUTHORIZED", "Invalid or expired bearer token");
       return;
     }
     RsaJwtVerifier.VerifiedPrincipal actor = verified.get();
+    if (revocationTracker != null
+        && revocationTracker.isUserRevoked(actor.userId(), actor.eligibilityVersion(), now)) {
+      writeError(
+          response,
+          403,
+          "ACCOUNT_REVOKED_OR_STALE",
+          "User session has been revoked or eligibility superseded");
+      return;
+    }
     String path = request.getRequestURI();
     if (path.startsWith("/api/v1/internal/") && !actor.roles().contains("INTERNAL_SERVICE")) {
       writeError(response, 403, "FORBIDDEN", "INTERNAL_SERVICE role required");
@@ -69,12 +88,16 @@ public final class BearerAuthFilter extends OncePerRequestFilter implements Call
       writeError(response, 403, "FORBIDDEN", "ORGANIZER_ADMIN role required");
       return;
     }
+    Set<String> activeGroups =
+        revocationTracker == null
+            ? actor.groups()
+            : revocationTracker.filterActiveGroups(actor.userId(), actor.groups(), now);
     AuthenticatedCaller caller =
         new AuthenticatedCaller(
             actor.userId(),
             actor.roles(),
             actor.expiresAt(),
-            actor.groups(),
+            activeGroups,
             actor.campaignId(),
             actor.scope());
     Principal principal = () -> actor.userId().toString();

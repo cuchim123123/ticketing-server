@@ -351,7 +351,10 @@ public final class ProjectionAuthAndSseFilter extends OncePerRequestFilter {
         out.write("event: snapshot\n");
         out.write("data: " + objectMapper.writeValueAsString(result.snapshot()) + "\n\n");
 
-        long watermark = requestedAfterSeq;
+        // On initial connect (no Last-Event-ID), start live watermark at snapshotSeq so earlier
+        // historical events 1..snapshotSeq are never replayed backwards; on reconnect with
+        // Last-Event-ID: N, replay strictly > N monotonically (AUD-26).
+        long watermark = requestedAfterSeq > 0L ? requestedAfterSeq : snapshotSeq;
         for (BookingStreamEvent missed : result.missedEvents()) {
           if (missed.sequence() > watermark) {
             writeEvent(out, missed);

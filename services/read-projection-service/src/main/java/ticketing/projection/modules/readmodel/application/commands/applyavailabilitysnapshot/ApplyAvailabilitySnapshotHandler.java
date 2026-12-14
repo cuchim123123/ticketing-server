@@ -52,17 +52,20 @@ public final class ApplyAvailabilitySnapshotHandler {
               if (command.eventId() != null && !store.markEventProcessedOnce(command.eventId())) {
                 return new TxOutcome(true, 0, false, null);
               }
-              boolean applied =
-                  store.upsertOfferAvailability(
-                      gen,
-                      new OfferAvailabilityView(
-                          command.performanceId(),
-                          command.offerId(),
-                          command.categoryId(),
-                          command.inventorySourceType(),
-                          available,
-                          command.sourceVersion(),
-                          now));
+              OfferAvailabilityView availView =
+                  new OfferAvailabilityView(
+                      command.performanceId(),
+                      command.offerId(),
+                      command.categoryId(),
+                      command.inventorySourceType(),
+                      available,
+                      command.sourceVersion(),
+                      now);
+              boolean applied = store.upsertOfferAvailability(gen, availView);
+              store
+                  .activeShadowGeneration()
+                  .filter(shadowGen -> shadowGen != gen)
+                  .ifPresent(shadowGen -> store.upsertOfferAvailability(shadowGen, availView));
               ProjectionOutboxTask task = null;
               if (applied) {
                 String payload =

@@ -147,6 +147,25 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   }
 
   @Override
+  public Optional<Long> activeShadowGeneration() {
+    ClientSession session = activeSession.get();
+    MongoCollection<Document> meta = db.getCollection("projection_meta");
+    Document doc =
+        session != null
+            ? meta.find(session, Filters.eq("_id", "generations")).first()
+            : meta.find(Filters.eq("_id", "generations")).first();
+    if (doc == null) {
+      return Optional.empty();
+    }
+    Long shadow = doc.getLong("activeShadowGeneration");
+    Long active = doc.getLong("activeGeneration");
+    if (shadow == null || (active != null && shadow <= active)) {
+      return Optional.empty();
+    }
+    return Optional.of(shadow);
+  }
+
+  @Override
   public boolean markEventProcessedOnce(UUID eventId) {
     ClientSession session = activeSession.get();
     MongoCollection<Document> inbox = db.getCollection("projection_inbox");
@@ -519,6 +538,54 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
   }
 
   @Override
+  public void mirrorBookingProjection(
+      long generation,
+      UUID bookingId,
+      UUID customerId,
+      String bookingStatus,
+      String paymentStatus,
+      String fulfillmentStatus,
+      long latestSequence,
+      long sourceVersion,
+      Instant occurredAt) {
+    ClientSession session = activeSession.get();
+    MongoCollection<Document> bookings = db.getCollection("projection_bookings");
+    String bkKey = generation + ":" + bookingId;
+    Document existing =
+        session != null
+            ? bookings.find(session, Filters.eq("_id", bkKey)).first()
+            : bookings.find(Filters.eq("_id", bkKey)).first();
+    if (existing != null && existing.getLong("sourceVersion") > sourceVersion) {
+      return;
+    }
+    List<BookingStreamEvent> recent =
+        listBookingEventsAfter(bookingId, Math.max(0L, latestSequence - 20L));
+    BookingProjectionView view =
+        new BookingProjectionView(
+            bookingId,
+            customerId,
+            bookingStatus,
+            paymentStatus,
+            fulfillmentStatus,
+            latestSequence,
+            sourceVersion,
+            occurredAt,
+            recent);
+    Document bkDoc =
+        new Document("_id", bkKey)
+            .append("generation", generation)
+            .append("bookingId", bookingId.toString())
+            .append("sourceVersion", sourceVersion)
+            .append("payloadJson", toJson(view));
+    if (session != null) {
+      bookings.replaceOne(
+          session, Filters.eq("_id", bkKey), bkDoc, new ReplaceOptions().upsert(true));
+    } else {
+      bookings.replaceOne(Filters.eq("_id", bkKey), bkDoc, new ReplaceOptions().upsert(true));
+    }
+  }
+
+  @Override
   public Optional<BookingProjectionView> findBookingProjection(long generation, UUID bookingId) {
     ClientSession session = activeSession.get();
     MongoCollection<Document> col = db.getCollection("projection_bookings");
@@ -551,13 +618,16 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
 
   @Override
   public long allocateShadowGeneration() {
+    MongoCollection<Document> meta = db.getCollection("projection_meta");
     Document updated =
-        db.getCollection("projection_meta")
-            .findOneAndUpdate(
-                Filters.eq("_id", "generations"),
-                Updates.inc("nextShadowGeneration", 1L),
-                new FindOneAndUpdateOptions().returnDocument(ReturnDocument.BEFORE));
-    return updated == null ? 2L : updated.getLong("nextShadowGeneration");
+        meta.findOneAndUpdate(
+            Filters.eq("_id", "generations"),
+            Updates.inc("nextShadowGeneration", 1L),
+            new FindOneAndUpdateOptions().returnDocument(ReturnDocument.BEFORE));
+    long shadowGen = updated == null ? 2L : updated.getLong("nextShadowGeneration");
+    meta.updateOne(
+        Filters.eq("_id", "generations"), Updates.set("activeShadowGeneration", shadowGen));
+    return shadowGen;
   }
 
   @Override
@@ -598,7 +668,19 @@ public final class MongoGenerationProjectionStore implements ProjectionStorePort
         .updateOne(
             Filters.and(
                 Filters.eq("_id", "generations"), Filters.lt("activeGeneration", shadowGeneration)),
-            Updates.set("activeGeneration", shadowGeneration));
+            Updates.combine(
+                Updates.set("activeGeneration", shadowGeneration),
+                Updates.unset("activeShadowGeneration")));
+  }
+
+  @Override
+  public void abortShadowGeneration(long shadowGeneration) {
+    db.getCollection("projection_meta")
+        .updateOne(
+            Filters.and(
+                Filters.eq("_id", "generations"),
+                Filters.eq("activeShadowGeneration", shadowGeneration)),
+            Updates.unset("activeShadowGeneration"));
   }
 
   private boolean conditionalMonotonicUpsert(

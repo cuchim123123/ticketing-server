@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import ticketing.booking.modules.booking.application.models.BookingEventPayloadFactory;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingIdGenerator;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
 import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
@@ -59,7 +60,7 @@ public final class SweepCheckInCloseExceptionsHandler {
                     || now.isBefore(booking.checkInClosesAt())) {
                   continue;
                 }
-                booking.requestExceptionalUnavailableRefund(now);
+                booking.beginExceptionalCloseCancellation(now);
                 Booking saved = repository.save(booking);
                 if (repository.findCancellationIntent(saved.id()).isEmpty()) {
                   repository.saveCancellationIntent(
@@ -75,8 +76,8 @@ public final class SweepCheckInCloseExceptionsHandler {
                 messaging.appendTimeline(
                     idGenerator.nextId(),
                     saved.id(),
-                    "EXCEPTIONAL_UNAVAILABLE_REFUND_TRIGGERED",
-                    "Cutoff K reached without verified AVAILABLE tickets; blocking entitlement and triggering full refund (CV-21)",
+                    "EXCEPTIONAL_UNAVAILABLE_BLOCK_REQUESTED",
+                    "Cutoff K reached without verified AVAILABLE tickets; requesting irreversible entitlement block before refund (CV-10/CV-21)",
                     now);
                 String blockPayload =
                     "{\"bookingId\":\""
@@ -99,45 +100,19 @@ public final class SweepCheckInCloseExceptionsHandler {
                     opId,
                     blockPayload,
                     now);
-                String refundPayload =
-                    "{\"bookingId\":\""
-                        + saved.id()
-                        + "\",\"reservationId\":\""
-                        + saved.reservationId()
-                        + "\",\"performanceId\":\""
-                        + saved.performanceId()
-                        + "\",\"amountMinor\":"
-                        + saved.totalAmountMinor()
-                        + ",\"amountMinorUnits\":"
-                        + saved.totalAmountMinor()
-                        + ",\"currency\":\""
-                        + saved.currency()
-                        + "\",\"reason\":\"UNAVAILABLE_BEFORE_K\"}";
                 messaging.enqueueOutbox(
                     idGenerator.nextId(),
                     "Booking",
                     saved.id(),
                     saved.version(),
-                    "RequestFullRefund",
-                    "SQS",
-                    "payment.commands.fifo",
-                    "booking:" + saved.id(),
+                    "BookingCancellationPending",
+                    "KAFKA",
+                    "ticketing.booking.events.v1",
+                    saved.id().toString(),
                     idGenerator.nextId(),
                     opId,
-                    refundPayload,
-                    now);
-                messaging.enqueueOutbox(
-                    idGenerator.nextId(),
-                    "Booking",
-                    saved.id(),
-                    saved.version(),
-                    "RestoreOrRetireInventory",
-                    "SQS",
-                    "inventory.commands.fifo",
-                    "reservation:" + saved.reservationId(),
-                    idGenerator.nextId(),
-                    opId,
-                    refundPayload,
+                    BookingEventPayloadFactory.buildCanonicalBookingEvent(
+                        saved, now, false, null, null, null, "NO_USABLE_ENTITLEMENT_BEFORE_K"),
                     now);
                 count++;
               }

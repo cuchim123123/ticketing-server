@@ -55,6 +55,8 @@ import ticketing.booking.modules.booking.application.commands.sweepcheckinclosee
 import ticketing.booking.modules.booking.application.commands.sweepcheckincloseexceptions.SweepCheckInCloseExceptionsHandler;
 import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsCommand;
 import ticketing.booking.modules.booking.application.commands.sweepexpiredcheckouts.SweepExpiredCheckoutsHandler;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingMessagingPort;
+import ticketing.booking.modules.booking.application.ports.outbound.BookingRepository;
 import ticketing.booking.modules.booking.domain.valueobjects.BookingLine;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingInboxDeadLetterJpaEntity;
 import ticketing.booking.modules.booking.infrastructure.persistence.postgres.BookingKafkaOutboxCursorJpaEntity;
@@ -123,6 +125,8 @@ public final class BookingMessagingRuntimeWorker {
   private final HandleRefundSettledHandler refundSettledHandler;
   private final SweepExpiredCheckoutsHandler sweepExpiredCheckoutsHandler;
   private final SweepCheckInCloseExceptionsHandler sweepCheckInCloseExceptionsHandler;
+  private final java.util.Optional<BookingRepository> bookingRepository;
+  private final java.util.Optional<BookingMessagingPort> bookingMessagingPort;
   private final SqsClient sqsClient;
   private final KafkaTemplate<String, String> kafkaTemplate;
   private final ObjectMapper objectMapper;
@@ -143,6 +147,7 @@ public final class BookingMessagingRuntimeWorker {
       boolean cancellationEnabled,
       Instant cancellationDeadline,
       Instant checkInClosesAt,
+      Instant lastSellableAt,
       Instant expiresAt) {}
 
   private record ClaimedSqsGroup(
@@ -196,6 +201,68 @@ public final class BookingMessagingRuntimeWorker {
       String repliesQueueName,
       String eventsTopic,
       String catalogBaseUrl) {
+    this(
+        enabled,
+        kafkaRelayEnabled,
+        holderId,
+        outboxRepository,
+        sqsCursorRepository,
+        kafkaOutboxRepository,
+        kafkaCursorRepository,
+        groupBarrierRepository,
+        retryStateRepository,
+        deadLetterRepository,
+        leaseRepository,
+        transactions,
+        materializeHandler,
+        paymentOutcomeHandler,
+        entitlementResultHandler,
+        organizerCancellationHandler,
+        refundSettledHandler,
+        sweepExpiredCheckoutsHandler,
+        sweepCheckInCloseExceptionsHandler,
+        null,
+        null,
+        sqsClient,
+        kafkaTemplate,
+        objectMapper,
+        clock,
+        commandsQueueName,
+        repliesQueueName,
+        eventsTopic,
+        catalogBaseUrl);
+  }
+
+  public BookingMessagingRuntimeWorker(
+      boolean enabled,
+      boolean kafkaRelayEnabled,
+      String holderId,
+      SpringDataBookingOutboxRepository outboxRepository,
+      SpringDataBookingOutboxGroupCursorRepository sqsCursorRepository,
+      SpringDataBookingKafkaOutboxRepository kafkaOutboxRepository,
+      SpringDataBookingKafkaOutboxCursorRepository kafkaCursorRepository,
+      SpringDataBookingInboxGroupBarrierRepository groupBarrierRepository,
+      SpringDataBookingInboxRetryStateRepository retryStateRepository,
+      SpringDataBookingInboxDeadLetterRepository deadLetterRepository,
+      SpringDataBookingSchedulerLeaseRepository leaseRepository,
+      TransactionRunner transactions,
+      MaterializeBookingHandler materializeHandler,
+      ApplyPaymentOutcomeHandler paymentOutcomeHandler,
+      HandleEntitlementResultHandler entitlementResultHandler,
+      HandleOrganizerCancellationHandler organizerCancellationHandler,
+      HandleRefundSettledHandler refundSettledHandler,
+      SweepExpiredCheckoutsHandler sweepExpiredCheckoutsHandler,
+      SweepCheckInCloseExceptionsHandler sweepCheckInCloseExceptionsHandler,
+      BookingRepository bookingRepository,
+      BookingMessagingPort bookingMessagingPort,
+      SqsClient sqsClient,
+      KafkaTemplate<String, String> kafkaTemplate,
+      ObjectMapper objectMapper,
+      Clock clock,
+      String commandsQueueName,
+      String repliesQueueName,
+      String eventsTopic,
+      String catalogBaseUrl) {
     this.enabled = enabled;
     this.kafkaRelayEnabled = kafkaRelayEnabled;
     this.holderId =
@@ -234,6 +301,8 @@ public final class BookingMessagingRuntimeWorker {
     this.sweepCheckInCloseExceptionsHandler =
         Objects.requireNonNull(
             sweepCheckInCloseExceptionsHandler, "sweepCheckInCloseExceptionsHandler required");
+    this.bookingRepository = java.util.Optional.ofNullable(bookingRepository);
+    this.bookingMessagingPort = java.util.Optional.ofNullable(bookingMessagingPort);
     this.sqsClient = Objects.requireNonNull(sqsClient, "sqsClient required");
     this.kafkaTemplate = Objects.requireNonNull(kafkaTemplate, "kafkaTemplate required");
     this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper required").copy();
@@ -646,12 +715,14 @@ public final class BookingMessagingRuntimeWorker {
         }
         case "BookingTicketsAvailable",
             "BookingEntitlementBlocked",
+            "BookingCancellationRejected",
             "BookingTicketsUnavailableAfterClose",
             "EntitlementResult" -> {
           UUID bookingId = UUID.fromString(payload.path("bookingId").asText());
           String defaultResultType =
               switch (type) {
                 case "BookingTicketsAvailable" -> "AVAILABLE";
+                case "BookingCancellationRejected" -> "CANCELLATION_REJECTED";
                 case "BookingTicketsUnavailableAfterClose" -> "UNAVAILABLE_AFTER_CLOSE";
                 default -> "BLOCKED";
               };
@@ -668,6 +739,57 @@ public final class BookingMessagingRuntimeWorker {
           entitlementResultHandler.handle(
               new HandleEntitlementResultCommand(
                   bookingId, msgId, opId, resultType, verifiedAt, reason));
+          return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
+        }
+        case "UpdatePerformanceDeadlines" -> {
+          UUID perfId = UUID.fromString(payload.path("performanceId").asText());
+          Instant lastSellableAt =
+              payload.hasNonNull("lastSellableAt")
+                      && !payload.get("lastSellableAt").asText().isBlank()
+                  ? Instant.parse(payload.get("lastSellableAt").asText())
+                  : null;
+          Instant checkInClosesAt =
+              payload.hasNonNull("checkInClosesAt")
+                      && !payload.get("checkInClosesAt").asText().isBlank()
+                  ? Instant.parse(payload.get("checkInClosesAt").asText())
+                  : null;
+          Boolean cancellationEnabled =
+              payload.hasNonNull("cancellationEnabled")
+                  ? payload.get("cancellationEnabled").asBoolean()
+                  : null;
+          Instant cancellationDeadline =
+              payload.hasNonNull("cancellationDeadline")
+                      && !payload.get("cancellationDeadline").asText().isBlank()
+                  ? Instant.parse(payload.get("cancellationDeadline").asText())
+                  : null;
+          Instant now = clock.instant();
+          final UUID finalMsgId = msgId;
+          transactions.execute(
+              () -> {
+                if (bookingMessagingPort.isPresent()
+                    && !bookingMessagingPort
+                        .get()
+                        .recordInboxOnce(
+                            finalMsgId,
+                            "event-catalog-service",
+                            opId,
+                            "UpdatePerformanceDeadlines",
+                            now)) {
+                  return null;
+                }
+                bookingRepository.ifPresent(
+                    repo ->
+                        repo.updateActivePerformanceDeadlines(
+                            perfId,
+                            lastSellableAt,
+                            checkInClosesAt,
+                            cancellationEnabled,
+                            cancellationDeadline,
+                            now));
+                return null;
+              });
+          catalogTermsCache.remove(perfId);
+          sendCatalogRescheduleAck(perfId, opId);
           return new InboundOutcome(InboundDisposition.SUCCEEDED, msgId, type, "");
         }
         case "RefundSettled" -> {
@@ -889,15 +1011,18 @@ public final class BookingMessagingRuntimeWorker {
     boolean needsCatalogTerms =
         !payload.has("cancellationEnabled")
             || !payload.hasNonNull("eventId")
-            || !payload.hasNonNull("checkInClosesAt");
+            || !payload.hasNonNull("checkInClosesAt")
+            || !payload.hasNonNull("lastSellableAt");
     CachedCatalogTerms catalogTerms = needsCatalogTerms ? fetchCatalogTerms(perfId) : null;
 
     UUID eventId =
         payload.hasNonNull("eventId")
             ? UUID.fromString(payload.get("eventId").asText())
-            : (catalogTerms != null && catalogTerms.eventId() != null
-                ? catalogTerms.eventId()
-                : perfId);
+            : (catalogTerms != null ? catalogTerms.eventId() : null);
+    if (eventId == null) {
+      throw new IllegalStateException(
+          "Authoritative eventId unavailable from catalog for performance " + perfId);
+    }
     UUID campId = UUID.fromString(payload.path("campaignId").asText());
 
     String topCurrency = payload.path("currency").asText("");
@@ -945,10 +1070,14 @@ public final class BookingMessagingRuntimeWorker {
           "MaterializeBooking payload missing authoritative checkoutDeadline/expiresAt");
     }
 
+    if (!payload.has("cancellationEnabled") && catalogTerms == null) {
+      throw new IllegalStateException(
+          "Authoritative cancellation policy unavailable from catalog for performance " + perfId);
+    }
     boolean cancelEnabled =
         payload.has("cancellationEnabled")
             ? payload.path("cancellationEnabled").asBoolean(false)
-            : (catalogTerms != null && catalogTerms.cancellationEnabled());
+            : catalogTerms.cancellationEnabled();
     Instant cancelDeadline =
         payload.hasNonNull("cancellationDeadline")
             ? Instant.parse(payload.get("cancellationDeadline").asText())
@@ -956,9 +1085,15 @@ public final class BookingMessagingRuntimeWorker {
     Instant checkInClosesAt =
         payload.hasNonNull("checkInClosesAt")
             ? Instant.parse(payload.get("checkInClosesAt").asText())
-            : (catalogTerms != null && catalogTerms.checkInClosesAt() != null
-                ? catalogTerms.checkInClosesAt()
-                : checkoutDeadline.plusSeconds(7200L));
+            : (catalogTerms != null ? catalogTerms.checkInClosesAt() : null);
+    if (checkInClosesAt == null) {
+      throw new IllegalStateException(
+          "Authoritative checkInClosesAt unavailable from catalog for performance " + perfId);
+    }
+    Instant lastSellableAt =
+        payload.hasNonNull("lastSellableAt")
+            ? Instant.parse(payload.get("lastSellableAt").asText())
+            : (catalogTerms != null ? catalogTerms.lastSellableAt() : null);
 
     BookingLine first = lines.getFirst();
     return new MaterializeBookingCommand(
@@ -978,7 +1113,23 @@ public final class BookingMessagingRuntimeWorker {
         cancelEnabled,
         cancelDeadline,
         checkInClosesAt,
+        lastSellableAt,
         lines);
+  }
+
+  private void sendCatalogRescheduleAck(UUID perfId, UUID opId) throws JsonProcessingException {
+    Map<String, Object> ack = new LinkedHashMap<>();
+    ack.put("replyType", "RescheduleBarrierAck");
+    ack.put("aggregateId", perfId.toString());
+    ack.put("participant", "BOOKING");
+    ack.put("operationId", opId.toString());
+    sqsClient.sendMessage(
+        SendMessageRequest.builder()
+            .queueUrl(queueUrl("catalog-replies.fifo"))
+            .messageGroupId(perfId.toString())
+            .messageDeduplicationId("resched-ack-bk-" + perfId + "-" + opId)
+            .messageBody(objectMapper.writeValueAsString(ack))
+            .build());
   }
 
   private CachedCatalogTerms fetchCatalogTerms(UUID performanceId) {
@@ -1021,9 +1172,18 @@ public final class BookingMessagingRuntimeWorker {
           perf.hasNonNull("checkInClosesAt") && !perf.get("checkInClosesAt").asText().isBlank()
               ? Instant.parse(perf.get("checkInClosesAt").asText())
               : null;
+      Instant lastSellableAt =
+          perf.hasNonNull("lastSellableAt") && !perf.get("lastSellableAt").asText().isBlank()
+              ? Instant.parse(perf.get("lastSellableAt").asText())
+              : null;
       CachedCatalogTerms fresh =
           new CachedCatalogTerms(
-              evId, cancelEnabled, cancelDeadline, checkInClosesAt, now.plusSeconds(60L));
+              evId,
+              cancelEnabled,
+              cancelDeadline,
+              checkInClosesAt,
+              lastSellableAt,
+              now.plusSeconds(60L));
       if (catalogTermsCache.size() > 1024) {
         catalogTermsCache.clear();
       }

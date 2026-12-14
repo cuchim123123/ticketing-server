@@ -11,8 +11,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import ticketing.admission.modules.waitingroom.application.exceptions.DuplicateActiveQueueEntryException;
 import ticketing.admission.modules.waitingroom.application.ports.outbound.WaitingRoomRepository;
 import ticketing.admission.modules.waitingroom.domain.aggregates.WaitingRoom;
 import ticketing.admission.modules.waitingroom.domain.entities.AdmissionGrant;
@@ -123,6 +125,8 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
                   room.servedPosition(),
                   room.nextRank(),
                   room.effectiveRevision(),
+                  room.visibility(),
+                  String.join(",", room.eligibleGroupIds()),
                   room.version(),
                   room.createdAt(),
                   room.updatedAt()));
@@ -160,10 +164,22 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
   }
 
   @Override
+  public List<UUID> findPerformanceIdsByCampaignId(UUID campaignId) {
+    return roomRepository.findPerformanceIdsByCampaignId(campaignId).stream()
+        .map(UUID::fromString)
+        .toList();
+  }
+
+  @Override
   public List<UUID> findCampaignIdsByPerformanceId(UUID performanceId) {
     return roomRepository.findCampaignIdsByPerformanceId(performanceId).stream()
         .map(UUID::fromString)
         .toList();
+  }
+
+  @Override
+  public long allocateNextRankAtomically(UUID campaignId, Instant now) {
+    return roomRepository.allocateNextRankAtomically(campaignId, now);
   }
 
   @Override
@@ -204,18 +220,23 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
     QueueEntryJpaEntity existing = entryRepository.findById(entry.id()).orElse(null);
     QueueEntryJpaEntity saved;
     if (existing == null) {
-      saved =
-          entryRepository.saveAndFlush(
-              new QueueEntryJpaEntity(
-                  entry.id(),
-                  entry.campaignId(),
-                  entry.customerId(),
-                  entry.status().name(),
-                  entry.prequeueMember(),
-                  entry.joinedAt(),
-                  entry.assignedRank(),
-                  entry.version(),
-                  entry.updatedAt()));
+      try {
+        saved =
+            entryRepository.saveAndFlush(
+                new QueueEntryJpaEntity(
+                    entry.id(),
+                    entry.campaignId(),
+                    entry.customerId(),
+                    entry.status().name(),
+                    entry.prequeueMember(),
+                    entry.joinedAt(),
+                    entry.assignedRank(),
+                    entry.version(),
+                    entry.updatedAt()));
+      } catch (DataIntegrityViolationException ex) {
+        throw new DuplicateActiveQueueEntryException(
+            "Concurrent active queue entry for campaign " + entry.campaignId(), ex);
+      }
     } else {
       if (existing.getVersion() != entry.version()) {
         throw new ObjectOptimisticLockingFailureException(QueueEntryJpaEntity.class, entry.id());
@@ -315,6 +336,7 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
 
   @Override
   public int revokeActiveGrantsForCampaign(UUID campaignId, Instant now) {
+    bindingRepository.markBindingsRevokePendingForCampaign(campaignId, now);
     return grantRepository.revokeActiveGrantsForCampaign(campaignId);
   }
 
@@ -325,13 +347,16 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
     if (expired.isEmpty()) {
       return 0;
     }
+    List<UUID> grantIds = new ArrayList<>(expired.size());
     List<UUID> entryIds = new ArrayList<>(expired.size());
     for (AdmissionGrantJpaEntity g : expired) {
       g.setStatus("EXPIRED");
+      grantIds.add(g.getId());
       entryIds.add(g.getQueueEntryId());
     }
     grantRepository.saveAllAndFlush(expired);
     entryRepository.expireEntriesByIds(entryIds, now);
+    bindingRepository.markBindingsRevokePendingByGrantIds(grantIds, now);
     return expired.size();
   }
 
@@ -362,6 +387,7 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
                   binding.bindingGeneration(),
                   binding.status().name(),
                   binding.signedEvidence(),
+                  binding.revokePending(),
                   binding.createdAt(),
                   binding.updatedAt(),
                   binding.version()));
@@ -372,10 +398,25 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
       }
       existing.setStatus(binding.status().name());
       existing.setSignedEvidence(binding.signedEvidence());
+      existing.setRevokePending(binding.revokePending());
       existing.setUpdatedAt(binding.updatedAt());
       saved = bindingRepository.saveAndFlush(existing);
     }
     return toBinding(saved);
+  }
+
+  @Override
+  public List<GrantBinding> findPendingRevocationBindings(int limit) {
+    return bindingRepository
+        .findByRevokePendingTrueOrderByUpdatedAtAsc(PageRequest.of(0, Math.max(1, limit)))
+        .stream()
+        .map(JpaWaitingRoomRepository::toBinding)
+        .toList();
+  }
+
+  @Override
+  public void clearBindingRevokePending(UUID bindingId, Instant now) {
+    bindingRepository.clearRevokePending(bindingId, now);
   }
 
   private static WaitingRoom toRoom(WaitingRoomJpaEntity e) {
@@ -393,9 +434,25 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
         e.getServedPosition(),
         e.getNextRank(),
         e.getEffectiveRevision(),
+        e.getVisibility(),
+        parseGroupIds(e.getEligibleGroupIds()),
         e.getVersion(),
         e.getCreatedAt(),
         e.getUpdatedAt());
+  }
+
+  private static Set<String> parseGroupIds(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return Set.of();
+    }
+    Set<String> out = new HashSet<>();
+    for (String part : raw.split(",")) {
+      String trimmed = part.trim();
+      if (!trimmed.isEmpty()) {
+        out.add(trimmed);
+      }
+    }
+    return Set.copyOf(out);
   }
 
   private static QueueEntry toEntry(QueueEntryJpaEntity e) {
@@ -432,6 +489,7 @@ public final class JpaWaitingRoomRepository implements WaitingRoomRepository {
         e.getBindingGeneration(),
         BindingStatus.valueOf(e.getStatus()),
         e.getSignedEvidence(),
+        e.isRevokePending(),
         e.getCreatedAt(),
         e.getUpdatedAt(),
         e.getVersion());

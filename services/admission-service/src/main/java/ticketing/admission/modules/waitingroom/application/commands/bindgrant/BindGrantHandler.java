@@ -177,7 +177,7 @@ public final class BindGrantHandler {
               step1.grant().expiresAt());
     } finally {
       if (!installed) {
-        cleanupPreparingBinding(prepared.grantId());
+        cleanupPreparingBinding(prepared);
       }
     }
     if (!installed) {
@@ -213,17 +213,34 @@ public final class BindGrantHandler {
         step1.grant().expiresAt());
   }
 
-  private void cleanupPreparingBinding(java.util.UUID grantId) {
-    transactions.executeVoid(
-        () ->
-            repository
-                .findActiveOrRevokingBinding(grantId)
-                .filter(b -> b.status() == BindingStatus.PREPARING)
-                .ifPresent(
-                    b -> {
-                      b.markRevoked(clock.instant());
-                      repository.saveBinding(b);
-                    }));
+  private void cleanupPreparingBinding(GrantBinding prepared) {
+    // AUD-20: On ambiguous install failure/timeout, durably mark revokePending=true so the
+    // background sweep guarantees Inventory revokes any phantom binding that succeeded remotely,
+    // and attempt an immediate best-effort revoke right now.
+    GrantBinding marked =
+        transactions.execute(
+            () ->
+                repository
+                    .findActiveOrRevokingBinding(prepared.grantId())
+                    .filter(b -> b.status() == BindingStatus.PREPARING)
+                    .map(
+                        b -> {
+                          b.markRevokedPendingRemote(clock.instant());
+                          return repository.saveBinding(b);
+                        })
+                    .orElse(null));
+    if (marked != null) {
+      String outcome =
+          inventoryGateway.revokeBinding(
+              marked.performanceId(),
+              marked.laneId(),
+              marked.laneBindingKey(),
+              "REV-CLEANUP-" + marked.id());
+      if ("UNUSED_REVOKED".equals(outcome) || "ALREADY_CONSUMED".equals(outcome)) {
+        transactions.executeVoid(
+            () -> repository.clearBindingRevokePending(marked.id(), clock.instant()));
+      }
+    }
   }
 
   private record Step1State(
