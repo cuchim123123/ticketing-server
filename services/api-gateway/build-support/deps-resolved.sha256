@@ -1,5 +1,7 @@
 0addec670fedcd3f113c5c8091d783280d23f75e3acb841b61a9cdb079376a08  aopalliance/aopalliance/1.0/aopalliance-1.0.jar
 26e82330157d6b844b67a8064945e206581e772977183e3e31fec6058aa9a59b  aopalliance/aopalliance/1.0/aopalliance-1.0.pom
+a58a84c4271e50df4c96ed916ccb7e48a869f8ed9cdcda1ad5d3d4c33b0214a3  at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.jar
+54423695b3a75c67e9dad0382c1b30daf808b32f9d78ebcd30220f00ae466980  at/yawk/lz4/lz4-java/1.10.1/lz4-java-1.10.1.pom
 b65e05076a5c1aadb659b4fe4bc5fee31cb26cd70390292eb03e4a7a24cff10f  ch/qos/logback/logback-classic/1.5.34/logback-classic-1.5.34.jar
 66303dea733ea9f2e70d1b7687f36f954ac03bac6ee047396f760fa4e059f611  ch/qos/logback/logback-classic/1.5.34/logback-classic-1.5.34.pom
 42eda264c0c650c2bec59e66151a88b708a8663dc1b49d788202d53e78b8caae  ch/qos/logback/logback-core/1.5.34/logback-core-1.5.34.jar
@@ -50,6 +52,8 @@ a24c4fa7799ffe0c7a9af11d4eecd757098ed4498f86067bf28b46b2bfea1833  com/github/jav
 a10bed98aae46a9423fde13bd7d2fad2ffb0223cff598fcc8dbcc0ef66bbc328  com/github/javaparser/javaparser-parent/3.26.3/javaparser-parent-3.26.3.pom
 d75b2ced6059f81ad23e021c554259b906b6c4f2991cb772409827569ead4c1a  com/github/luben/zstd-jni/1.5.5-11/zstd-jni-1.5.5-11.jar
 a0152b1897c4a6e7dd36e5f686f0e631c3839b5db208b38daa11a4f6dc9b25ff  com/github/luben/zstd-jni/1.5.5-11/zstd-jni-1.5.5-11.pom
+793ca8734aa15687e7e64564eab8b6ae9ee2720eae27aa663074682144b1c386  com/github/luben/zstd-jni/1.5.6-4/zstd-jni-1.5.6-4.jar
+26c41716cb28ecc2e9c899bfb33ea98da37d5e2bb14a017138cc049adaa50ee7  com/github/luben/zstd-jni/1.5.6-4/zstd-jni-1.5.6-4.pom
 13532bfe2f45fcd491432221df72d9cd0efb8f987c9245e12befa192c8925ce3  com/github/spotbugs/spotbugs-annotations/4.9.3/spotbugs-annotations-4.9.3.jar
 6a5dc02f661ef32e4cc1f9dd4277c0c0db6378df9ef8314edf17cfbf90cf5e0b  com/github/spotbugs/spotbugs-annotations/4.9.3/spotbugs-annotations-4.9.3.pom
 6ec416eb2684c321a0834811d8a0e2f2abf8a697ae2381c276155aa34fcb735c  com/github/spotbugs/spotbugs-maven-plugin/4.9.3.0/spotbugs-maven-plugin-4.9.3.0.jar
@@ -401,6 +405,8 @@ e4287867035856c737420368dd586e5e57e702098135840cf3d73e9c8363d7b3  org/apache/htt
 5dceb6ab206a419179273f15d0d2b472f9472bbb747c6c8b7e96daaf78cc4527  org/apache/httpcomponents/httpcomponents-parent/14/httpcomponents-parent-14.pom
 8f812d9fa7b72a3d4aa7f825278932a5df344b42a6d8398905879431a1bf9a97  org/apache/httpcomponents/httpcore/4.4.13/httpcore-4.4.13.pom
 55716398a978f10203f9e25c8aefc0580daf7f0907c6ed0aead81ec5fb6b7fd8  org/apache/httpcomponents/httpcore/4.4.14/httpcore-4.4.14.pom
+014b4ef36884478a932641818b080c36a8f8e2e92dc771e800c9d2694f4f83d8  org/apache/kafka/kafka-clients/3.9.2/kafka-clients-3.9.2.jar
+569eaaf13baf0599dc3ba0cba00b625931158569787ad81fa7069dfcd601c119  org/apache/kafka/kafka-clients/3.9.2/kafka-clients-3.9.2.pom
 5b4a0a0cd0e751ded431c162442bdbdd53328d1f8bb2bae5fc1bbeee0f66d80f  org/apache/logging/log4j/log4j-api/2.24.3/log4j-api-2.24.3.jar
 bc05de33533a1259adbacbfcc826cd66376a2d9c4ee53fb836009f44a45b8239  org/apache/logging/log4j/log4j-api/2.24.3/log4j-api-2.24.3.pom
 b17ab7f328f4586b7e71f8c94fc35a5da2bce80705a5d63004022c1928833558  org/apache/logging/log4j/log4j-bom/2.24.3/log4j-bom-2.24.3.pom
@@ -726,6 +732,7 @@ dccf2c1fa0a977c53ad094ad859bfdddd524d97594b76307ad787de71985757f  org/junit/plat
 619145cd215d32225372be625bba28683d74142fee1a5dfdb1c64b52fe9c0b51  org/junit/platform/junit-platform-launcher/1.12.2/junit-platform-launcher-1.12.2.pom
 a32a9ffa06b2f4e01c5360f8f9df7bc5d9454a5d373cd8f361347fa5a57165ec  org/latencyutils/LatencyUtils/2.0.3/LatencyUtils-2.0.3.jar
 8f0c0153790b84af6c09316d569bd106ee0f008b9393e80ba478f5bf65738a28  org/latencyutils/LatencyUtils/2.0.3/LatencyUtils-2.0.3.pom
+0db8adb51e132454a5c406debb2f1a0df81f93dd59fbe20cb947102994689034  org/lz4/lz4-java/1.8.0/lz4-java-1.8.0.pom
 d8531a746c988f7f68ed5f188cdea945006aea993ec5df9e524e0d27d61491da  org/mockito/mockito-bom/4.11.0/mockito-bom-4.11.0.pom
 18d279b034d532c63f54ceb61867a68dd590f2ba15ba3f0d649030f7f20927fb  org/mockito/mockito-bom/5.17.0/mockito-bom-5.17.0.pom
 dff59ad8c61b026ef86cc113f94f2301eb06caaf81dec30c78a96a1a65595c5e  org/mockito/mockito-core/5.17.0/mockito-core-5.17.0.jar
@@ -860,6 +867,8 @@ ad8192007f73450c51c880305f14dd22ac551449b721b585fc51231422cb0913  org/tomlj/toml
 093be1b03331bce2932d6825c37e98272d7621e6a9e9fb93289a002518b8dd5a  org/tukaani/xz/1.9/xz-1.9.pom
 1dcd8355ab9ebced687715bf1252eb2aee5d0e74497a2014fd3387cfce8df85f  org/vafer/jdependency/2.10/jdependency-2.10.jar
 ab53f259ab5f6483d3dbb0235469e078d4a22cfd890771ab04f87db3a5b46067  org/vafer/jdependency/2.10/jdependency-2.10.pom
+0f3f1857ed33116583f480b4df5c0218836c47bfbc9c6221c0d73f356decf37b  org/xerial/snappy/snappy-java/1.1.10.5/snappy-java-1.1.10.5.jar
+65f5b83e48d9e494482ad03f184c9e57af348d78f4aebe00cd6afdc67681ed8d  org/xerial/snappy/snappy-java/1.1.10.5/snappy-java-1.1.10.5.pom
 173904bdbd783ba0fac92c5bcc05da5d09f0ce7eed24346666ea0a239461f9b4  org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2-data.jar
 efc92bd7ed32b3e57095e0b3e872051ccfbbdcc980831ef33e89e38161a85222  org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2.jar
 e15a2922543b3a55c31774f10e83db74e93b2fa90b3d6315dd3a1c42a91f0074  org/xmlresolver/xmlresolver/5.2.2/xmlresolver-5.2.2.pom
