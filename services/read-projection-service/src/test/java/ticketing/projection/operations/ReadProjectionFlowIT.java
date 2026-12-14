@@ -377,8 +377,11 @@ final class ReadProjectionFlowIT {
           receivedLines.stream().anyMatch(l -> l.equals("event: snapshot")),
           "Initial snapshot event must be delivered immediately");
       assertTrue(
+          receivedLines.stream().anyMatch(l -> l.equals("id: 1")),
+          "Initial snapshot event must carry watermark id: 1");
+      assertFalse(
           receivedLines.stream().anyMatch(l -> l.equals("event: BookingConfirmed")),
-          "Initial event seq 1 must be delivered");
+          "AUD-26: Initial snapshot already includes seq 1; must NOT duplicate seq 1 replay");
 
       // While the SSE stream remains OPEN, push a brand-new booking update (seq 2)!
       restTemplate.exchange(

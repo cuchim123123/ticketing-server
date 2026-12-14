@@ -51,6 +51,7 @@ import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 import ticketing.booking.bootstrap.BookingApplication;
 import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeCommand;
 import ticketing.booking.modules.booking.application.commands.applypaymentoutcome.ApplyPaymentOutcomeHandler;
+import ticketing.booking.modules.booking.application.commands.handleentitlementresult.HandleEntitlementResultCommand;
 import ticketing.booking.modules.booking.application.commands.handleentitlementresult.HandleEntitlementResultHandler;
 import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationCommand;
 import ticketing.booking.modules.booking.application.commands.handleorganizercancellation.HandleOrganizerCancellationHandler;
@@ -470,6 +471,22 @@ final class BookingFlowIT {
     var kSwept =
         sweepCheckInCloseExceptionsHandler.handle(new SweepCheckInCloseExceptionsCommand(50));
     assertTrue(kSwept.refundedCount() >= 1);
+    // AUD-15 / CV-10: Cutoff-K sweeper MUST request BlockBookingEntitlement first and NOT emit
+    // RequestFullRefund until Ticketing durably confirms BLOCKED.
+    List<BookingOutboxSummary> preBlockOutbox =
+        messagingPort.listOutboxEventsForBooking(pastK.bookingId());
+    assertTrue(
+        preBlockOutbox.stream().anyMatch(e -> "BlockBookingEntitlement".equals(e.eventType())));
+    assertFalse(preBlockOutbox.stream().anyMatch(e -> "RequestFullRefund".equals(e.eventType())));
+
+    entitlementResultHandler.handle(
+        new HandleEntitlementResultCommand(
+            pastK.bookingId(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            "BLOCKED",
+            null,
+            "TICKETS_UNAVAILABLE_AT_CHECKIN_CLOSE"));
     assertTrue(
         messagingPort.listOutboxEventsForBooking(pastK.bookingId()).stream()
             .anyMatch(e -> "RequestFullRefund".equals(e.eventType())));
